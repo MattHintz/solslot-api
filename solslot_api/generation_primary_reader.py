@@ -20,6 +20,9 @@ PRIMARY_READER_URL = 'https://10.77.0.10:19544/v1/generation/chain'
 HEX32 = re.compile(r'^0x[0-9a-f]{64}$')
 READ_METHODS = frozenset(('get_network_info', 'get_blockchain_state',
     'get_coin_record_by_name', 'get_puzzle_and_solution', 'get_block_record'))
+# Three enrolled signer processes share a 24-connection listener and eight
+# upstream read slots. Bound idle keep-alives as well as active HTTP/1 reads.
+PRIVATE_READER_CONNECTIONS = 4
 
 
 def checked_read(method, body):
@@ -95,7 +98,9 @@ def private_primary_reader(settings):
     # SAN 10.77.0.10 and the existing private CA are both checked. No client
     # credential is copied: WireGuard authenticates the restricted reader IPs.
     primary = PrimaryReadClient(PRIMARY_READER_URL, timeout=15,
-        ssl_context=context, provider_label='private-native-primary-reader')
+        ssl_context=context, provider_label='private-native-primary-reader',
+        limits=httpx.Limits(max_connections=PRIVATE_READER_CONNECTIONS,
+                            max_keepalive_connections=PRIVATE_READER_CONNECTIONS))
     # There is deliberately no separately reachable fallback. Primary-only
     # proof calls fail closed, and both broadcast methods reject before I/O.
     return ReadOnlyChiaProvider(primary, primary, ChiaProviderConfig(

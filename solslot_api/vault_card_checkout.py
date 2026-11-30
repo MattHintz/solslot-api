@@ -21,7 +21,8 @@ from .vault_card_native import Hash,VaultCardNative
 from .vault_card_provider import VaultCardProvider,checked_session,session_params
 from .vault_card_reservations import reserve
 from .vault_card_store import VaultCardStore
-from .vault_stripe_protection import allocate_current_card_coverage,current_card_coverage
+from .vault_card_funding_store import CardFundingJournal
+from .vault_stripe_protection import allocate_current_card_coverage,bound,current_card_coverage
 
 router=APIRouter(prefix='/customer/purchases',tags=['vault-card-checkout'])
 PRIVATE={'Cache-Control':'private, no-store'}
@@ -64,6 +65,13 @@ def same_original(first,second):
         second,session_id=None,payment_intent_id=None,session_expires_at=None)
 
 
+def funding_journal(app):
+    worker=getattr(app.state,'stripe_delivery_worker',None)
+    submitter=getattr(worker,'submitter',None)
+    journal=getattr(getattr(submitter,'funding_store',None),'cards',None)
+    return journal if isinstance(journal,CardFundingJournal) else None
+
+
 class VaultCardCheckout:
     def __init__(self,settings,native,store,purchases,provider,*,clock=time.time):
         self.settings,self.native,self.store,self.purchases,self.provider=settings,native,store,purchases,provider
@@ -96,16 +104,23 @@ class VaultCardCheckout:
             return False
         return True
 
-    async def advance(self,app,customers,snapshot,previous):
+    async def advance(self,app,customers,snapshot,previous,*,observed=None):
         if not self.active_time() or not self.integrations() or previous.session_id:
             return
-        evidence=await self.native.reconstruct(customers,snapshot)
+        dispatch=self.store.dispatch(previous.purchase_id)
+        journal=funding_journal(app)
+        if journal is not None and dispatch is None:
+            allocation=journal.get(previous.purchase_id)
+            if allocation and allocation['state']=='ALLOCATED' and allocation['binding']==bound(previous):
+                # The buyer's payment click verifies coverage again before opening Stripe.
+                return
+        evidence=observed[0] if observed is not None else await self.native.reconstruct(customers,snapshot)
         if not same_original(evidence.order,previous):
             raise ValueError('Retained card purchase changed')
         if card_status(app,self.settings,previous):
             return
-        stage=await self.native.stage(evidence,customers.provider)
-        if self.store.dispatch(previous.purchase_id):
+        stage=observed[1] if observed is not None else await self.native.stage(evidence,customers.provider)
+        if dispatch:
             if stage[0]=='CONFIRMED' and await current_card_coverage(app,self.settings,previous,now=int(self.clock())):
                 await self.provider.recover_session(previous,self.store,now=int(self.clock()))
             return
@@ -175,7 +190,7 @@ class VaultCardCheckout:
                 return result('UNAVAILABLE',order)
             if not old:
                 old=self.store.save(order)
-            await self.advance(request.app,customers,snapshot,old)
+            await self.advance(request.app,customers,snapshot,old,observed=(evidence,stage))
             return result('AWAITING_RESERVATION',old)
         if not old or stage[0]!='CONFIRMED':
             return result('AWAITING_RESERVATION',order)
@@ -267,11 +282,16 @@ async def call(request,response,settings,vault,collection,click=None,purchase=No
             if (not service or not settings.vault_card_checkout_enabled
                     or not (stored:=service.store.by_release(service.native.release_id)) or stored.purchase_id!=purchase):
                 return document
+            if not click and not service.store.dispatch(purchase) and service.active_time():
+                journal=funding_journal(request.app)
+                if journal is not None and not journal.get(purchase):
+                    document['state']='AWAITING_RESERVATION'
+                    return document
         if service is None or not settings.vault_card_checkout_enabled:
             document,link=dto(settings,vault,collection),None
         else:
             customers,snapshot=owner_context(request,settings,vault)
-            async with asyncio.timeout(150):
+            async with asyncio.timeout(105):
                 async with service.lock:
                     document,link=await service.handle(request,vault,collection,click,customers,snapshot)
         if document['state']=='DELIVERED' and service:

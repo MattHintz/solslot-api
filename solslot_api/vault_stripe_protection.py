@@ -1,6 +1,7 @@
 """Vault-owned card Testnet allocation, exact fee spending, and confirmed two-deed recovery."""
 
 from dataclasses import asdict
+import asyncio
 import time
 
 from chia.types.blockchain_format.program import Program
@@ -221,7 +222,19 @@ async def precharge_services(settings, worker, order):
 
 
 async def allocate_current_card_coverage(app, settings, order, *, now):
-    from .vault_card_settlement import check_release
+    from .vault_card_settlement import checkout_readiness_seconds
+
+    seconds = checkout_readiness_seconds(order, now)
+    check(seconds > 0, "Insufficient time for the original card checkout")
+    try:
+        async with asyncio.timeout(seconds):
+            return await _allocate_current_card_coverage(app, settings, order, now=now)
+    except TimeoutError:
+        raise ValueError("Original card funding checks did not finish in time") from None
+
+
+async def _allocate_current_card_coverage(app, settings, order, *, now):
+    from .vault_card_settlement import check_release, checkout_readiness_seconds
 
     binding = bound(order)
     release = check_release(app, order)
@@ -253,6 +266,7 @@ async def allocate_current_card_coverage(app, settings, order, *, now):
             )
         for coin in coins.values():
             await unspent(worker, coin)
+        check(checkout_readiness_seconds(order, now) > 0, "Insufficient time for the original card checkout")
         journal.allocate(
             binding,
             worker.faucet.address_hex,
@@ -264,27 +278,32 @@ async def allocate_current_card_coverage(app, settings, order, *, now):
 
 
 async def current_card_coverage(app, settings, order, *, now):
-    try:
-        from .vault_card_settlement import check_release
+    from .vault_card_settlement import checkout_readiness_seconds
 
-        binding = bound(order)
-        release = check_release(app, order)
-        worker = work(app, order)
-        await precharge_services(settings, worker, order)
-        check(worker.recent_stripe_queue_pass(), "Worker observation is stale")
-        old = card(worker, order.purchase_id)
-        check(
-            old
-            and old["binding"] == binding
-            and old["state"] == "ALLOCATED"
-            and old["cap"] == reservation_fee(worker, order, release)
-            and old["till"] == worker.faucet.address_hex,
-            "Card funding differs",
-        )
-        await reservations(worker, order, now)
-        for role in ROLES:
-            await unspent(worker, old["coins"][role])
-        return card(worker, order.purchase_id) == old
+    try:
+        seconds = checkout_readiness_seconds(order, now)
+        if seconds <= 0:
+            return False
+        async with asyncio.timeout(seconds):
+            from .vault_card_settlement import check_release
+            binding = bound(order)
+            release = check_release(app, order)
+            worker = work(app, order)
+            old = card(worker, order.purchase_id)
+            if not old or old["state"] != "ALLOCATED":
+                return False
+            check(
+                old["binding"] == binding
+                and old["cap"] == reservation_fee(worker, order, release)
+                and old["till"] == worker.faucet.address_hex,
+                "Card funding differs",
+            )
+            await precharge_services(settings, worker, order)
+            check(worker.recent_stripe_queue_pass(), "Worker observation is stale")
+            await reservations(worker, order, now)
+            for role in ROLES:
+                await unspent(worker, old["coins"][role])
+            return checkout_readiness_seconds(order, now) > 0 and card(worker, order.purchase_id) == old
     except Exception:
         return False
 

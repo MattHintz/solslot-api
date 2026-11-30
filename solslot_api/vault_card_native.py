@@ -23,7 +23,7 @@ from .generation_customer_vault import resolve_native_identity_vault
 from .generation_preparation import read_generation_preparation
 from .generation_index import load_generation_read_anchor
 from .generation_registry_evidence import _spend
-from .generation_sols_batch_execution import unspent
+from .generation_sols_batch_execution import inventory_lineage, unspent
 from .vault_card_store import VaultCardRecord
 
 Hash = Annotated[str, Field(pattern=r'^0x[0-9a-f]{64}$')]
@@ -31,6 +31,7 @@ R3_SENDER = '8c7d9f78c173ac2e4f38115592c6158173d20534'
 R3_PREPARATION_SENDER = 'f2194a3be59cd9f218fa4f5332381dfedb5e8ca5'
 # Canonical SHA-256 of the reviewed native scope, excluding its opening/closing times and sender amendment.
 R3_ORDER_SCOPE = 'e70b044c0c02b1be722ac9455e8a8acab87d061209e9b48825ee2672d77e6638'
+R3_RETURNED_ORDER_SCOPE = '689207df3452ee57a93ad8220a09ae43c6cee64c6b8dcc6927bd2a5033cf7ac6'
 
 
 class VaultCardRelease(BaseModel):
@@ -73,7 +74,7 @@ class VaultCardRelease(BaseModel):
         if self.senderSourceCommit is not None:
             fixed=self.model_dump(mode='json',exclude={'validFrom','expiresAt','senderSourceCommit'})
             digest=hashlib.sha256(json.dumps(fixed,sort_keys=True,separators=(',',':')).encode()).hexdigest()
-            if self.senderSourceCommit!=R3_SENDER or digest!=R3_ORDER_SCOPE or self.expiresAt-self.validFrom!=7200:
+            if self.senderSourceCommit!=R3_SENDER or digest not in (R3_ORDER_SCOPE,R3_RETURNED_ORDER_SCOPE) or self.expiresAt-self.validFrom!=7200:
                 raise ValueError('Sender amendment requires the exact approved two-hour card release')
         return self
 
@@ -171,9 +172,14 @@ class VaultCardNative:
                 or snapshot['p2VaultPuzzleHash']!=h(puzzle_hash_for_p2_vault(vault.launcher))):
             raise ValueError('Receiving vault registration changed')
         originals={h(item.original.terms.deed_launcher_id):item.original for item in inventory.items}
-        items=tuple(originals[k] for k in s.deedLauncherIds)
+        items=[]
         transitions=[]
-        for item,original in zip(items,s.originalCoinIds,strict=True):
+        for launcher,original in zip(s.deedLauncherIds,s.originalCoinIds,strict=True):
+            item=originals[launcher]
+            lineage=None
+            if h(item.coin.name())!=original:
+                item,lineage,_=await inventory_lineage(item,provider,target=b(original))
+            items.append(item)
             t=item.terms
             if (t.network!=s.network or h(t.collection_id)!=s.collectionId or h(t.metadata_root)!=s.metadataRoot
                     or h(t.metadata_anchor_id)!=s.editionId or h(item.coin.name())!=original
@@ -181,7 +187,7 @@ class VaultCardNative:
                     or t.validator_pubkeys!=items[0].terms.validator_pubkeys):
                 raise ValueError('Original deeds differ from release')
             artifact=stripe_artifact(t,vault.launcher,vault.root,b(s.authorizationNonce),s.expiresAt,s.expiresAt)
-            transition=original_reservation(item,artifact,s.signerIndices)
+            transition=original_reservation(item,artifact,s.signerIndices,lineage=lineage)
             if compute_additions(transition.spend)!=[transition.reserved_coin]:
                 raise ValueError('Reserved successor differs')
             transitions.append(transition)
@@ -199,7 +205,7 @@ class VaultCardNative:
             bridge_policy_hash=h(bindings.bridge_policy),generation_anchor_hash=s.generationAnchorHash,
             technology_fee_puzzle_hash=s.technologyFeePuzzleHash,primary_proceeds_puzzle_hash=s.primaryProceedsPuzzleHash,
             maximum_fee_per_stage_mojos=s.maximumFeePerStageMojos,maximum_total_fee_mojos=s.maximumTotalFeeMojos).check()
-        return VaultCardEvidence(order,items,vault,tuple(transitions),inventory)
+        return VaultCardEvidence(order,tuple(items),vault,tuple(transitions),inventory)
 
     @staticmethod
     async def stage(evidence,provider):

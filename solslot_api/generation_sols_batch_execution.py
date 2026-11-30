@@ -99,11 +99,21 @@ async def unspent(provider,coin):
 
 async def current_inventory(item,provider):
     """Follow confirmed singleton successors, including reservation returns."""
+    return await inventory_lineage(item,provider)
+
+
+async def inventory_lineage(item,provider,*,target=None):
+    """Prove an available-puzzle coin on this launcher's lineage. A named coin may already be spent."""
     coin,parent=item.coin,item.launcher_spend
+    parent_spent_height=None
     for _ in range(64):
         record=read_confirmed_coin(await provider.get_coin_record_by_name_primary(h(coin.name())),coin.name())
         if record.coin!=coin:raise ValueError('PRIMARY_INVENTORY_EVIDENCE_CHANGED')
-        if not record.spent_height:
+        if target is not None and parent_spent_height is not None and record.confirmed_height!=parent_spent_height:
+            raise ValueError('PRIMARY_INVENTORY_LINEAGE_HEIGHT_CHANGED')
+        if not record.spent_height or coin.name()==target:
+            if target is not None and coin.name()!=target:
+                raise ValueError('PRIMARY_INVENTORY_TARGET_NOT_FOUND')
             if coin.puzzle_hash!=item.coin.puzzle_hash:raise ValueError('PRIMARY_INVENTORY_NOT_AVAILABLE')
             if parent.coin.name()==item.launcher_spend.coin.name():
                 lineage=LineageProof(parent.coin.parent_coin_info,amount=parent.coin.amount)
@@ -118,6 +128,7 @@ async def current_inventory(item,provider):
         children=[output for output in outputs if output.amount%2]
         if len(children)!=1 or children[0].amount!=1:raise ValueError('PRIMARY_INVENTORY_NO_CONTINUATION')
         coin=children[0]
+        parent_spent_height=record.spent_height
     raise ValueError('PRIMARY_INVENTORY_HISTORY_LIMIT')
 
 
