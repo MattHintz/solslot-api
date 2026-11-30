@@ -149,6 +149,47 @@ class AsyncValue:
 
 
 @pytest.mark.asyncio
+async def test_retry_same_deeds_after_confirmed_timeout(tmp_path,monkeypatch):
+    from chia.wallet.util.compute_additions import compute_additions
+    from solslot_api.inventory_recovery import timeout_items
+
+    x=setup(tmp_path,monkeypatch)
+    first=await x.n.reconstruct(x.r.customers,x.r.snapshot)
+    x.store.save(first.order)
+    await x.service.advance(x.app,x.r.customers,x.r.snapshot,first.order)
+    x.confirm_chain(first)
+    returned=[]
+    for entry in timeout_items(x.purchases,first.order.purchase_id):
+        reserved=entry.release_spend.coin
+        assert compute_additions(entry.release_spend)==[entry.successor]
+        x.r.records[h(reserved.name())]=x.r.record(reserved,121,125)
+        x.r.spends[h(reserved.name())]=entry.release_spend.to_json_dict()
+        x.r.records[h(entry.successor.name())]=x.r.record(entry.successor,125)
+        returned.append(h(entry.successor.name()))
+
+    scope=x.n.scope.model_copy(update=dict(originalCoinIds=tuple(returned),
+        authorizationNonce=h(b(56)),batchNonce=h(b(57))))
+    retry=native.VaultCardNative(x.s,scope,h(b(58)))
+    proof=await retry.reconstruct(x.r.customers,x.r.snapshot)
+    assert proof.order.deed_launcher_ids==first.order.deed_launcher_ids
+    assert proof.order.original_coin_ids==tuple(returned)
+    assert proof.order.purchase_id!=first.order.purchase_id
+    for transition in proof.transitions:
+        assert compute_additions(transition.spend)==[transition.reserved_coin]
+    assert await retry.stage(proof,x.r.provider)==('AVAILABLE',None)
+    for transition in proof.transitions:
+        coin=transition.spend.coin
+        x.r.records[h(coin.name())]=x.r.record(coin,125,132)
+        x.r.spends[h(coin.name())]=transition.spend.to_json_dict()
+        x.r.records[h(transition.reserved_coin.name())]=x.r.record(transition.reserved_coin,132)
+    replay=await retry.reconstruct(x.r.customers,x.r.snapshot)
+    assert replay.order==proof.order and await retry.stage(replay,x.r.provider)==('CONFIRMED',132)
+    other=scope.model_copy(update=dict(originalCoinIds=tuple(reversed(returned))))
+    with pytest.raises(ValueError,match='PRIMARY_INVENTORY_TARGET_NOT_FOUND'):
+        await native.VaultCardNative(x.s,other,h(b(59))).reconstruct(x.r.customers,x.r.snapshot)
+
+
+@pytest.mark.asyncio
 async def test_normal_vault_checkout_preparation_and_recovery(tmp_path,monkeypatch):
     x=setup(tmp_path,monkeypatch)
     async with x.client as client:

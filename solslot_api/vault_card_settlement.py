@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 import asyncio
+import time
 
 from chia.types.blockchain_format.program import Program
 from chia.wallet.puzzles.singleton_top_layer_v1_1 import (
@@ -186,23 +187,36 @@ async def validator_proof(settings, provider):
     return CurrentCardSignerProof(evidence, native.release_id)
 
 
+COLD_VALIDATOR_PROOF_SECONDS = 65
+CHECKOUT_READINESS_SECONDS = 90
+
+
+def checkout_readiness_seconds(order, now):
+    # New dispatches require Stripe's 30-minute session and the original
+    # native headroom. Bound an already-open Session by its existing rules.
+    headroom = 1920 if order.session_id else 1950
+    return min(CHECKOUT_READINESS_SECONDS, order.expires_at - headroom - max(now, time.time()))
+
+
 async def validator_coverage(settings, order):
+    native = VaultCardNative.configured(settings)
+    check(native.release_id == order.release_id and native.scope.expiresAt == order.expires_at,
+          "Private validator release differs from the order")
     keys = configured_validator_pubkeys(settings)
     urls = settings.zkpassport_validator_urls
     check(
         len(urls) == 3 and len(set(urls)) == 3 and len(set(keys)) == 3,
         "Independent card validators missing",
     )
-    async with _private_validator_client(settings) as client:
-
-        async def one(i):
-            try:
-                r = await client.get(
-                    urls[i].rstrip("/") + "/v1/generation/vault-card/ready", timeout=15
-                )
+    seconds = min(COLD_VALIDATOR_PROOF_SECONDS, checkout_readiness_seconds(order, time.time()))
+    check(seconds > 0, "Insufficient time for the original card checkout")
+    try:
+        async with asyncio.timeout(seconds), _private_validator_client(settings) as client:
+            async def one(i):
+                r = await client.get(urls[i].rstrip("/") + "/v1/generation/vault-card/ready",
+                                     timeout=seconds)
                 r.raise_for_status()
-                d = r.json()
-                return d == {
+                return r.json() == {
                     "releaseId": order.release_id,
                     "purchaseId": order.purchase_id,
                     "batchHash": order.batch_hash,
@@ -211,13 +225,13 @@ async def validator_coverage(settings, order):
                     "signerIndex": i,
                     "validatorPubkey": "0x" + keys[i].hex(),
                 }
-            except Exception:
-                return False
 
-        outcomes = await asyncio.gather(*(one(i) for i in range(3)))
-    check(
-        sum(outcomes) >= 2, "Two independent validators have not proved this card order"
-    )
+            proofs = await asyncio.gather(*(one(i) for i in native.scope.signerIndices),
+                                          return_exceptions=True)
+    except TimeoutError:
+        raise ValueError("Two independent validators have not proved this card order in time") from None
+    check(all(proof is True for proof in proofs), "Two independent validators have not proved this card order")
+    check(checkout_readiness_seconds(order, time.time()) > 0, "Insufficient time for the original card checkout")
 
 
 def check_release(app, order):

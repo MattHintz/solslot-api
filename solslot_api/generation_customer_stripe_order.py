@@ -116,13 +116,17 @@ def stripe_artifact(terms, vault, root, nonce, authorization_expires_at, quote_e
         quote_expires_at=quote_expires_at)
 
 
-def original_reservation(item, artifact, indices):
+def original_reservation(item, artifact, indices, *, lineage=None):
     t = item.terms
-    parent = item.launcher_spend.coin
+    if lineage is None:
+        parent = item.launcher_spend.coin
+        if item.coin.parent_coin_info != parent.name():
+            raise ValueError('Returned inventory requires its confirmed parent lineage')
+        lineage = LineageProof(parent.parent_coin_info,amount=parent.amount)
     expected = build_inventory_reservation_spend(
         available_coin=item.coin,
         deed_singleton_struct=Program.to((SINGLETON_MOD_HASH,(t.deed_launcher_id,t.deed_launcher_puzzle_hash))),
-        lineage_proof=LineageProof(parent.parent_coin_info,amount=parent.amount), terms=t,
+        lineage_proof=lineage, terms=t,
         reservation=InventoryReservationV1(artifact,artifact.quote_expires_at), signer_indices=indices,
     )
     return expected

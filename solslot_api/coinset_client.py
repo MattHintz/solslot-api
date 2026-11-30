@@ -27,6 +27,7 @@ class CoinsetClient:
         *,
         ssl_context: ssl.SSLContext | None = None,
         provider_label: str = "coinset",
+        limits: httpx.Limits | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.provider_label = provider_label
@@ -35,6 +36,7 @@ class CoinsetClient:
             timeout=timeout,
             headers={"content-type": "application/json"},
             verify=ssl_context if ssl_context is not None else True,
+            **({"limits": limits} if limits is not None else {}),
         )
 
     async def close(self) -> None:
