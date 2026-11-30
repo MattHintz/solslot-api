@@ -29,9 +29,18 @@ def runtime(request,settings):
     return book
 
 
+def require_payment_route(book, asset):
+    catalog = book.catalog()
+    proof = (catalog.get('signedPricesByAsset') or {}).get('0x' + (asset or bytes32.zeros).hex())
+    if not catalog.get('ready') or not proof or proof['round']['validUntil'] <= int(time.time()):
+        raise ValueError('SOLS_PAYMENT_PRICE_UNAVAILABLE')
+
+
 def public_error(exc):
     if isinstance(exc,ValueError):
         code=str(exc) if str(exc).isupper() and len(str(exc))<80 else 'SOLS_OFFER_REVIEW_CHANGED'
+        if code == 'SOLS_PAYMENT_PRICE_UNAVAILABLE':
+            return HTTPException(503,detail={'code':code,'message':'A fresh signed price is unavailable for this payment asset. Your original offer stays in your wallet.'})
         if code in ('SOLS_FEE_POLICY_UNAVAILABLE','SOLS_FEE_POLICY_REVIEW_REQUIRED'):
             return HTTPException(503,detail={'code':code,'message':'New orders are waiting for a fresh review of the offering fee. Keep your saved offer and receipt; its signed terms will not change.'})
         return HTTPException(409,detail={'code':code,'message':'The offer or current settlement inputs need another review. Your original offer is retained.'})
@@ -76,6 +85,7 @@ async def review_offer(body:ReviewOffer,request:Request,settings:Annotated[Setti
             offered=offer.get_offered_amounts()
             if len(offered)!=1:raise ValueError('SOLS_OFFER_PAYMENT_CHANGED')
             asset=next(iter(offered));destination=requested[0].puzzle_hash
+            require_payment_route(book, asset)
             order=inspect_buyer_offer(offer,generation=book.generation,sols_asset=book.sols_asset,
                 sols_driver=chia_cat_driver(book.sols_asset),payment_asset=asset,
                 destination_inner_hash=destination,approved_payment_assets=book.approved_assets)
@@ -108,6 +118,7 @@ async def place_offer(body:PlaceOffer,request:Request,settings:Annotated[Setting
             existing=book.existing_receipt(offer,body.receipt_key)
             if existing:return existing
             require_order_policy(book)
+            require_payment_route(book, bytes32.from_hexstr(body.payment_asset) if body.payment_asset else None)
             if (await provider.get_network_info_primary()).get('network_name')!='testnet11':raise ValueError('SOLS_NETWORK_CHANGED')
             from solslot_puzzles.generation_batch_orders import inspect_buyer_offer
             from solslot_puzzles.primary_purchase_v2_driver import chia_cat_driver
@@ -127,7 +138,19 @@ def order_status(identity:Identity,request:Request,settings:Annotated[Settings,D
     book=runtime(request,settings)
     try:
         book.authorize_receipt(identity,receipt_key)
-        return book.status(identity)
+        receipt = book.status(identity)
+        if receipt['stage'] == 'FILLED':
+            journal = getattr(request.app.state, 'generation_operations', None)
+            if journal and receipt['operationId']:
+                operation = journal.status(receipt['operationId'])
+                if operation['stage'] == 'CONFIRMED' and operation['transactionId'] == receipt['transactionId']:
+                    review = operation.get('review') or {}
+                    for buyer in review.get('buyers', []):
+                        if buyer.get('orderId') == identity and 'changeAmount' in buyer:
+                            receipt.update(changeAmount=buyer['changeAmount'], netPaymentAmount=buyer['netPaymentAmount'],
+                                           paymentDecimals=review['paymentDecimals'])
+                            break
+        return receipt
     except ValueError as exc:raise HTTPException(404,detail={'code':'SOLS_ORDER_NOT_FOUND'}) from exc
 
 

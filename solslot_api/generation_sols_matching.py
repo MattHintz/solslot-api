@@ -43,4 +43,24 @@ def suggest_matches(orders,inventory,price,*,limit=4):
             'stage':'CANDIDATE_REQUIRES_NATIVE_REVIEW'})
         used.update(ids)
         if len(result)==limit:break
+    if result:
+        return result
+    # Prefer exact groups. Otherwise consider whole offers in queue order,
+    # charging only the largest complete inventory subtotal they cover.
+    selected = []
+    gross = 0
+    for order in candidates:
+        value = int(order['paymentAmount'])
+        if value <= 0 or gross + value >= 2**64:
+            continue
+        selected.append(order['orderId'])
+        gross += value
+        if gross >= targets[0][0]:
+            required, count = max(target for target in targets if target[0] <= gross)
+            return [{'orderIds':selected, 'primaryCoinIds':[s['inventoryId'] for s in sources[:count]],
+                     'paymentAsset':payment_asset, 'paymentAmount':str(required),
+                     'offeredAmount':str(gross), 'changeAmount':str(gross - required), 'sourceCount':count,
+                     'stage':'CANDIDATE_REQUIRES_NATIVE_REVIEW'}]
+        if len(selected) == 32:
+            break
     return result
