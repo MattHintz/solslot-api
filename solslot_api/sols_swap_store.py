@@ -295,7 +295,14 @@ class SolsSwapStore:
                 "SELECT review_digest, session_fingerprint FROM sols_swap_buyer_wallet_reviews WHERE operation_hash=?",
                 (operation_hash,),
             ).fetchone()
-            funding = execution.get("buyerFunding", {})
+            if execution.get("sponsorFunding") is not None:
+                if "buyerFunding" in execution or funding_reservation_hash is None:
+                    raise ValueError("Company-funded execution requires one exact private reservation")
+                funding = execution["sponsorFunding"]
+                if not isinstance(funding, dict) or funding.get("reservationHash") != funding_reservation_hash:
+                    raise ValueError("Company funding reservation differs")
+            else:
+                funding = execution.get("buyerFunding", {})
             if not isinstance(funding, dict):
                 raise ValueError("Malformed buyer funding binding")
             if (funding.get("reviewHash"), funding.get("sessionFingerprint")) != (

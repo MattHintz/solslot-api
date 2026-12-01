@@ -10,8 +10,29 @@ HASH = r'0x[0-9a-f]{64}'
 SCOPE = 'solslot.native_deed_swap'
 PATH = re.compile(
     rf'/customer/vaults/({HASH})/deed-swaps/({HASH})/'
-    rf'(preview|fee-coins|operations/({HASH})(?:/(wallet-review|wallet-return|submit))?)\Z'
+    rf'(preview|fee-coins|operations/({HASH})(?:/(wallet-review|wallet-return|sponsor-review|sponsor-return|submit))?)\Z'
 )
+
+@dataclass(frozen=True)
+class CompanySwapGrant:
+    owner: str
+    coin: str
+    puzzle: str
+    maximum_fee: int
+    maximum_backing: int
+    coin_amount: int
+
+    def __post_init__(self):
+        if (not re.fullmatch(r'0x[0-9a-f]{40}', self.owner) or not re.fullmatch(HASH, self.coin)
+                or not re.fullmatch(HASH, self.puzzle)
+                or any(type(x) is not int for x in (self.maximum_fee, self.maximum_backing, self.coin_amount))
+                or not 0 < self.maximum_fee <= min(100_000_000, self.coin_amount) or not self.coin_amount < 2**64
+                or not 0 <= self.maximum_backing <= min(900_900, self.coin_amount-self.maximum_fee)):
+            raise ValueError("Invalid company-funded exchange authority")
+
+    def public(self):
+        return dict(feeCoinId=self.coin, feeCoinPuzzleHash=self.puzzle, feeCoinAmountMojos=str(self.coin_amount),
+                    maximumFeeMojos=str(self.maximum_fee), maximumBackingMojos=str(self.maximum_backing))
 
 
 @dataclass(frozen=True)
@@ -23,6 +44,7 @@ class NativeDeedSwapScope:
     begins: int
     ends: int
     allow_wallet: bool = False
+    sponsor: CompanySwapGrant | None = None
 
     def __post_init__(self):
         if not all(isinstance(key, str) and re.fullmatch(HASH, key)
@@ -31,6 +53,8 @@ class NativeDeedSwapScope:
         if (type(self.begins) is not int or type(self.ends) is not int or not 0 < self.begins < self.ends
                 or type(self.allow_wallet) is not bool):
             raise ValueError('Invalid native Testnet exchange window')
+        if self.sponsor is not None and not isinstance(self.sponsor, CompanySwapGrant):
+            raise ValueError('Invalid sponsor authority')
 
     def is_open(self, now):
         return self.begins <= now < self.ends
@@ -75,12 +99,17 @@ class NativeDeedSwapGate:
             _, _, action, operation, suffix = match.groups()
             method = scope.get('method')
             query = scope.get('query_string', b'')
-            saved_read = operation and method == 'GET' and suffix in (None, 'wallet-review') and not query
+            review = 'sponsor-review' if permit.sponsor is not None else 'wallet-review'
+            reply = 'sponsor-return' if permit.sponsor is not None else 'wallet-return'
+            saved_read = operation and method == 'GET' and suffix in (None, review) and not query
             preview = action == 'preview' and method == 'GET' and (
                 not query or re.fullmatch(rb'expiresAt=[1-9][0-9]{0,11}', query))
             write = method == 'POST' and not query and (
-                action == 'fee-coins' or suffix in ('wallet-review', 'wallet-return', 'submit'))
+                (action == 'fee-coins' and permit.sponsor is None) or suffix in (review, reply, 'submit'))
             if saved_read or (permit.is_open(self.clock()) and (preview or (permit.allow_wallet and write))):
                 return await self.native({**scope, SCOPE: permit}, receive, send)
+        elif (match and isinstance(self.retained, NativeDeedSwapGate)
+              and match.groups()[:2] == (self.retained.permit.vault,self.retained.permit.deed)):
+            return await self.retained(scope, receive, send)
         return await JSONResponse({'detail': {'code': 'DEED_EXCHANGE_WINDOW_CLOSED'}}, status_code=404,
                                   headers={'Cache-Control': 'no-store'})(scope, receive, send)
