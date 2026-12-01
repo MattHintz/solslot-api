@@ -147,7 +147,12 @@ class VaultCardCheckout:
         s=self.settings
         def reauthenticate():
             current,observed=owner_context(request,s,vault)
-            if (current is not customers or observed!=snapshot or getattr(request.app.state,'vault_card_checkout',None) is not self):
+            # The node may have checked the same vault again during the inventory read.
+            previous_check,latest_check=snapshot.get('checkedAt'),observed.get('checkedAt')
+            expected=snapshot
+            if type(previous_check) is int and type(latest_check) is int and latest_check>previous_check:
+                expected={**snapshot,'checkedAt':latest_check}
+            if (current is not customers or observed!=expected or getattr(request.app.state,'vault_card_checkout',None) is not self):
                 raise HTTPException(409,'Vault or card release changed')
         if (vault,collection)!=(self.native.scope.vaultLauncherId,self.native.scope.collectionId):
             return dto(s,vault,collection),None
@@ -308,6 +313,32 @@ async def call(request,response,settings,vault,collection,click=None,purchase=No
 @router.get('/{vault}/card/{collection}')
 async def current_card(vault:Identity,collection:Identity,request:Request,response:Response,settings:Settings=Depends(get_settings),purchase:Hash|None=None):
     return await call(request,response,settings,vault,collection,purchase=purchase)
+
+
+@router.get('/{vault}/card-orders')
+async def card_orders(vault:Identity, request:Request, response:Response, settings:Settings=Depends(get_settings),
+                      before:Hash|None=None):
+    response.headers.update(PRIVATE)
+    try:
+        owner = verify_vault_session(settings,request,vault)
+        if not Path(settings.payment_purchase_db_path).is_file():
+            raise HTTPException(503,'Order history is temporarily unavailable')
+        orders = VaultCardStore.owner_orders(
+            settings.payment_purchase_db_path, vault=vault, owner_key="0x"+bytes(owner.vault_record.owner_pubkey).hex(),
+            auth_type=owner.vault_record.auth_type, generation=settings.deployment_generation_id,
+            network=settings.network, account=settings.stripe_account_id, mode=settings.stripe_mode,before=before)
+        page = dict(schema='solslot.vault-card-order-index.v1',generationId=settings.deployment_generation_id,
+                    network=settings.network,vaultLauncherId=vault,orders=orders[:25])
+        if len(orders)>25:
+            page["nextCursor"] = orders[24]["purchase"]
+        return page
+    except HTTPException as exc:
+        exc.headers = {**(exc.headers or {}),**PRIVATE}
+        raise
+    except LookupError:
+        raise HTTPException(404,'Original order cursor unavailable',headers=PRIVATE) from None
+    except KNOWN_ERRORS:
+        raise HTTPException(503,'Order history is temporarily unavailable',headers=PRIVATE) from None
 
 
 @router.post('/{vault}/card/{collection}/checkout')

@@ -8,11 +8,14 @@ from __future__ import annotations
 import asyncio
 import copy
 import time
+import re
 from dataclasses import dataclass
 from chia_rs.sized_bytes import bytes32
 from starlette.concurrency import run_in_threadpool
 from .credential_ledger import get_credential_ledger, LedgerConflict
-from .generation_customer_identity_context import load_current_identity_profile, select_record_identity_profile
+from .validator_settings import MAX_IDENTITY_PROOF_AGE_SECONDS
+from .generation_customer_identity_context import (load_current_identity_profile, select_record_identity_profile,
+    validated_previous_identity_profile)
 from .generation_customer_identity_scope import current_identity_request, current_identity_settings
 from .generation_customer_execution import saved_customer_operation, validate_customer_bundle
 from .vault_chain_evidence import read_vault_coin
@@ -137,6 +140,61 @@ class CurrentCustomerIdentityRuntime:
                     self.funding_store.latest(launcher) if self.funding_store is not None else None)
                 record={**record,'stampProgress':progress}
             return copy.deepcopy(record)
+
+    def read_saved_progress(self, launcher, owner):
+        """Read saved evidence without granting a historical verifier any signing authority."""
+        try:
+            return self.cached(launcher)
+        except ValueError as exc:
+            if str(exc) != 'CURRENT_ID_PREVIOUS_IN_FLIGHT_REQUIRES_REVIEW':
+                raise
+
+        record = self.ledger.get_enrollment(launcher)
+        current = self.profile()
+        snapshot = self.customers.current_vault_snapshot(launcher)
+        review = 'CURRENT_ID_PREVIOUS_IN_FLIGHT_REQUIRES_REVIEW'
+        binding = (record or {}).get('identityDeployment')
+        receipt = (record or {}).get('receipt')
+        if (not isinstance(binding, dict) or not isinstance(receipt, dict)
+                or owner.owner_key.lower() != snapshot['owner'].lower() or owner.auth_type != snapshot['authType']
+                or snapshot['generationId'] != current.generation_id
+                or not isinstance(binding.get('identityProfileHash'), str)
+                or not re.fullmatch(r'0x[0-9a-f]{64}', binding['identityProfileHash'])
+                or binding['identityProfileHash'] == '0x' + 64 * '0'
+                or binding != {'schema': 'solslot.current-customer-enrollment-binding.v1',
+                               'identityProfileHash': receipt.get('identityProfileHash'),
+                               'generationId': current.generation_id, 'registrationId': snapshot['registrationId']}
+                or receipt.get('generationId') != current.generation_id or receipt.get('genesisArtifactHash') is not None
+                or any(record.get(field) is not None for field in
+                       ('enrollmentPermit', 'permitIssuerSignature', 'permitIssuanceStatus'))):
+            raise ValueError(review)
+
+        proof_time = receipt.get('proofTimestamp')
+        now = int(self.clock())
+        if type(proof_time) is not int or not 0 < proof_time <= now:
+            raise ValueError(review)
+        # Older unpinned profiles can produce an expiration notice, never a
+        # resumable proof. Leave a submitted or partially signed stamp for reconciliation.
+        cutoff = now - MAX_IDENTITY_PROOF_AGE_SECONDS
+        unstamped_expired = (record['status'] == 'evm_confirmed' and proof_time < cutoff
+                and all(receipt.get(field) is None for field in
+                        ('chiaSpendBundleId', 'chiaStampCoinId', 'chiaVaultCoinId', 'confirmedBlockIndex'))
+                and snapshot['vault'].get('identityVerified') is False)
+        if not self.ledger.has_confirmed_enrollment_event(launcher, owner.owner_key, record,
+                unstamped_before=cutoff if unstamped_expired else None):
+            raise ValueError(review)
+        if unstamped_expired:
+            raise ValueError('CURRENT_ID_FRESH_PROOF_REQUIRED')
+
+        previous = validated_previous_identity_profile(self.settings, current)
+        if previous is None or binding['identityProfileHash'] != previous.commitment:
+            raise ValueError(review)
+        with current_identity_request(self.settings, previous, launcher, self.customers,
+                runtime=object(), clock=self.clock, require_fresh=False) as scope:
+            scope.require_record(record)
+        recovery = ('AWAITING_STAMP_AUTHORIZATION' if record['status'] == 'evm_confirmed'
+                    else 'AWAITING_STAMP_RECONCILIATION')
+        return {**record, 'stampRecoveryState': recovery}
 
     async def request_reads(self, launcher, *, include_event=True, all_bridges=False, transaction_hash=None):
         existing=self.ledger.get_enrollment(launcher)

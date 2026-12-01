@@ -243,6 +243,30 @@ async def test_normal_vault_checkout_preparation_and_recovery(tmp_path,monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('change,status', [('newer',200),('older',409),('vault',409),('profile',409)])
+async def test_card_review_while_vault_is_rechecked(tmp_path,monkeypatch,change,status):
+    x=setup(tmp_path,monkeypatch)
+    now=int(time.time())
+    first={**x.r.snapshot,'checkedAt':now-1}
+    second={**first,'checkedAt':now-2 if change=='older' else now}
+    if change=='vault':
+        second['vault']={**first['vault'],'currentCoinId':h(b(99))}
+    if change=='profile':
+        second['profileHash']=h(b(98))
+    snapshots=iter([first,second])
+    monkeypatch.setattr(x.r.customers,'current_vault_snapshot',lambda _:next(snapshots))
+    async with x.client as client:
+        client.cookies.set(credential_auth.VAULT_SESSION_COOKIE,x.r.token)
+        response=await client.get(x.url)
+    assert response.status_code==status
+    if status==200:
+        assert response.json()['state']=='AWAITING_RESERVATION'
+        assert response.json()['quantity']==2
+    assert x.store.by_release(x.n.release_id) is None
+    assert not x.seen
+
+
+@pytest.mark.asyncio
 async def test_closed_or_substituted_custody_never_calls_stripe(tmp_path,monkeypatch):
     x=setup(tmp_path,monkeypatch)
     async with x.client as c:
@@ -467,3 +491,31 @@ async def test_production_router_mount_uses_owner_cookie(tmp_path,monkeypatch):
         resp=await client.get(x.url)
         assert resp.status_code==200,resp.text
         assert resp.json()['state']=='AWAITING_RESERVATION' and resp.json()['quantity']==2
+
+
+@pytest.mark.asyncio
+async def test_private_order_history_available_when_sales_closed(tmp_path, monkeypatch):
+    x = setup(tmp_path, monkeypatch)
+    order = (await x.n.reconstruct(x.r.customers, x.r.snapshot)).order
+    x.store.save(order)
+    x.s.vault_card_checkout_enabled = False
+    url = f"/customer/purchases/{order.vault_launcher_id}/card-orders"
+    async with x.client as client:
+        assert (await client.get(url)).status_code == 401
+        client.cookies.set(credential_auth.VAULT_SESSION_COOKIE, x.r.token)
+        result = await client.get(url)
+        assert result.status_code == 200 and result.headers["cache-control"] == "private, no-store"
+        assert result.json()["orders"] == [{"collection": order.collection_id, "purchase": order.purchase_id}]
+        assert (await client.get(url, params={"before": order.purchase_id})).json()["orders"] == []
+        assert (await client.get(url, params={"before": "0x"+"01"*32})).status_code == 404
+        assert (await client.get(url.replace(order.vault_launcher_id, order.collection_id))).status_code == 403
+        scope = dict(vault=order.vault_launcher_id, owner_key=order.owner_key, auth_type=order.owner_auth_type,
+                     generation=order.generation_id, network=order.network, account=order.account_id, mode=order.mode)
+        for key in scope:
+            assert x.store.owner_orders(x.s.payment_purchase_db_path, **{**scope, key: "different"}) == []
+        unavailable = tmp_path / 'uninitialized-order-journal.sqlite3'
+        x.s.payment_purchase_db_path = str(unavailable)
+        assert (await client.get(url)).status_code == 503 and not unavailable.exists()
+        unavailable.touch()
+        assert (await client.get(url)).status_code == 503 and unavailable.stat().st_size == 0
+        assert not x.seen

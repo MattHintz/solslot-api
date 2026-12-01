@@ -1,6 +1,5 @@
 """Native customer ID lifecycle. No administrator login or legacy admission."""
 from typing import Annotated
-import json
 import logging
 import re
 from fastapi import APIRouter,Depends,HTTPException,Request,Response
@@ -10,6 +9,7 @@ from .config import Settings,get_settings
 from .credential_auth import verify_vault_session,VaultSessionResponse,vault_session_fingerprint
 from .generation_customer_routes import CurrentGeneration,Identity,_origin,_runtime as customers_runtime
 from .generation_customer_identity_runtime import CurrentCustomerIdentityRuntime
+from .validator_settings import MAX_IDENTITY_PROOF_AGE_SECONDS
 from .generation_customer_identity_scope import current_identity_request
 from .zkpassport_enrollments import RecordProofRequest,SubmitChiaStampRequest,RelayChallengeRequest
 from .zkpassport_relay import RelayRequest,BlsRelayRequest
@@ -57,6 +57,8 @@ def failure(exc):
     safe=code if isinstance(code,str) and re.fullmatch(r'CURRENT_ID_[A-Z_]{1,80}',code) else 'CURRENT_ID_STEP_UNAVAILABLE'
     message={
         'CURRENT_ID_UNAVAILABLE':'Current Testnet ID setup is not ready yet.',
+        'CURRENT_ID_FRESH_PROOF_REQUIRED':'The previous ID check expired before Chia confirmed it. A fresh check is required for this vault.',
+        'CURRENT_ID_PREVIOUS_IN_FLIGHT_REQUIRES_REVIEW':'A saved ID check from a previous verifier needs review before verification can continue.',
         'CURRENT_ID_OWNER_CHANGED':'Reconnect the owner wallet for this vault before continuing your saved check.',
         'CURRENT_ID_RUNTIME_CHANGED':'ID setup is updating. Your vault and saved check are preserved; try again shortly.',
         'CURRENT_ID_FEE_CAP_EXCEEDED':'Chia Testnet11 is busy and the required fee exceeds the approved limit. Your approval is saved; resume it when fees fall. No transaction was sent.',
@@ -79,35 +81,53 @@ def failure(exc):
 
 def saved_stamp_recovery_available(service,settings,launcher,record,verified):
     """Read-only hint, never a quorum, funding or transaction authorization."""
-    if (not getattr(settings,'generation_customer_identity_recovery_enabled',False)
-            or verified.auth_type!='evm' or record is None or record.get('status')!='evm_confirmed'):
+    if (not getattr(settings, 'generation_customer_identity_recovery_enabled', False)
+            or verified.auth_type != 'evm' or record is None or record.get('status') != 'evm_confirmed'
+            or record.get('stampRecoveryState') is not None):
         return False
     try:
         from .validator_quorum import CurrentIdentityClaim
-        row=service.ledger.get_stamp_attempt(launcher)
-        if (not row or row['bundle_hex'] is not None or row['dispatch_status']!='not_submitted'
-                or row['dispatch_count']!=0):return False
-        claim=CurrentIdentityClaim.model_validate(json.loads(row['claim_json']))
-        return (claim.canonical_hash()==row['claim_hash'] and claim.vault_launcher_id==launcher
-            and claim.generation_id==settings.deployment_generation_id and claim.owner_auth_type==3
-            and int(service.clock())-claim.current_timestamp>90)
-    except (ValueError,KeyError,TypeError):return False
+        from solslot_puzzles.vault_driver import AUTH_TYPE_SECP256K1
+        pins = service.profile()
+        now = int(service.clock())
+        receipt = record.get('receipt') or {}
+        binding = record.get('identityDeployment') or {}
+        if (binding.get('identityProfileHash') != pins.commitment or receipt.get('identityProfileHash') != pins.commitment
+                or service.authority is None or service.funding_store is None or service.fee_submitter is None
+                or not service.ledger.has_confirmed_enrollment_event(launcher, verified.owner_key, record)):
+            return False
+        service.authority.require_live(pins, now)
+        row = service.ledger.get_stamp_attempt(launcher)
+        if (not row or row['bundle_hex'] is not None or row['dispatch_status'] != 'not_submitted'
+                or row['dispatch_count'] != 0):
+            return False
+        claim = CurrentIdentityClaim.model_validate_json(row['claim_json'])
+        return (claim.canonical_hash() == row['claim_hash'] and claim.vault_launcher_id == launcher
+            and claim.generation_id == settings.deployment_generation_id and claim.identity_profile_hash == pins.commitment
+            and claim.owner_auth_type == AUTH_TYPE_SECP256K1 and claim.owner_key.lower() == verified.owner_key.lower()
+            and claim.evm_transaction_hash == receipt['evmTxHash'] and claim.evm_block_number == receipt['evmConfirmedBlockIndex']
+            and claim.bridge_coin_id == record['bridgeCoinId'] and claim.identity_attest_root == receipt['identityAttestRoot']
+            and claim.scoped_nullifier == receipt['scopedNullifier'] and claim.validator_message == receipt['validatorMessage']
+            and claim.proof_timestamp == receipt['proofTimestamp'] and 0 <= now - claim.proof_timestamp <= MAX_IDENTITY_PROOF_AGE_SECONDS
+            and now - claim.current_timestamp > 90)
+    except (ValueError, KeyError, TypeError):
+        return False
 
 
 @router.get('/profile')
 async def profile(request:Request,response:Response,settings:Configured):
     response.headers['Cache-Control']='no-store'
     try:
-        service=runtime(request,settings);pins=service.profile();enabled=False
+        service=runtime(request,settings);pins=service.profile();authority_live=False
         if service.authority is not None:
-            try:service.authority.require_live(pins,int(service.clock()));enabled=service.compatibility_ready(pins)
+            try:service.authority.require_live(pins,int(service.clock()));authority_live=True
             except ValueError:pass
         from .generation_customer_identity_context import validated_previous_identity_profile
         previous=validated_previous_identity_profile(settings,pins)
         return {'schema':'solslot.current-customer-identity-runtime.v1','profileHash':pins.commitment,
             'previousProfileHashes':[previous.commitment] if previous else [],
-            'profile':pins.model_dump(mode='json',by_alias=True),'enrollmentEnabled':enabled,
-            'stampEnabled':enabled and service.fee_submitter is not None,
+            'profile':pins.model_dump(mode='json',by_alias=True),'enrollmentEnabled':authority_live and service.compatibility_ready(pins),
+            'stampEnabled':authority_live and service.fee_submitter is not None and service.funding_store is not None,
             'authorityExpiresAt':service.authority.expires_at if service.authority else None,
             'compatibility':getattr(service,'compatibility',{}),
             'observer':service.health}
@@ -127,7 +147,7 @@ async def session(launcher:Identity,request:Request,response:Response,settings:C
 async def enrollment(launcher:Identity,request:Request,response:Response,settings:Configured):
     response.headers['Cache-Control']='no-store'
     try:
-        service=runtime(request,settings);verified=owner(request,settings,launcher);record=service.cached(launcher)
+        service=runtime(request,settings);verified=owner(request,settings,launcher);record=service.read_saved_progress(launcher,verified)
         if record is None:raise HTTPException(404,detail={'code':'CURRENT_ID_NOT_STARTED'})
         if saved_stamp_recovery_available(service,settings,launcher,record,verified):
             return {**record,'stampRecoveryAvailable':True}

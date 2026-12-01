@@ -13,6 +13,7 @@ from .generation_storage import connect_generation_sqlite
 import json
 import hashlib
 import secrets
+import re
 import sqlite3
 import threading
 import time
@@ -304,6 +305,42 @@ class CredentialLedger:
                 (vault_launcher_id,),
             ).fetchone()
         return json.loads(row["record_json"]) if row else None
+
+    def has_confirmed_enrollment_event(self, vault_launcher_id: str, owner_key: str,
+            record: dict[str, Any], *, unstamped_before: int | None = None) -> bool:
+        """Compare the receipt with both the reservation and the independent one-time event."""
+        receipt = record.get("receipt")
+        if not isinstance(receipt, dict) or record.get("vaultLauncherId") != vault_launcher_id:
+            return False
+        pairs = ("vaultLauncherId", "network", "policyVersion", "bridgeCoinId", "bridgeParentId",
+                 "bridgeAmount", "bridgePolicyHash")
+        if (any(receipt.get(field) is None or receipt[field] != record.get(field) for field in pairs)
+                or record.get("network") != "testnet11" or type(record.get("policyVersion")) is not int
+                or record["policyVersion"] != 2 or type(record.get("bridgeAmount")) is not int
+                or record["bridgeAmount"] != 1 or record.get("status") not in
+                    {"evm_confirmed", "stamp_pending", "receipt_syncing"}
+                or type(receipt.get("evmConfirmedBlockIndex")) is not int or receipt["evmConfirmedBlockIndex"] <= 0
+                or not all(isinstance(receipt.get(k), str) and re.fullmatch(r"0x[0-9a-f]{64}", receipt[k])
+                           and receipt[k] != "0x" + "0" * 64
+                           for k in ("evmTxHash", "scopedNullifier", "bridgeCoinId", "bridgeParentId",
+                                     "bridgePolicyHash", "identityAttestRoot", "attestationLeafHash"))):
+            return False
+        with self._lock:
+            row = self._conn.execute("""
+                SELECT e.record_json FROM enrollments AS e
+                JOIN evm_events AS v ON v.vault_launcher_id=e.vault_launcher_id
+                  AND v.owner_key=e.owner_key AND v.bridge_coin_id=e.bridge_coin_id
+                WHERE e.vault_launcher_id=? AND e.owner_key=? AND e.bridge_coin_id=?
+                  AND e.network=? AND e.policy_version=? AND e.status=?
+                  AND v.transaction_hash=? AND v.scoped_nullifier=? AND v.block_number=?
+                  AND (? IS NULL OR (v.recorded_at < ? AND NOT EXISTS (
+                      SELECT 1 FROM enrollment_stamp_attempts AS s WHERE s.vault_launcher_id=e.vault_launcher_id)))
+                """, (vault_launcher_id, owner_key.lower(), record["bridgeCoinId"],
+                      record["network"], record["policyVersion"], record["status"],
+                      receipt["evmTxHash"], receipt["scopedNullifier"], receipt["evmConfirmedBlockIndex"],
+                      unstamped_before, unstamped_before)
+            ).fetchone()
+        return row is not None and json.loads(row["record_json"]) == record
 
     def get_stamp_attempt(self, vault_launcher_id: str) -> Optional[dict[str, Any]]:
         with self._lock:
