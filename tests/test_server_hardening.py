@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 import httpx
@@ -352,6 +353,52 @@ async def test_request_timeout_returns_bounded_gateway_timeout() -> None:
     assert response.status_code == 504
     assert response.json() == {"detail": "Request processing timed out."}
     assert response.headers["x-content-type-options"] == "nosniff"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method,suffix", [("GET", ""), ("POST", "/checkout")])
+async def test_active_private_test_card_proof_can_outlast_ordinary_deadline(method, suffix):
+    settings = _staging(network="testnet11", vault_card_checkout_enabled=True, request_timeout_seconds=0.01)
+    app = _app(settings)
+    order = SimpleNamespace(vaultLauncherId="0x" + "11" * 32, collectionId="0x" + "22" * 32,
+                            validFrom=int(time.time()) - 60, expiresAt=int(time.time()) + 60)
+    app.state.vault_card_checkout = SimpleNamespace(native=SimpleNamespace(scope=order))
+    path = f"/customer/purchases/{order.vaultLauncherId}/card/{order.collectionId}{suffix}"
+
+    @app.api_route(path, methods=[method])
+    async def bounded_proof():
+        await asyncio.sleep(0.05)
+        return {"ok": True}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://test") as client:
+        reply = await client.request(method, path)
+        assert reply.status_code == 200
+        assert reply.headers["x-content-type-options"] == "nosniff"
+        assert (await client.get("/slow")).status_code == 504
+
+
+def test_card_limit_applies_only_to_enrolled_test_order_and_active_window():
+    settings = _staging(network="testnet11", vault_card_checkout_enabled=True)
+    now = int(time.time())
+    order = SimpleNamespace(vaultLauncherId="0x" + "11" * 32, collectionId="0x" + "22" * 32,
+                            validFrom=now - 60, expiresAt=now + 60)
+    state = SimpleNamespace(vault_card_checkout=SimpleNamespace(native=SimpleNamespace(scope=order)))
+    middleware = ServerHardeningMiddleware(None, settings=settings)
+    path = f"/customer/purchases/{order.vaultLauncherId}/card/{order.collectionId}"
+    base = {"method": "GET", "path": path, "app": SimpleNamespace(state=state)}
+    assert middleware._request_timeout(base) == 108
+    for method, other in [("POST", path), ("GET", path + "/checkout"), ("PATCH", path + "/checkout"),
+                          ("GET", path.replace(order.vaultLauncherId, "0x" + "33" * 32)),
+                          ("GET", path.replace(order.collectionId, "0x" + "44" * 32)),
+                          ("GET", "/customer/session/" + order.vaultLauncherId)]:
+        assert middleware._request_timeout({**base, "path": other, "method": method}) == 30
+    assert middleware._request_timeout({**base, "app": None}) == 30
+    for override in ({"network": "mainnet"}, {"vault_card_checkout_enabled": False}):
+        assert ServerHardeningMiddleware(None, settings=settings.model_copy(update=override))._request_timeout(base) == 30
+    order.validFrom = now + 10
+    assert middleware._request_timeout(base) == 30
+    order.validFrom, order.expiresAt = now - 60, now
+    assert middleware._request_timeout(base) == 30
 
 
 @pytest.mark.asyncio

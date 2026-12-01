@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any, Mapping
 
@@ -159,7 +160,7 @@ class ServerHardeningMiddleware:
         try:
             await asyncio.wait_for(
                 self.app(scope, limited_receive, hardened_send),
-                timeout=self.settings.request_timeout_seconds,
+                timeout=self._request_timeout(scope),
             )
         except TimeoutError:
             if not response_started:
@@ -168,6 +169,23 @@ class ServerHardeningMiddleware:
                     status_code=504,
                     detail="Request processing timed out.",
                 )
+
+    def _request_timeout(self, scope: Mapping[str, Any]) -> float:
+        ordinary = self.settings.request_timeout_seconds
+        if self.settings.network != "testnet11" or not self.settings.vault_card_checkout_enabled:
+            return ordinary
+        service = getattr(getattr(scope.get("app"), "state", None), "vault_card_checkout", None)
+        if service is None:
+            return ordinary
+        order = service.native.scope
+        if not order.validFrom <= time.time() < order.expiresAt:
+            return ordinary
+        path = f"/customer/purchases/{order.vaultLauncherId}/card/{order.collectionId}"
+        if (scope.get("method"), scope.get("path")) in (("GET", path), ("POST", path + "/checkout")):
+            # The native handler bounds work at 105 seconds. Leave room for its response
+            # before the enrolled private proxy's 110-second deadline.
+            return 108.0
+        return ordinary
 
     def _recovery_store(self) -> Any:
         if self._genesis_store is None:
