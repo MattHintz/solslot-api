@@ -1,5 +1,6 @@
 """Construct an order-scoped Testnet worker without providing a public fee submitter."""
 
+import logging
 import os
 import stat
 
@@ -9,13 +10,39 @@ from .stripe_delivery_store import get_stripe_delivery_store
 from .stripe_delivery_worker import StripeDeliveryWorker, StripeDeliveryWorkerConfig
 from .vault_card_native import VaultCardNative
 
+logger = logging.getLogger(__name__)
+
+# This SHA-256 commits to the two deeds, buyer vault, fees and exact Testnet window.
+EASTMORELAND_CARD_RELEASE = "0xccdcf4b4405b7718d6797f6db537a50df31b0e7d4133f0e0d910a6b7272d94d7"
+
 
 class CardPrimary:
     """Use the selected native primary for canonical inputs, outputs and mempool observations."""
 
-    def __init__(self, provider):
+    def __init__(self, provider, *, external_advice_limit=None):
         self.provider = provider
         self.primary = provider.primary
+        self.external_advice_limit = external_advice_limit
+
+    @classmethod
+    def for_release(cls, provider, release_id, fee_cap, settings):
+        if release_id != EASTMORELAND_CARD_RELEASE:
+            return cls(provider)
+        if not settings.protocol_fee_native_admission_enabled:
+            raise ValueError("The approved card fee requires primary native admission")
+        # Compare unbuffered advice with the remaining budget before rounding.
+        # Native admission and the sponsor-inclusive reprice use the ordinary submitter.
+        limit = fee_cap * 10_000 // settings.protocol_fee_estimate_buffer_bps
+        return cls(provider, external_advice_limit=limit)
+
+    async def get_cost_fee_advice(self, *, cost, target_seconds):
+        advice = await self.provider.get_cost_fee_advice(cost=cost, target_seconds=target_seconds)
+        if (self.external_advice_limit is not None and advice is not None
+                and advice.source == "coinset-advisory" and advice.tier.fee_mojos > self.external_advice_limit):
+            logger.info("vault_card_external_advice_over_budget cost=%d fee_mojos=%d limit_mojos=%d",
+                        cost, advice.tier.fee_mojos, self.external_advice_limit)
+            return None
+        return advice
 
     async def get_coin_record_by_name(self, coin):
         return await self.provider.get_coin_record_by_name_primary(coin)
@@ -32,7 +59,6 @@ class CardPrimary:
         if name.endswith("_primary") or name in {
             "_primary_inputs_clear",
             "get_fee_estimate",
-            "get_cost_fee_advice",
             "primary_expiry_input_evidence",
             "push_tx_confirmed_in_primary_mempool",
             "observe_exact_protocol_bundle",
@@ -114,7 +140,7 @@ def build_worker(app, settings, executor):
     cap = min(native.scope.maximumFeePerStageMojos, settings.protocol_maximum_fee_mojos)
     if not 0 < settings.protocol_minimum_fee_mojos <= cap:
         raise ValueError("Card fee minimum exceeds approved cap")
-    primary = CardPrimary(app.state.coinset)
+    primary = CardPrimary.for_release(app.state.coinset, native.release_id, cap, settings)
     submitter = ProtocolBundleSubmitter(
         provider=primary,
         faucet=till,
