@@ -2407,6 +2407,8 @@ async def _resume_swap_execution(request, settings, store, operation_hash):
         if record.status != "PREPARED" or record.transaction_id is not None:
             raise ValueError("Sols swap has no recoverable exact execution")
         return None
+    if "buyerFunding" in execution:
+        raise ValueError("Buyer-funded settlement must use the authenticated current vault operation")
     submitter = getattr(request.app.state, "protocol_submitter", None)
     if not isinstance(submitter, ProtocolBundleSubmitter):
         raise HTTPException(status_code=503, detail="Protocol submission recovery is unavailable.")

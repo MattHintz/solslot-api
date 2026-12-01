@@ -169,6 +169,48 @@ class SolsSwapStore:
                 )
             """)
 
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS sols_swap_buyer_wallet_reviews (
+                    operation_hash TEXT PRIMARY KEY,
+                    session_fingerprint TEXT NOT NULL,
+                    review_digest TEXT NOT NULL,
+                    review_json TEXT NOT NULL
+                )
+            """)
+
+    def save_buyer_wallet_review(self, operation_hash, session_fingerprint, review):
+        from .sols_swap_funding import canonical, digest
+
+        encoded, identity = canonical(review), digest(review)
+        with self._transaction() as connection:
+            existing = connection.execute("SELECT * FROM sols_swap_buyer_wallet_reviews WHERE operation_hash=?",
+                                          (operation_hash,)).fetchone()
+            if existing is not None:
+                if (existing["session_fingerprint"], existing["review_digest"], existing["review_json"]) != (
+                    session_fingerprint, identity, encoded,
+                ):
+                    raise ValueError("This operation already has a different wallet review")
+                return identity
+            if connection.execute("SELECT 1 FROM sols_swap_executions WHERE operation_hash=?",
+                                  (operation_hash,)).fetchone() is not None:
+                raise ValueError("A signed operation cannot acquire a different review")
+            connection.execute("INSERT INTO sols_swap_buyer_wallet_reviews VALUES (?,?,?,?)",
+                               (operation_hash, session_fingerprint, identity, encoded))
+        return identity
+
+    def buyer_wallet_review(self, operation_hash, session_fingerprint):
+        from .sols_swap_funding import digest
+
+        with self._lock, self._connect() as connection:
+            row = connection.execute("SELECT * FROM sols_swap_buyer_wallet_reviews WHERE operation_hash=?",
+                                     (operation_hash,)).fetchone()
+        if row is None or row["session_fingerprint"] != session_fingerprint:
+            raise ValueError("No wallet review is available to this session")
+        review = json.loads(row["review_json"])
+        if digest(review) != row["review_digest"] or review["operationHash"] != operation_hash:
+            raise ValueError("The stored wallet review no longer matches its identity")
+        return row["review_digest"], review
+
     @staticmethod
     def _expire_funding(connection) -> None:
         # Only private, unsealed fee signatures may expire. An execution has
@@ -249,6 +291,17 @@ class SolsSwapStore:
             if row is None:
                 raise ValueError("prepared Sols swap operation does not exist")
             record = self._record(row)
+            review = connection.execute(
+                "SELECT review_digest, session_fingerprint FROM sols_swap_buyer_wallet_reviews WHERE operation_hash=?",
+                (operation_hash,),
+            ).fetchone()
+            funding = execution.get("buyerFunding", {})
+            if not isinstance(funding, dict):
+                raise ValueError("Malformed buyer funding binding")
+            if (funding.get("reviewHash"), funding.get("sessionFingerprint")) != (
+                (review["review_digest"], review["session_fingerprint"]) if review is not None else (None, None)
+            ):
+                raise ValueError("The signed execution must use its saved wallet session and review")
             bundle = validate_execution(execution, pool_input_id=record.pool_input_coin_id,
                                         pool_output_id=record.expected_pool_output_coin_id)
             existing = connection.execute("SELECT * FROM sols_swap_executions WHERE operation_hash=?",

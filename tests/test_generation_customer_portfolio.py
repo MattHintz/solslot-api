@@ -61,12 +61,17 @@ async def test_current_owner_dashboard_native_empty_outage_auth_and_gate(custome
         # All routes outside the current read contract go to the retained gate.
         await send({'type':'http.response.start','status':503,'headers':[]})
         await send({'type':'http.response.body','body':b'closed'})
-    gated = CurrentCustomerReadGate(inner, retained=retained_closed)
+    from solslot_api.generation_deed_swap_scope import NativeDeedSwapScope, NativeDeedSwapGate
+    previous = CurrentCustomerReadGate(inner, retained=retained_closed)
+    grant = NativeDeedSwapScope(p.settings.deployment_generation_id, saved['vaultLauncherId'],
+                                '0x'+'a1'*32, '0x'+'a2'*32, 1, 2**32)
+    gated = NativeDeedSwapGate(inner, previous, grant)
     async def origin_proxy(scope, receive, send):
         # Existing Apache ProxyPass strips this public prefix before the
         # gate/API receive a request; browser cookies use the full URL.
         if scope['type'] == 'http':
-            scope = {**scope, 'path': scope['path'].removeprefix('/protocol-api/next'), 'root_path': ''}
+            scope = {**scope, 'path': scope['path'].removeprefix('/protocol-api/next'),
+                     'raw_path': scope['raw_path'].removeprefix(b'/protocol-api/next'), 'root_path': ''}
         return await gated(scope, receive, send)
     p.app.routes[-1].app = origin_proxy
     path = '/protocol-api/next/customer/vaults/'+saved['vaultLauncherId']+'/journey'
@@ -75,6 +80,14 @@ async def test_current_owner_dashboard_native_empty_outage_auth_and_gate(custome
         raise AssertionError('portfolio status must not sign, fund, reserve or submit')
     monkeypatch.setattr(p.runtime.faucet, 'sign_delegated_spend', never)
     monkeypatch.setattr(p.runtime.submitter, 'submit', never, raising=False)
+    preview = path.removesuffix('/journey') + '/deed-swaps/0x'+'a1'*32+'/preview'
+    blocked = await p.client.get(preview)
+    assert blocked.status_code == 409, blocked.text
+    assert blocked.json()['detail']['code'] == 'DEED_SWAP_PREVIEW_CHANGED'
+    assert blocked.headers['cache-control'] == 'no-store'
+    foreign = preview.replace(saved['vaultLauncherId'], '0x'+'c1'*32)
+    assert (await p.client.get(foreign)).status_code == 404
+    assert p.node.pushes == pushes and p.node.selections == selections
     for _ in range(3):
         response = await p.client.get(path)
         assert response.status_code == 200, response.text
