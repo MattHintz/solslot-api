@@ -179,6 +179,8 @@ async def fixture(tmp_path, monkeypatch):
         client.headers["Origin"] = x.s.vault_card_return_origin
         args = dict(purchaseId=o.purchase_id, batchHash=o.batch_hash, intent="prepare")
         assert (await client.post(x.url + "/checkout", json=args)).status_code == 200
+    # The durable buyer request wakes the worker that submits the reservation.
+    await x.service.advance(x.app, x.r.customers, x.r.snapshot, o)
     x.confirm_chain(ev)
     await x.service.advance(x.app, x.r.customers, x.r.snapshot, o)
     x.s.alpha_writes_enabled = x.s.minting_enabled = False
