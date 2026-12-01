@@ -243,6 +243,30 @@ async def test_normal_vault_checkout_preparation_and_recovery(tmp_path,monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('change,status', [('newer',200),('older',409),('vault',409),('profile',409)])
+async def test_card_review_while_vault_is_rechecked(tmp_path,monkeypatch,change,status):
+    x=setup(tmp_path,monkeypatch)
+    now=int(time.time())
+    first={**x.r.snapshot,'checkedAt':now-1}
+    second={**first,'checkedAt':now-2 if change=='older' else now}
+    if change=='vault':
+        second['vault']={**first['vault'],'currentCoinId':h(b(99))}
+    if change=='profile':
+        second['profileHash']=h(b(98))
+    snapshots=iter([first,second])
+    monkeypatch.setattr(x.r.customers,'current_vault_snapshot',lambda _:next(snapshots))
+    async with x.client as client:
+        client.cookies.set(credential_auth.VAULT_SESSION_COOKIE,x.r.token)
+        response=await client.get(x.url)
+    assert response.status_code==status
+    if status==200:
+        assert response.json()['state']=='AWAITING_RESERVATION'
+        assert response.json()['quantity']==2
+    assert x.store.by_release(x.n.release_id) is None
+    assert not x.seen
+
+
+@pytest.mark.asyncio
 async def test_closed_or_substituted_custody_never_calls_stripe(tmp_path,monkeypatch):
     x=setup(tmp_path,monkeypatch)
     async with x.client as c:

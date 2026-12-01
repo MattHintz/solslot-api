@@ -147,7 +147,12 @@ class VaultCardCheckout:
         s=self.settings
         def reauthenticate():
             current,observed=owner_context(request,s,vault)
-            if (current is not customers or observed!=snapshot or getattr(request.app.state,'vault_card_checkout',None) is not self):
+            # The node may have checked the same vault again during the inventory read.
+            previous_check,latest_check=snapshot.get('checkedAt'),observed.get('checkedAt')
+            expected=snapshot
+            if type(previous_check) is int and type(latest_check) is int and latest_check>previous_check:
+                expected={**snapshot,'checkedAt':latest_check}
+            if (current is not customers or observed!=expected or getattr(request.app.state,'vault_card_checkout',None) is not self):
                 raise HTTPException(409,'Vault or card release changed')
         if (vault,collection)!=(self.native.scope.vaultLauncherId,self.native.scope.collectionId):
             return dto(s,vault,collection),None
