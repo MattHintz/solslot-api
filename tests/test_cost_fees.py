@@ -133,6 +133,57 @@ async def test_rpc_adapter_sends_only_cost_and_checks_it_before_network():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("approved,source,advisory,estimate,congested,expected", [
+    (True, "coinset-advisory", 17, 3, False, 4),
+    (True, "coinset-advisory", 16, 3, False, 20),
+    (True, "coinset-advisory", 17, 17, False, None),
+    (True, "coinset-advisory", 17, 3, True, None),
+    (True, "primary", 17, 3, False, None),
+    (False, "coinset-advisory", 17, 3, False, None),
+])
+async def test_exact_card_order_prices_each_bundle_using_native_admission(
+    approved, source, advisory, estimate, congested, expected
+):
+    from solslot_api.vault_card_runtime import CardPrimary, EASTMORELAND_CARD_RELEASE
+
+    puzzle = Program.to((1, [[51, bytes32(b'2' * 32), 1]]))
+    coin = Coin(bytes32(b'1' * 32), puzzle.get_tree_hash(), uint64(1))
+    bundle = SpendBundle([make_spend(coin, puzzle, Program.to(0))], G2Element())
+    capacity = 55_000_000_000
+    response = {"target_times": [300], "estimates": [estimate], "full_node_synced": True,
+                "peak_height": 5_000_000, "mempool_size": capacity if congested else 0,
+                "mempool_max_size": capacity, "last_peak_timestamp": int(time.time()),
+                "node_time_utc": int(time.time())}
+
+    async def node_quote(**kwargs):
+        assert kwargs["require_primary"] and kwargs["spend_bundle"] == bundle.to_json_dict()
+        return response
+
+    async def cost_quote(*, cost, target_seconds):
+        values = tiers(cost)
+        values["estimates"]["standard"]["fee"] = advisory
+        return parse_tiers(values, cost=cost, target_seconds=target_seconds, source=source)
+
+    config = SimpleNamespace(protocol_fee_native_admission_enabled=True, protocol_fee_estimate_buffer_bps=12_500)
+    provider = SimpleNamespace(primary=object(), get_fee_estimate=node_quote, get_cost_fee_advice=cost_quote)
+    release_id = EASTMORELAND_CARD_RELEASE if approved else "0x" + "7" * 64
+    primary = CardPrimary.for_release(provider, release_id, 20, config)
+    policy = ProtocolFeePolicy(native_admission_enabled=True, cost_fee_tiers_enabled=True,
+                               maximum_mojos=20, estimate_buffer_bps=12_500)
+    submitter = ProtocolBundleSubmitter(provider=primary, faucet=Faucet.from_seed_hex("01" * 32, "testnet11"),
+                                        policy=policy)
+    if expected is None:
+        with pytest.raises(ProtocolSubmissionError, match="exceeds the existing limit"):
+            await submitter._estimate_fee(bundle)
+    else:
+        assert await submitter._estimate_fee(bundle) == expected
+
+    config.protocol_fee_native_admission_enabled = False
+    with pytest.raises(ValueError, match="requires primary native admission"):
+        CardPrimary.for_release(provider, EASTMORELAND_CARD_RELEASE, 20, config)
+
+
+@pytest.mark.asyncio
 async def test_advisory_timeout_is_bounded_and_outage_has_a_retry_cooldown():
     import asyncio
     now, calls, cancelled = [1000.0], [], []
