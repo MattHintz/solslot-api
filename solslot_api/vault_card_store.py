@@ -6,6 +6,7 @@ import re
 import sqlite3
 from contextlib import closing,contextmanager
 from dataclasses import asdict,dataclass,replace
+from pathlib import Path
 from .generation_storage import connect_generation_sqlite
 from solslot_puzzles.payment_artifacts_v3 import purchase_batch_from_json,purchase_batch_to_json
 
@@ -106,6 +107,37 @@ class VaultCardStore:
     def by_session(self,session_id):return self._one("session_id",session_id)
     def by_release(self,release_id):return self._one("release_id",release_id)
     def by_payment_intent(self,payment_intent_id):return self._one("payment_intent_id",payment_intent_id)
+
+    @staticmethod
+    def owner_orders(path, *, vault, owner_key, auth_type, generation, network, account, mode, before=None, limit=26):
+        # Use the immutable owner and generation written when the order was created.
+        scope = """json_extract(document, '$.vault_launcher_id')=? AND json_extract(document, '$.owner_key')=?
+                   AND json_extract(document, '$.owner_auth_type')=? AND json_extract(document, '$.generation_id')=?
+                   AND json_extract(document, '$.network')=? AND json_extract(document, '$.account_id')=?
+                   AND json_extract(document, '$.mode')=?"""
+        values = (vault, owner_key, auth_type, generation, network, account, mode)
+        journal = Path(path).resolve(strict=True)
+        with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            has_marker = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deployment_generation_binding'").fetchone()
+            if has_marker or journal.parent.parent.name == "generations":
+                marker = db.execute("SELECT generation_id, network FROM deployment_generation_binding").fetchall()
+                if len(marker) != 1 or tuple(marker[0]) != (generation, network):
+                    raise ValueError("Order history generation changed")
+            after = ""
+            if before:
+                cursor = db.execute("SELECT rowid FROM vault_card_orders WHERE purchase_id=? AND "+scope,
+                                    (before,*values)).fetchone()
+                if cursor is None:
+                    raise LookupError("Original order cursor unavailable")
+                after = " AND rowid < ?"
+                values += (cursor[0],)
+            return [dict(collection=row["collection"], purchase=row["purchase_id"]) for row in db.execute(
+                """SELECT json_extract(document, '$.collection_id') AS collection, purchase_id
+                   FROM vault_card_orders WHERE """ + scope + after + " ORDER BY rowid DESC LIMIT ?", (*values,limit)
+            )]
 
     def save(self,order):
         order.check()

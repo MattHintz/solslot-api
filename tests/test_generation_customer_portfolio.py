@@ -171,3 +171,21 @@ async def test_sgt_is_scoped_to_exact_current_vault_not_matching_browser_owner(c
         sgt_bindings=p.index.anchor.issuance.bindings(), provider=p.node,
         metadata_for_edition=lambda _: pytest.fail('no deed held'))
     assert result['balances']['sgtMojos'] == '0'
+
+
+def test_thumbnails_come_from_the_sealed_collection_media():
+    from solslot_api.generation_customer_portfolio import collection_thumbnail
+    media = [
+        {'role': 'floorplan', 'mimeType': 'image/png', 'uris': ['https://example.org/plan.png']},
+        {'role': 'gallery', 'mimeType': 'image/jpeg', 'uris': ['https://example.org/site.jpg'], 'alt': 'Site'},
+        {'role': 'hero', 'mimeType': 'image/webp', 'uris': ['ipfs://cid', 'https://example.org/render.webp'],
+         'alt': 'Proposed exterior rendering'},
+    ]
+    assert collection_thumbnail({'media': media}) == {
+        'url': 'https://example.org/render.webp', 'alt': 'Proposed exterior rendering',
+        'alternatives': [{'url': 'https://example.org/site.jpg', 'alt': 'Site'}]}
+    assert collection_thumbnail({'media': media[:2]})['alt'] == 'Site'
+    assert collection_thumbnail({'media': media[:1]}) is None
+    assert collection_thumbnail({}) is None
+    assert collection_thumbnail({'media': [None, {'role': 'hero', 'mimeType': 'image/png', 'uris': None}]}) is None
+    assert collection_thumbnail({'media': media + media}) == collection_thumbnail({'media': media})

@@ -583,6 +583,11 @@ async def test_native_current_checkout_delivery_and_fee_boundaries(core,tmp_path
     assert len(portfolio['holdings'])==1
     assert portfolio['holdings'][0]['deedCoinId']==h(delivered.name())
     assert portfolio['holdings'][0]['sharePpm']==terms.share_ppm
+    holding=portfolio['holdings'][0]
+    official=source['canonicalMetadata']
+    assert official['deedAllocation'][holding['deedNumber']-1]['deedId']==holding['deedId']
+    from solslot_api.generation_customer_portfolio import collection_thumbnail
+    assert holding['collectionImage']==collection_thumbnail(official)
     assert portfolio['verification']['mintedDeedsChecked']==25
     assert portfolio['vault']['identityConfirmed']
     assert not portfolio['capabilities']['primaryPurchase']['available']

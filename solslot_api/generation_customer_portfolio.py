@@ -36,6 +36,31 @@ def h(value):
     return '0x' + value.hex()
 
 
+def collection_thumbnail(metadata):
+    """Use the sealed property's cover, or its first other property image."""
+    media = metadata.get('media')
+    if not isinstance(media, list):
+        return None
+    images = []
+    seen = set()
+    for item in sorted((value for value in media if isinstance(value, dict)),
+                       key=lambda value: value.get('role') != 'hero'):
+        if (item.get('role') not in ('hero', 'gallery', 'site', 'rendering')
+                or not str(item.get('mimeType', '')).startswith('image/')
+                or not isinstance(item.get('uris'), list)):
+            continue
+        url = next((uri for uri in item['uris'] if isinstance(uri, str) and uri.startswith('https://')), None)
+        if url and url not in seen:
+            images.append({'url': url, 'alt': item.get('alt') if isinstance(item.get('alt'), str) else ''})
+            seen.add(url)
+    if not images:
+        return None
+    cover, *alternatives = images
+    if alternatives:
+        cover['alternatives'] = alternatives
+    return cover
+
+
 class PrimarySingletonReader:
     """Adapt the generic executed-singleton reader without advisory fallback."""
     def __init__(self, provider):
@@ -186,6 +211,7 @@ async def read_current_portfolio(*, snapshot, evidence, sgt_bindings, provider,
                 'deedCoinId': tip.live.coin_id, 'collectionId': metadata['collectionId'],
                 'collectionSlug': metadata['collectionId'], 'collectionTitle': metadata['title'],
                 'collectionSummary': metadata.get('summary'), 'metadataRoot': h(edition.metadata_root),
+                'collectionImage': collection_thumbnail(metadata), 'deedNumber': offset + 1,
                 'sharePpm': terms.share_ppm, 'parValueMojos': str(edition.rows[offset].sealed_par_mojos),
                 'assetClass': edition.asset_class, 'chainVerified': True,
                 'confirmedHeight': tip.live.confirmed_height, 'custody': 'P2_VAULT'}

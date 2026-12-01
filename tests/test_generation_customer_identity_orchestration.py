@@ -153,7 +153,13 @@ async def test_current_identity_get_is_pure_and_mutations_require_exact_generati
     app=FastAPI();app.include_router(router);app.state.generation_customers=customers;app.state.generation_customer_identity=service
     app.dependency_overrides[get_settings]=lambda:settings
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='https://test',headers={'Origin':'https://test'}) as client:
-        assert (await client.get('/customer/identity/profile')).json()['enrollmentEnabled'] is False
+        public = (await client.get('/customer/identity/profile')).json()
+        assert public['enrollmentEnabled'] is False and public['stampEnabled'] is False
+        service.fee_submitter = object()
+        service.funding_store = object()
+        public = (await client.get('/customer/identity/profile')).json()
+        assert public['stampEnabled'] is True and public['enrollmentEnabled'] is False
+        service.fee_submitter = None
         service.compatibility={'status':'READY','checkedAt':1000,'profileHash':pins.commitment,
             'proofVersions':list(pins.accepted_proof_versions),'blockNumber':123}
         assert (await client.get('/customer/identity/profile')).json()['enrollmentEnabled'] is True
