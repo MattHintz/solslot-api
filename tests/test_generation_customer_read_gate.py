@@ -8,18 +8,30 @@ from solslot_api.generation_customer_portfolio_routes import router as portfolio
 
 
 def test_every_current_owner_status_get_has_web_gate_parity():
+    private_reads = {
+        '/customer/vaults/{launcher}/deed-swaps/{deed}/preview',
+        '/customer/vaults/{launcher}/deed-swaps/{deed}/operations/{operation}',
+        '/customer/vaults/{launcher}/deed-swaps/{deed}/operations/{operation}/wallet-review',
+    }
+    scoped = set()
     checked = []
     for surface in (router, session_router, identity_router, portfolio_router):
         for route in surface.routes:
             if 'GET' not in route.methods:
                 continue
             path = re.sub(r'\{[^}]+\}', '0x'+'a1'*32, route.path)
+            if route.path in private_reads:
+                # The pinned one-deed host gate alone admits these operations.
+                assert not any(current_read_allowed(method, path) for method in ('GET', 'HEAD', 'POST'))
+                scoped.add(route.path)
+                continue
             assert current_read_allowed('GET', path), route.path
             assert current_read_allowed('HEAD', path), route.path
             assert not current_read_allowed('POST', path), route.path
             checked.append(route.path)
     assert '/customer/vaults/{launcher}/journey' in checked
     assert len(checked) >= 8
+    assert scoped == private_reads
 
 
 @pytest.mark.parametrize('method,path', [

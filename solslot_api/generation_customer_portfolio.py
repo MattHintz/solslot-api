@@ -17,6 +17,9 @@ from chia_rs import Coin
 from chia_rs.sized_bytes import bytes32
 from solslot_puzzles.generation_mint import GenerationMint
 from solslot_puzzles.generation_pool import GenerationPool
+from solslot_puzzles.generation_registry import PauseScope
+from solslot_puzzles.generation_statutes import GenerationStatutes
+from .generation_deed_swap import current_collections
 from solslot_puzzles.generation_sgt import SGTOutput
 from solslot_puzzles.generation_vault import sgt_owner
 from solslot_puzzles.holdings import HoldingKind
@@ -209,6 +212,7 @@ async def read_current_portfolio(*, snapshot, evidence, sgt_bindings, provider,
                 raise ValueError('portfolio public metadata differs from minted allocation')
             return {'deedId': allocation['deedId'], 'deedLauncherId': h(terms.deed_launcher_id),
                 'deedCoinId': tip.live.coin_id, 'collectionId': metadata['collectionId'],
+                'protocolCollectionId': h(edition.collection),
                 'collectionSlug': metadata['collectionId'], 'collectionTitle': metadata['title'],
                 'collectionSummary': metadata.get('summary'), 'metadataRoot': h(edition.metadata_root),
                 'collectionImage': collection_thumbnail(metadata), 'deedNumber': offset + 1,
@@ -227,18 +231,37 @@ async def read_current_portfolio(*, snapshot, evidence, sgt_bindings, provider,
     closed = {'available': False, 'state': 'NOT_YET_AVAILABLE',
         'reason': 'This action is not enabled for the current Testnet release.', 'path': '/'}
     verified = snapshot['vault']['identityVerified']
+    checked = int(time.time()) if checked_at is None else checked_at
+    capabilities = {name: dict(closed) for name in ('primaryPurchase', 'solsToDeed', 'deedToSols', 'bridge', 'liquidity')}
+    if holdings:
+        by_deed = {h(item.terms.deed_launcher_id): edition.collection for edition, _, item in originals}
+        statutes = next((item for item in evidence.economic_components.values() if isinstance(item.state, GenerationStatutes)), None)
+        current_values = {r.collection_id for r in current_collections(statutes)
+                          if r.status == 1 and r.valid_after <= checked < r.valid_until} if statutes else set()
+        if evidence.registry.state.pause_mask & PauseScope.NEW_OFFERS:
+            reason = 'The Testnet exchange is paused. Your SmartDeeds remain in your vault.'
+        else:
+            for item in holdings:
+                item['canPreviewDeedSwap'] = verified and by_deed[item['deedLauncherId']] in current_values
+            if any(item['canPreviewDeedSwap'] for item in holdings):
+                capabilities['deedToSols']['state'] = 'PREVIEW'
+                reason = 'Preview the payout and check wallet availability.'
+            elif not verified:
+                reason = 'Complete your vault’s private ID check to preview a swap.'
+            else:
+                reason = 'Your SmartDeeds are in this vault. A current, approved collection value is required to quote a swap.'
+        capabilities['deedToSols']['reason'] = reason
     return {'schemaVersion': 1, 'network': 'testnet11',
         'vault': {'launcherId': h(launcher), 'authType': snapshot['authType'],
             'identityConfirmed': verified, 'eligibilityReason': None if verified else 'FRESH_ID_REQUIRED'},
         'balances': {'solsMojos': str(sols), 'solsCoverage': 'CURRENT_GENERATION_VAULT',
             'sgtMojos': str(sgt), 'sgtLockedMojos': str(locked), 'sgtCoverage': 'CURRENT_GENERATION_LEDGER'},
         'holdings': holdings, 'vouchers': [], 'pendingOperations': [], 'recentActivity': [],
-        'opportunities': [], 'capabilities': {name: dict(closed) for name in
-            ('primaryPurchase', 'solsToDeed', 'deedToSols', 'bridge', 'liquidity')},
+        'opportunities': [], 'capabilities': capabilities,
         'recommendedAction': {'kind': 'EXPLORE' if verified else 'VERIFY_IDENTITY',
             'label': 'Explore properties' if verified else 'Continue private ID check',
             'path': '/' if verified else '/verify-identity'},
         'verification': {'holdingsSource': 'CURRENT_GENERATION_PRIMARY_NODE',
-            'generationId': h(generation), 'checkedAt': int(time.time()) if checked_at is None else checked_at,
+            'generationId': h(generation), 'checkedAt': checked,
             'verifiedHoldingCount': len(holdings), 'rejectedHoldingCandidateCount': rejected,
             'marketOutcome': 'PAUSED', 'mintedDeedsChecked': len(originals)}}
