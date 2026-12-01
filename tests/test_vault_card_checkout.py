@@ -190,6 +190,40 @@ async def test_retry_same_deeds_after_confirmed_timeout(tmp_path,monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_buyer_can_read_saved_reservation_while_node_confirmation_is_blocked(tmp_path, monkeypatch):
+    from solslot_api.protocol_funding_store import ProtocolFundingStore
+
+    x = setup(tmp_path, monkeypatch)
+    x.app.state.stripe_delivery_worker.submitter.funding_store = ProtocolFundingStore(str(tmp_path/'funding.db'))
+    worker_started = asyncio.Event()
+    node_response = asyncio.Event()
+
+    async def wait_for_node(*_args, **_kwargs):
+        worker_started.set()
+        await node_response.wait()
+
+    monkeypatch.setattr(x.service, 'advance', wait_for_node)
+    worker = asyncio.create_task(x.service.run(x.app))
+    try:
+        async with x.client as client:
+            client.cookies.set(credential_auth.VAULT_SESSION_COOKIE, x.r.token)
+            client.headers['Origin'] = x.s.vault_card_return_origin
+            review = (await client.get(x.url)).json()
+            request = dict(purchaseId=review['purchaseId'], batchHash=review['batchHash'], intent='prepare')
+            async with asyncio.timeout(5):
+                accepted = await client.post(x.url+'/checkout', json=request)
+                await worker_started.wait()
+                receipt = await client.get(x.url, params={'purchase': review['purchaseId']})
+            assert accepted.json()['reservationRequested'] and accepted.json()['checkoutUrl'] is None
+            assert receipt.json()['state'] == 'AWAITING_RESERVATION'
+            assert receipt.json()['deedLauncherIds'] == review['deedLauncherIds']
+            assert not receipt.json()['paymentReceived'] and not x.seen
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_normal_vault_checkout_preparation_and_recovery(tmp_path,monkeypatch):
     x=setup(tmp_path,monkeypatch)
     async with x.client as client:
@@ -211,6 +245,13 @@ async def test_normal_vault_checkout_preparation_and_recovery(tmp_path,monkeypat
         made=await client.post(path,json=args)
         assert made.status_code==200,made.text
         assert made.json()['reservationRequested'] and made.json()['checkoutUrl'] is None and not x.seen
+        assert x.service.reservation_requested.is_set()
+        saved=x.store.by_release(x.n.release_id)
+        assert saved.purchase_id==args['purchaseId']
+        pending=await client.get(x.url,params={'purchase':saved.purchase_id})
+        assert pending.json()['state']=='AWAITING_RESERVATION' and pending.json()['reservationRequested']
+        # A restart before the first worker tick resumes the same durable intent.
+        await x.service.advance(x.app,x.r.customers,x.r.snapshot,saved)
         evidence=await x.n.reconstruct(x.r.customers,x.r.snapshot)
         purchase=x.purchases.get(args['purchaseId'])
         assert purchase.inventory_state=='SUBMITTED' and purchase.offer_artifact['vaultCredentialReceipt']['ownerKey']==evidence.order.owner_key

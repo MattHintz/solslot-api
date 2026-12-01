@@ -77,6 +77,7 @@ class VaultCardCheckout:
         self.settings,self.native,self.store,self.purchases,self.provider=settings,native,store,purchases,provider
         self.clock=clock
         self.lock=asyncio.Lock()
+        self.reservation_requested = asyncio.Event()
 
     @classmethod
     def configured(cls,settings):
@@ -104,7 +105,7 @@ class VaultCardCheckout:
             return False
         return True
 
-    async def advance(self,app,customers,snapshot,previous,*,observed=None):
+    async def advance(self,app,customers,snapshot,previous):
         if not self.active_time() or not self.integrations() or previous.session_id:
             return
         dispatch=self.store.dispatch(previous.purchase_id)
@@ -114,12 +115,12 @@ class VaultCardCheckout:
             if allocation and allocation['state']=='ALLOCATED' and allocation['binding']==bound(previous):
                 # The buyer's payment click verifies coverage again before opening Stripe.
                 return
-        evidence=observed[0] if observed is not None else await self.native.reconstruct(customers,snapshot)
+        evidence=await self.native.reconstruct(customers,snapshot)
         if not same_original(evidence.order,previous):
             raise ValueError('Retained card purchase changed')
         if card_status(app,self.settings,previous):
             return
-        stage=observed[1] if observed is not None else await self.native.stage(evidence,customers.provider)
+        stage=await self.native.stage(evidence,customers.provider)
         if dispatch:
             if stage[0]=='CONFIRMED' and await current_card_coverage(app,self.settings,previous,now=int(self.clock())):
                 await self.provider.recover_session(previous,self.store,now=int(self.clock()))
@@ -133,6 +134,7 @@ class VaultCardCheckout:
 
     async def run(self,app):
         while True:
+            self.reservation_requested.clear()
             try:
                 async with self.lock:
                     customers=getattr(app.state,'generation_customers',None)
@@ -141,7 +143,10 @@ class VaultCardCheckout:
                         await self.advance(app,customers,customers.current_vault_snapshot(old.vault_launcher_id),old)
             except (*KNOWN_ERRORS,HTTPException) as exc:
                 LOG.warning('Card reservation pending (%s)',type(exc).__name__)
-            await asyncio.sleep(10)
+            try:
+                await asyncio.wait_for(self.reservation_requested.wait(), timeout=10)
+            except TimeoutError:
+                pass
 
     async def handle(self,request,vault,collection,click,customers,snapshot):
         s=self.settings
@@ -195,7 +200,9 @@ class VaultCardCheckout:
                 return result('UNAVAILABLE',order)
             if not old:
                 old=self.store.save(order)
-            await self.advance(request.app,customers,snapshot,old,observed=(evidence,stage))
+                # The journal is durable before the buyer sees an acknowledgement.
+                # The existing worker rechecks ownership and both inputs before submitting.
+                self.reservation_requested.set()
             return result('AWAITING_RESERVATION',old)
         if not old or stage[0]!='CONFIRMED':
             return result('AWAITING_RESERVATION',order)
