@@ -53,7 +53,7 @@ def funding_identity(submitter, evidence, binding, operation, expires):
     return dict(operationHash=operation, protocolCandidateHash=hx(evidence.candidate_hash),
                 binding=binding, quoteExpiresAt=expires, policy=asdict(submitter.policy),
                 feeTillPuzzleHash=hx(submitter.faucet.address_puzzle_hash),
-                backingMojos=str(evidence.required_backing_mojos), costUpperBound=COST_UPPER_BOUND)
+                backingMojos=str(evidence.required_backing_mojos), costUpperBound=getattr(submitter, "cost_upper_bound", COST_UPPER_BOUND))
 
 
 def funding_conditions(evidence, coin, fee, change_hash, expires):
@@ -160,8 +160,11 @@ async def reserve_funding(submitter, store, evidence, binding, operation, expire
                     or funding_identity(submitter, evidence, binding, operation, expires) != identity):
                 raise ValueError("swap funding authorization or quote expired")
             spend, conditions = funding_spend(submitter, evidence, coin, fee, expires)
-            private_bundle = SpendBundle([spend], G2Element.from_bytes(
-                submitter.faucet.sign_delegated_spend(coin, conditions)))
+            if hasattr(submitter, "sign_saved_funding"):
+                signature = await submitter.sign_saved_funding(operation, coin, conditions)
+            else:
+                signature = submitter.faucet.sign_delegated_spend(coin, conditions)
+            private_bundle = SpendBundle([spend], G2Element.from_bytes(signature))
             review = dict(schemaVersion=1, status="FUNDING_RESERVED", **identity,
                 feeCoinId=hx(coin.name()), feeMojos=str(fee), feeTargetSeconds=submitter.policy.target_seconds,
                 fundingCoinSpend=public_spend(spend), ownerAuthorization="PENDING", consensusValidated=False)
@@ -179,7 +182,7 @@ async def estimate_swap_fee(submitter):
     # A review snapshot already enforces the primary node and replays its quote.
     # Outside that scope, require a fresh primary-only quote explicitly.
     response = await submitter.provider.get_fee_estimate(target_times=[submitter.policy.target_seconds],
-        cost=COST_UPPER_BOUND, require_primary=active_snapshot() is None)
+        cost=getattr(submitter, "cost_upper_bound", COST_UPPER_BOUND), require_primary=active_snapshot() is None)
     estimates = response.get("estimates")
     if (response.get("target_times") != [submitter.policy.target_seconds]
             or not isinstance(estimates, list) or len(estimates) != 1

@@ -12,6 +12,7 @@ from .credential_auth import verify_vault_session, vault_session_fingerprint
 from .generation_customer_routes import Identity, _runtime
 from .generation_deed_swap_scope import require_exchange_scope
 from .generation_deed_swap_wallet import BuyerDepositFeeTooLow, BuyerSelection, WalletReturn, wallet_review
+from .generation_sponsored_deed_swap import SponsorReviewRequest, SponsorReturn, sponsor_policy, sponsored_wallet_review
 from .generation_customer_portfolio import read_current_portfolio, h
 from .generation_public_catalog import confirmed_catalog_entry
 from .collection_endpoints import get_collection_store
@@ -116,7 +117,16 @@ async def preview_deed_swap(launcher: Identity, deed: Identity, response: Respon
                 ready = receipt.quote_expires_at <= permit.ends
             except HTTPException:
                 pass
-        return {'buyerWalletReady': ready, 'network': 'testnet11', 'generationId': snapshot['generationId'], 'vaultLauncherId': launcher,
+        sponsor = {}
+        if permit.sponsor is not None:
+            try:
+                owner = _current_swap_owner(launcher, deed, request, runtime, settings, writing=False)
+                result = await sponsor_policy(getattr(request.app.state,'generation_swap_sponsor',None),
+                                              runtime, owner, permit, candidate)
+                sponsor = dict(sponsoredWalletReady=True,sponsorPolicy=result)
+            except (ValueError, RuntimeError):
+                sponsor = dict(sponsoredWalletReady=False)
+        return {**sponsor, 'buyerWalletReady': ready, 'network': 'testnet11', 'generationId': snapshot['generationId'], 'vaultLauncherId': launcher,
                 'deedLauncherId': deed, 'operationHash': h(receipt.operation_hash), 'expiresAt': receipt.quote_expires_at,
                 'payoutSolsMojos': str(receipt.deed_to_sols_quote.seller_sols_mojos),
                 'backingMojos': str(candidate.required_backing_mojos), 'state': 'PREVIEW',
@@ -130,6 +140,11 @@ async def preview_deed_swap(launcher: Identity, deed: Identity, response: Respon
             'message':'The network could not verify this preview. Try again.'},headers={'Cache-Control':'no-store'}) from exc
 
 
+def _sponsor_grant_hash(permit):
+    from .sols_swap_funding import digest
+    return digest(permit.sponsor.public()) if permit.sponsor is not None else None
+
+
 def _current_swap_owner(launcher, deed, request, runtime, settings, *, writing):
     permit = require_exchange_scope(settings, request, launcher, deed, new=writing)
     session = verify_vault_session(settings, request, launcher)
@@ -137,7 +152,8 @@ def _current_swap_owner(launcher, deed, request, runtime, settings, *, writing):
     if snapshot["owner"].lower() != session.owner_key.lower() or snapshot["authType"] != session.auth_type:
         raise HTTPException(403, detail={"code": "CURRENT_PORTFOLIO_OWNER_CHANGED"})
     return dict(snapshot, vaultSessionFingerprint=vault_session_fingerprint(session.session_id),
-                authorizedDeedCoin=permit.custody_coin, exchangeEnds=permit.ends)
+                authorizedDeedCoin=permit.custody_coin, exchangeEnds=permit.ends,
+                sponsorGrantHash=_sponsor_grant_hash(permit))
 
 
 async def _buyer_operation(launcher, deed, operation, request, context, settings, *, submit):
@@ -256,6 +272,53 @@ class DepositFeeKeys(Model):
     expires_at: int = Field(alias="expiresAt", strict=True, gt=0)
     public_keys: list[str] = Field(alias="publicKeys", min_length=1, max_length=32)
     key_kind: Literal["raw", "synthetic"] = Field(alias="publicKeyKind")
+
+
+async def _sponsor_review(launcher, deed, operation, request, response, context, settings, *, review=None, returned=None):
+    from .generation_customer_routes import _origin
+    from .sols_swaps import _swap_lock
+    from .protocol_submission import ProtocolSubmissionError
+
+    writing = review is not None or returned is not None
+    response.headers['Cache-Control'] = 'no-store'
+    if writing:
+        _origin(request, settings)
+    permit = require_exchange_scope(settings, request, launcher, deed, new=writing)
+    runtime, _ = context
+    store = getattr(request.app.state, 'sols_swap_store', None)
+    if permit.sponsor is None or store is None:
+        raise HTTPException(503, detail={'code': 'COMPANY_SWAPS_UNAVAILABLE'},headers={'Cache-Control':'no-store'})
+    def authorize():
+        return _current_swap_owner(launcher, deed, request, runtime, settings, writing=writing)
+    try:
+        async with _swap_lock(request):
+            return await sponsored_wallet_review(store=store, runtime=runtime, permit=permit, authorize=authorize,
+                    service=getattr(request.app.state,'generation_swap_sponsor',None),
+                    operation=operation, request=review, returned=returned)
+    except (ValueError, TypeError, KeyError, OverflowError, ProtocolSubmissionError) as exc:
+        raise HTTPException(409,detail={'code':'SPONSORED_SWAP_REVIEW_CHANGED'},
+                            headers={'Cache-Control':'no-store'}) from exc
+    except (RuntimeError, TimeoutError, sqlite3.Error, OSError) as exc:
+        raise HTTPException(503,detail={'code':'SPONSORED_SWAP_CHECK_UNAVAILABLE'},
+                            headers={'Cache-Control':'no-store'}) from exc
+
+
+@router.post("/{launcher}/deed-swaps/{deed}/operations/{operation}/sponsor-review")
+async def prepare_sponsored_swap(launcher: Identity, deed: Identity, operation: Identity, body: SponsorReviewRequest,
+    request: Request, response: Response, context=Depends(_owner_context), settings: Settings=Depends(get_settings)):
+    return await _sponsor_review(launcher,deed,operation,request,response,context,settings,review=body)
+
+
+@router.get("/{launcher}/deed-swaps/{deed}/operations/{operation}/sponsor-review")
+async def restore_sponsored_swap(launcher: Identity, deed: Identity, operation: Identity, request: Request,
+    response: Response, context=Depends(_owner_context), settings: Settings=Depends(get_settings)):
+    return await _sponsor_review(launcher,deed,operation,request,response,context,settings)
+
+
+@router.post("/{launcher}/deed-swaps/{deed}/operations/{operation}/sponsor-return")
+async def seal_sponsored_swap(launcher: Identity, deed: Identity, operation: Identity, body: SponsorReturn,
+    request: Request, response: Response, context=Depends(_owner_context), settings: Settings=Depends(get_settings)):
+    return await _sponsor_review(launcher,deed,operation,request,response,context,settings,returned=body)
 
 
 @router.post("/{launcher}/deed-swaps/{deed}/fee-coins")

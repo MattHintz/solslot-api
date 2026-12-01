@@ -977,6 +977,8 @@ app.include_router(generation_customer_router)
 app.include_router(generation_customer_session_router)
 from .generation_customer_portfolio_routes import router as generation_customer_portfolio_router
 app.include_router(generation_customer_portfolio_router)
+from .generation_verified_transfer_routes import router as generation_verified_transfer_router
+app.include_router(generation_verified_transfer_router)
 from .generation_customer_identity_routes import router as current_customer_identity_router
 app.include_router(current_customer_identity_router)
 from .generation_customer_price_routes import router as current_customer_price_router

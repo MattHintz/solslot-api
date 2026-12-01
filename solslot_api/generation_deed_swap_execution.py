@@ -29,6 +29,7 @@ def _owner(snapshot):
 def retain_signed_deposit(
     store, snapshot, receipt, candidate, signed, *, registry, payer_coin, public_key,
     key_kind, fee_mojos, fee_cap_mojos, height, peak_time, expected_operation, wallet_review_hash=None,
+    sponsor_reservation_hash=None,
 ):
     """Accept a wallet reply against a server-reconstructed, authenticated review."""
     owner = _owner(snapshot)
@@ -58,13 +59,14 @@ def retain_signed_deposit(
     execution = PreparedProtocolBundle(
         bundle, fee_mojos, hx(payer_coin.name()), candidate.required_backing_mojos,
     ).to_json()
+    funding_field = "sponsorFunding" if sponsor_reservation_hash is not None else "buyerFunding"
     execution.update(
         network="testnet11", feeTargetSeconds=300,
-        buyerFunding=dict(
+    )
+    execution[funding_field] = dict(
             owner, feeCapMojos=str(fee_cap_mojos), feeCoinPuzzleHash=hx(payer_coin.puzzle_hash),
             direction="DEED_TO_SOLS", deedLauncherId=deed, operationHash=operation,
             deedCoinId=hx(candidate.coin_spends[candidate.spend_roles.index("held_deed")].coin.name()),
-        ),
     )
     if wallet_review_hash is not None:
         session = snapshot["vaultSessionFingerprint"]
@@ -75,7 +77,16 @@ def retain_signed_deposit(
             or any(saved[k] != value for k, value in owner.items())
         ):
             raise ValueError("The signed operation differs from the retained owner review")
-        execution["buyerFunding"].update(reviewHash=saved_hash, sessionFingerprint=session)
+        if sponsor_reservation_hash is not None:
+            if (saved.get("fundingMode") != "SOL_SLOT_SPONSORED"
+                    or saved.get("reservationHash") != sponsor_reservation_hash
+                    or saved.get("backingMojos") != str(candidate.required_backing_mojos)):
+                raise ValueError("The signed exchange differs from the company funding reservation")
+            from .sols_swap_funding import digest
+            execution["fundingReservationHash"] = sponsor_reservation_hash
+            execution[funding_field].update(reservationHash=sponsor_reservation_hash,
+                                            sponsorGrantHash=digest(saved["sponsorPolicy"]))
+        execution[funding_field].update(reviewHash=saved_hash, sessionFingerprint=session)
     store.record_prepared(
         operation_hash=operation, direction="DEED_TO_SOLS", vault_launcher_id=owner["vaultLauncherId"],
         deed_launcher_id=deed, quote_expires_at=receipt.quote_expires_at,
@@ -83,7 +94,7 @@ def retain_signed_deposit(
         destination_puzzle_hash=hx(receipt.counterparty_puzzle_hash),
     )
     # Claim every input in the same SQLite transaction that seals the signed bytes and amounts.
-    store.reserve_execution(operation, execution)
+    store.reserve_execution(operation, execution, funding_reservation_hash=sponsor_reservation_hash)
     return operation
 
 
@@ -119,12 +130,18 @@ async def recover_buyer_deposit(*, store, provider, authorize, launcher, deed, o
     if not provider.config.primary_required or provider.config.network != "testnet11":
         raise ValueError("A synced Testnet11 primary is required")
     execution = store.execution(operation)
-    if execution is None or not isinstance(execution.get("buyerFunding"), dict):
-        raise ValueError("No buyer-funded signed transaction is retained")
-    bound = execution["buyerFunding"]
+    if execution is None:
+        raise ValueError("No signed transaction is retained")
+    funding_fields = [key for key in ("buyerFunding", "sponsorFunding") if isinstance(execution.get(key), dict)]
+    if len(funding_fields) != 1:
+        raise ValueError("The retained operation has no unique funding source")
+    bound = execution[funding_fields[0]]
 
     def check_owner():
         snapshot = authorize()
+        if funding_fields == ["sponsorFunding"]:
+            if snapshot.get("authType") != "evm" or (send and snapshot.get("sponsorGrantHash") != bound.get("sponsorGrantHash")):
+                raise ValueError("Company-funded exchanges require the original EVM vault and exact active sponsor grant")
         owner = _owner(snapshot)
         if "sessionFingerprint" in bound and snapshot.get("vaultSessionFingerprint") != bound["sessionFingerprint"]:
             raise ValueError("This buyer review requires its original authenticated session")
