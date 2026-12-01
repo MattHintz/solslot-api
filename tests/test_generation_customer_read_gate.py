@@ -12,6 +12,7 @@ def test_every_current_owner_status_get_has_web_gate_parity():
         '/customer/vaults/{launcher}/deed-swaps/{deed}/preview',
         '/customer/vaults/{launcher}/deed-swaps/{deed}/operations/{operation}',
         '/customer/vaults/{launcher}/deed-swaps/{deed}/operations/{operation}/wallet-review',
+        '/customer/vaults/{launcher}/deed-swaps/{deed}/operations/{operation}/sponsor-review',
     }
     scoped = set()
     checked = []
