@@ -145,6 +145,7 @@ async def test_exact_card_order_prices_each_bundle_using_native_admission(
     approved, source, advisory, estimate, congested, expected
 ):
     from solslot_api.vault_card_runtime import CardPrimary, EASTMORELAND_CARD_RELEASE
+    from solslot_api.vault_card_native import EASTMORELAND_DECEMBER_2_RELEASE
 
     puzzle = Program.to((1, [[51, bytes32(b'2' * 32), 1]]))
     coin = Coin(bytes32(b'1' * 32), puzzle.get_tree_hash(), uint64(1))
@@ -168,6 +169,8 @@ async def test_exact_card_order_prices_each_bundle_using_native_admission(
     provider = SimpleNamespace(primary=object(), get_fee_estimate=node_quote, get_cost_fee_advice=cost_quote)
     release_id = EASTMORELAND_CARD_RELEASE if approved else "0x" + "7" * 64
     primary = CardPrimary.for_release(provider, release_id, 20, config)
+    if approved:
+        assert CardPrimary.for_release(provider, EASTMORELAND_DECEMBER_2_RELEASE, 20, config).external_advice_limit == primary.external_advice_limit
     policy = ProtocolFeePolicy(native_admission_enabled=True, cost_fee_tiers_enabled=True,
                                maximum_mojos=20, estimate_buffer_bps=12_500)
     submitter = ProtocolBundleSubmitter(provider=primary, faucet=Faucet.from_seed_hex("01" * 32, "testnet11"),

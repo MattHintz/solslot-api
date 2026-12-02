@@ -8,7 +8,7 @@ from .faucet import Faucet
 from .protocol_submission import ProtocolBundleSubmitter, ProtocolFeePolicy
 from .stripe_delivery_store import get_stripe_delivery_store
 from .stripe_delivery_worker import StripeDeliveryWorker, StripeDeliveryWorkerConfig
-from .vault_card_native import VaultCardNative
+from .vault_card_native import EASTMORELAND_DECEMBER_2_RELEASE, VaultCardNative
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +26,7 @@ class CardPrimary:
 
     @classmethod
     def for_release(cls, provider, release_id, fee_cap, settings):
-        if release_id != EASTMORELAND_CARD_RELEASE:
+        if release_id not in (EASTMORELAND_CARD_RELEASE, EASTMORELAND_DECEMBER_2_RELEASE):
             return cls(provider)
         if not settings.protocol_fee_native_admission_enabled:
             raise ValueError("The approved card fee requires primary native admission")

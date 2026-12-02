@@ -32,6 +32,8 @@ R3_PREPARATION_SENDER = 'f2194a3be59cd9f218fa4f5332381dfedb5e8ca5'
 # Canonical SHA-256 of the reviewed native scope, excluding its opening/closing times and sender amendment.
 R3_ORDER_SCOPE = 'e70b044c0c02b1be722ac9455e8a8acab87d061209e9b48825ee2672d77e6638'
 R3_RETURNED_ORDER_SCOPE = '689207df3452ee57a93ad8220a09ae43c6cee64c6b8dcc6927bd2a5033cf7ac6'
+# Full canonical release, including the successor coins, signer pair, nonces, fee caps and timestamps.
+EASTMORELAND_DECEMBER_2_RELEASE = '0x8fa104a655aa1f5b81835989c3ca6b8cc566ce6daff4acce2e99a64fdcaa4140'
 
 
 class VaultCardRelease(BaseModel):
@@ -74,7 +76,10 @@ class VaultCardRelease(BaseModel):
         if self.senderSourceCommit is not None:
             fixed=self.model_dump(mode='json',exclude={'validFrom','expiresAt','senderSourceCommit'})
             digest=hashlib.sha256(json.dumps(fixed,sort_keys=True,separators=(',',':')).encode()).hexdigest()
-            if self.senderSourceCommit!=R3_SENDER or digest not in (R3_ORDER_SCOPE,R3_RETURNED_ORDER_SCOPE) or self.expiresAt-self.validFrom!=7200:
+            canonical = json.dumps(self.model_dump(mode='json'), sort_keys=True, separators=(',', ':')).encode()
+            exact_release = '0x' + hashlib.sha256(canonical).hexdigest()
+            approved = digest in (R3_ORDER_SCOPE, R3_RETURNED_ORDER_SCOPE) or exact_release == EASTMORELAND_DECEMBER_2_RELEASE
+            if self.senderSourceCommit!=R3_SENDER or not approved or self.expiresAt-self.validFrom!=7200:
                 raise ValueError('Sender amendment requires the exact approved two-hour card release')
         return self
 
