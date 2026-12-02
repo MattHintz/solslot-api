@@ -143,10 +143,10 @@ async def reservations(worker, order, now):
     )
     node = worker.provider.primary
     peak = await release_peak(node, order.network)
-    check(
-        max(now, await canonical_time(node, peak)) + 1920 < order.expires_at,
-        "Card reservation window is too short",
-    )
+    deadline = order.expires_at - 1920
+    if order.session_id:
+        deadline = min(order.session_expires_at or 0, order.expires_at - 120)
+    check(max(now, await canonical_time(node, peak)) < deadline, "Card reservation window is too short")
     for item in items:
         check(
             await inspect_item(node, stored, item, peak) == "UNSPENT"

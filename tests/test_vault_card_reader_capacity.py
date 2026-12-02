@@ -196,3 +196,18 @@ async def test_waiting_receipt_and_stalled_allocation_do_not_claim_funds(tmp_pat
         await protection.allocate_current_card_coverage(f.x.app,f.x.s,f.o,now=f.x.now)
     check.assert_awaited_once()
     assert f.fondos.cards.get(f.o.purchase_id) is None
+
+
+def test_bound_session_uses_original_provider_expiry_and_native_margin(monkeypatch):
+    order = SimpleNamespace(expires_at=10_000, session_id=None, session_expires_at=None)
+    monkeypatch.setattr(settlement, 'time', SimpleNamespace(time=lambda: 9_000))
+    assert settlement.checkout_readiness_seconds(order, 9_000) <= 0
+    order.session_id = 'cs_test_original'
+    assert settlement.checkout_readiness_seconds(order, 9_000) <= 0
+    order.session_expires_at = 9_800
+    assert settlement.checkout_readiness_seconds(order, 9_700) == 90
+    assert settlement.checkout_readiness_seconds(order, 9_790) == 10
+    assert settlement.checkout_readiness_seconds(order, 9_800) <= 0
+    order.session_expires_at = 10_800
+    assert settlement.checkout_readiness_seconds(order, 9_870) == 10
+    assert settlement.checkout_readiness_seconds(order, 9_880) <= 0

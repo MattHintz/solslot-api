@@ -173,8 +173,15 @@ class VaultCardCheckout:
             terminal=card_status(request.app,s,old)
             if terminal:
                 return result(terminal)
-            if self.store.dispatch(old.purchase_id) and not old.session_id and not self.active_time():
-                return result('REVIEW_REQUIRED')
+            if not old.session_id and not self.active_time():
+                dispatch = self.store.dispatch(old.purchase_id)
+                if dispatch and int(self.clock()) < dispatch['session_expires_at']:
+                    reauthenticate()
+                    original = await self.provider.find_dispatched_session(old, dispatch, now=int(self.clock()))
+                    if original is None:
+                        return result('REVIEW_REQUIRED')
+                    reauthenticate()
+                    old = self.store.bind_session(old.purchase_id, original['id'], original.get('payment_intent'))
             if int(self.clock())>=min(old.expires_at,old.session_expires_at or old.expires_at):
                 if old.session_id:
                     return result('PROCESSING')
