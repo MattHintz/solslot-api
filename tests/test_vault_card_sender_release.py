@@ -38,6 +38,24 @@ def test_sender_is_specific_to_approved_source_and_order(change,scope_doc):
     with pytest.raises(ValueError): VaultCardRelease(**{**scope_doc,**change})
 
 
+def test_returned_pair_authorizes_only_its_exact_window_and_fee_scope(scope_doc, monkeypatch):
+    row = dict(scope_doc)
+    canonical = json.dumps(row, sort_keys=True, separators=(',', ':')).encode()
+    monkeypatch.setattr(native, 'R3_ORDER_SCOPE', '0' * 64)
+    monkeypatch.setattr(native, 'EASTMORELAND_DECEMBER_2_RELEASE', '0x' + hashlib.sha256(canonical).hexdigest())
+
+    assert VaultCardRelease.model_validate(row).signerIndices == (0, 1)
+    for changed in (
+        {'validFrom': row['validFrom'] + 1, 'expiresAt': row['expiresAt'] + 1},
+        {'originalCoinIds': list(reversed(row['originalCoinIds']))},
+        {'maximumTotalFeeMojos': row['maximumTotalFeeMojos'] + 1},
+        {'authorizationNonce': '0x' + 'ef' * 32},
+        {'vaultLauncherId': '0x' + 'ee' * 32},
+    ):
+        with pytest.raises(ValueError, match='exact approved two-hour card release'):
+            VaultCardRelease.model_validate({**row, **changed})
+
+
 @pytest.mark.asyncio
 async def test_original_prep_protected_order_and_actual_health_response_must_agree(tmp_path,monkeypatch,scope_doc):
     raw=json.dumps(scope_doc).encode();path=tmp_path/'r3.json';path.write_bytes(raw);path.chmod(0o600)
