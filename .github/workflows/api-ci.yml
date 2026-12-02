@@ -17,7 +17,7 @@ env:
   PROTOCOL_REPOSITORY: MattHintz/solslot-protocol
   # Exact coordinated Testnet11 checkout protocol source.
   # Deployment environment pins remain separately governed.
-  PROTOCOL_REF: 9ea37807ecedf7271779051b67b0d72871bacf8b
+  PROTOCOL_REF: 71c6cc8a4ca56bd88e20b57d46b8c1b0bd211922
 
 jobs:
   test-plan:
