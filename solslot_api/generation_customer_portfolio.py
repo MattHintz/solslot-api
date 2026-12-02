@@ -131,7 +131,7 @@ async def _sols_balance(provider, config, launcher, observed):
 
 
 async def read_current_portfolio(*, snapshot, evidence, sgt_bindings, provider,
-                                 metadata_for_edition, checked_at=None):
+                                 metadata_for_edition, checked_at=None, companion=None):
     generation = bytes32.from_hexstr(snapshot['generationId'])
     launcher = bytes32.from_hexstr(snapshot['vault']['vaultLauncherId'])
     if (snapshot['network'] != 'testnet11' or sgt_bindings.generation != generation
@@ -183,6 +183,12 @@ async def read_current_portfolio(*, snapshot, evidence, sgt_bindings, provider,
     if (len(originals) != mint.state.issued_count or len(originals) > MAX_DEEDS
             or len({item.terms.deed_launcher_id for _, _, item in originals}) != len(originals)):
         raise ValueError('portfolio minted universe exceeds its bound or duplicates a deed')
+    companion_ids = set()
+    if companion:
+        companion_ids = {item.terms.deed_launcher_id for _, _, item in companion.entries}
+        if any(item.terms.deed_launcher_id in companion_ids for _, _, item in originals):
+            raise ValueError('The current and companion issuers claim the same deed')
+        originals.extend(companion.entries)
     limit = asyncio.Semaphore(4)
     primary = PrimarySingletonReader(provider)
 
@@ -205,7 +211,8 @@ async def read_current_portfolio(*, snapshot, evidence, sgt_bindings, provider,
             if len(matching) != 1 or tip.live.puzzle_hash != h(expected) or matching[0].coin.amount != 1:
                 raise ValueError('portfolio singleton custody differs')
             observed.append(matching[0])
-            metadata = metadata_for_edition(edition)
+            is_companion = terms.deed_launcher_id in companion_ids
+            metadata = companion.metadata if is_companion else metadata_for_edition(edition)
             allocation = metadata['deedAllocation'][offset]
             if (allocation['sharePpm'] != terms.share_ppm
                     or int(allocation['parValueMojos']) != edition.rows[offset].sealed_par_mojos):
@@ -217,6 +224,8 @@ async def read_current_portfolio(*, snapshot, evidence, sgt_bindings, provider,
                 'collectionSummary': metadata.get('summary'), 'metadataRoot': h(edition.metadata_root),
                 'collectionImage': collection_thumbnail(metadata), 'deedNumber': offset + 1,
                 'sharePpm': terms.share_ppm, 'parValueMojos': str(edition.rows[offset].sealed_par_mojos),
+                **({'issuerGenerationId': h(companion.mint.generation), 'issuerLauncherId': h(companion.mint.launcher_id),
+                    'canPreviewDeedSwap': False} if is_companion else {}),
                 'assetClass': edition.asset_class, 'chainVerified': True,
                 'confirmedHeight': tip.live.confirmed_height, 'custody': 'P2_VAULT'}
 
@@ -228,6 +237,8 @@ async def read_current_portfolio(*, snapshot, evidence, sgt_bindings, provider,
             raise ValueError('portfolio changed during observation')
     if not await current_evidence_unchanged(evidence, provider=provider):
         raise ValueError('portfolio generation authority changed during observation')
+    if companion:
+        await companion.require_same_tip(provider)
     closed = {'available': False, 'state': 'NOT_YET_AVAILABLE',
         'reason': 'This action is not enabled for the current Testnet release.', 'path': '/'}
     verified = snapshot['vault']['identityVerified']
@@ -242,7 +253,8 @@ async def read_current_portfolio(*, snapshot, evidence, sgt_bindings, provider,
             reason = 'The Testnet exchange is paused. Your SmartDeeds remain in your vault.'
         else:
             for item in holdings:
-                item['canPreviewDeedSwap'] = verified and by_deed[item['deedLauncherId']] in current_values
+                item['canPreviewDeedSwap'] = (verified and 'issuerGenerationId' not in item
+                    and by_deed[item['deedLauncherId']] in current_values)
             if any(item['canPreviewDeedSwap'] for item in holdings):
                 capabilities['deedToSols']['state'] = 'PREVIEW'
                 reason = 'Preview the payout and check wallet availability.'

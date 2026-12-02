@@ -22,6 +22,7 @@ from .faucet import AGG_SIG_ME_DATA
 from .generation_coin_evidence import read_confirmed_coin
 from .generation_customer_context import current_customer_launch_bindings
 from .generation_customer_portfolio import PrimarySingletonReader
+from .generation_companion_pair import read_companion_pair
 from .generation_customer_vault import resolve_native_identity_vault
 from .generation_deed_swap_execution import _require_admission
 from .generation_deed_swap_reader import _parent
@@ -78,6 +79,13 @@ async def read_transfer_inputs(runtime, scope, snapshot):
     history, = (c for c in runtime.index.evidence.economic_components.values() if isinstance(c.state, GenerationMint))
     entries = [item for t in history.transitions if t.edition is not None for item in t.before.inventories(t.edition)
                if hx(item.terms.deed_launcher_id) == scope.deed]
+    issuer = history.state.launcher_id
+    companion = await read_companion_pair(runtime.settings, snapshot, runtime.provider, requested_deed=scope.deed)
+    if companion:
+        if entries:
+            raise ValueError("The current and companion issuers claim the same deed")
+        entries = [item for _,_,item in companion.entries if hx(item.terms.deed_launcher_id) == scope.deed]
+        issuer = companion.mint.launcher_id
     tip = await _singleton_tip(PrimarySingletonReader(runtime.provider),scope.deed)
     if (len(entries) != 1 or tip is None or tip.live.coin_id != scope.custody_coin
             or hx(entries[0].coin.name()) not in {r.coin_id for r in tip.lineage}):
@@ -86,8 +94,10 @@ async def read_transfer_inputs(runtime, scope, snapshot):
                                  bytes32.from_hexstr(scope.custody_coin))
     if record.spent_height:
         raise ValueError("The approved deed coin was spent")
-    held = HeldSmartDeedTip(history.state.launcher_id, bytes32.from_hexstr(scope.deed), puzzle_for_p2_vault(sender.launcher_id),
+    held = HeldSmartDeedTip(issuer, bytes32.from_hexstr(scope.deed), puzzle_for_p2_vault(sender.launcher_id),
                             record.coin, await _parent(runtime.provider,record)).validate()
+    if companion:
+        await companion.require_same_tip(runtime.provider)
     return dict(generation=bytes32.from_hexstr(scope.generation), sender=sender, recipient=recipient, deed=held)
 
 

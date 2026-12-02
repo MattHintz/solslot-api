@@ -1502,6 +1502,8 @@ class Settings(BaseSettings):
     generation_launch_db_path: str = "./state/generation-launch.sqlite3"
     generation_launch_enabled: bool = False
     generation_chain_anchor_path: Optional[str] = None
+    generation_companion_pair_path: Optional[str] = None
+    generation_companion_pair_sha256: Optional[str] = None
     generation_chain_anchor_hash: Optional[str] = Field(default=None,pattern=r"^0x[0-9a-f]{64}$")
     # Public recovery-policy preimages, pinned separately and always checked
     # against the current confirmed identity custody before granting access.
