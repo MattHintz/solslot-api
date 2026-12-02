@@ -6,7 +6,7 @@ from uuid import uuid4
 from tests.fee_neutral_sim_primary import SimPrimary
 from solslot_api.generation_fee_neutral import submit_fee_neutral, JointFeeNeutralAuthority, ACTION
 from solslot_api.protocol_submission import ProtocolSubmissionError
-from solslot_api import protocol_admission
+from solslot_api import protocol_admission, generation_fee_neutral_closeout as closeout
 
 from chia.types.mempool_inclusion_status import MempoolInclusionStatus as Status
 from chia_rs.sized_bytes import bytes32
@@ -27,7 +27,8 @@ CAP = 1_000_000_000
 STEPS=['OPEN_PROPOSAL','ANCHOR_VOTE','FINALIZE_VOTE','APPLY_STATUTES','UNLOCK_STAKES']
 
 @pytest.mark.asyncio
-async def test_real_previous_record_to_same_signed_nav_with_no_treasury_inputs(core,tmp_path,monkeypatch):
+@pytest.mark.parametrize("grace_start", [None, "FINALIZE_VOTE", "APPLY_STATUTES"])
+async def test_real_previous_record_to_same_signed_nav_with_no_treasury_inputs(core,tmp_path,monkeypatch,grace_start):
     c=core
     built,chain=await initialized(c)
     cs=GenerationConsentStore(str(tmp_path/'consent.db'),c.prep.generation_id)
@@ -60,9 +61,19 @@ async def test_real_previous_record_to_same_signed_nav_with_no_treasury_inputs(c
         if version==1:
             assert await c.client.push_tx(bundle)==(Status.SUCCESS,None)
         else:
+            nonlocal authority
+            if kind == grace_start:
+                if int(c.sim.timestamp) < closeout.START:
+                    c.sim.pass_time(uint64(closeout.START-int(c.sim.timestamp)+1))
+                    await c.sim.farm_block()
+                authority=closeout.CloseoutAuthority(authority)
+                await closeout.verify_originals(state_for_gate,authority)
             api_body=NS(generation_id=authority.generation_id,intent_hash=receipt['intentHash'],fee_cap_mojos=int(receipt['feeCapMojos']))
             async def send():
                 return await submit_fee_neutral(state_for_gate,receipt['operationId'],api_body,authority,clock=clock)
+            if isinstance(authority, closeout.CloseoutAuthority):
+                with pytest.raises(ValueError,match='window closed'):
+                    await submit_fee_neutral(state_for_gate,receipt['operationId'],api_body,authority,clock=lambda:closeout.END)
             if kind=='OPEN_PROPOSAL':
                 from dataclasses import replace
                 invalid=NS(**{**vars(api_body),'fee_cap_mojos':0})
@@ -92,6 +103,9 @@ async def test_real_previous_record_to_same_signed_nav_with_no_treasury_inputs(c
             assert (await send())['stage']=='SUBMITTED' and provider.pushes.count(h(bundle.name()))==1
             retained=js.saved_funding(receipt['operationId'])
             assert retained['feeCoinId'] is None and retained['feeMojos']==retained['backingMojos']=='0'
+            if isinstance(authority,closeout.CloseoutAuthority):
+                assert retained['originalAuthority']==authority.original.fingerprint and retained['action']==closeout.ACTION
+            assert retained['authority']==authority.fingerprint
 
         item=c.sim.mempool_manager.get_mempool_item(bundle.name())
         assert item and item.fee==0 and item.cost>0
@@ -100,6 +114,12 @@ async def test_real_previous_record_to_same_signed_nav_with_no_treasury_inputs(c
             cr=await c.client.get_coin_record_by_name(bytes32.from_hexstr(coin_id))
             assert cr and cr.spent_block_index==c.sim.block_height and cr.spent_block_index>before_height
         if version==2:
+            if kind=='OPEN_PROPOSAL' and grace_start is not None:
+                monkeypatch.setattr(closeout,'OPENING_ID',h(bundle.name()))
+                monkeypatch.setattr(closeout,'OPENING_HEIGHT',int(c.sim.block_height))
+                output=next(coin for coin in bundle.additions() if coin not in set(bundle.removals()))
+                record=await c.client.get_coin_record_by_name(output.name())
+                monkeypatch.setattr(closeout,'OPENED_AT',int(record.timestamp))
             restored_journal=GenerationOperationJournal(str(tmp_path/'operations.db'), c.prep.generation_id)
             state_for_gate.generation_operations=restored_journal
             ordinary=await reconcile_saved_operation(restored_journal,receipt['operationId'],provider,clock=clock)
@@ -153,7 +173,7 @@ async def test_real_previous_record_to_same_signed_nav_with_no_treasury_inputs(c
                 c.prep.administrators if x.custody.launcher_id==r.vault_launcher_id)) for r in selected.selected)
             authority=JointFeeNeutralAuthority(ACTION,c.prep.generation_id,publication['proposalId'],publication['packageId'],
                 ballot['packageId'],publication['billHash'],bindings,('ballot:'+ballot['packageId'],*(maintenance_keys[kind] for kind in STEPS[1:])),
-                tuple(raw),now+400,now+8000)
+                tuple(raw),now+400,closeout.START if grace_start else now+8000)
         for participant in ballot['holders']:
             slot=next(i.slot for i in c.prep.administrators if i.custody_owner_public_key==participant['context']['owner']['publicKey'])
             await sign_holder_ballot(ballot['packageId'],participant['request']['sgtCoinId'],sign(participant,keys.PrivateKey(bytes([slot])*32)),

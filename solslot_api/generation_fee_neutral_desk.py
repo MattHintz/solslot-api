@@ -4,6 +4,7 @@ import json
 from uuid import UUID
 
 from .generation_fee_neutral import JointFeeNeutralAuthority, KINDS, _packages
+from . import generation_fee_neutral_closeout as closeout
 from .generation_index import _bounded_file
 
 
@@ -12,7 +13,8 @@ def read_authority(settings):
     raw = _bounded_file(settings.generation_fee_neutral_policy_path, 8192)
     if '0x' + sha256(raw).hexdigest() != settings.generation_fee_neutral_policy_hash:
         raise ValueError('The approved committee policy changed')
-    pins = json.loads(raw)
+    document = json.loads(raw)
+    pins = closeout.unwrap(document)
     scope = JointFeeNeutralAuthority(
         action=pins['action'], generation_id=pins['generationId'], proposal_id=pins['proposalId'],
         consent_id=pins['consentPackageId'], ballot_id=pins['holderPackageId'], bill_hash=pins['billHash'],
@@ -22,6 +24,8 @@ def read_authority(settings):
     for key in scope.request_keys[1:]:
         if str(UUID(key)) != key or UUID(key).version != 4:
             raise ValueError('Invalid maintenance review key')
+    if pins is not document:
+        return {**pins, 'startsAt': closeout.START}, closeout.CloseoutAuthority(scope)
     return pins, scope
 
 
@@ -46,12 +50,15 @@ def authority(settings, state, claims, now, checked=None):
             raise ValueError('The SGT owner or allocation changed')
     if by_vault[scope.holdings[0][1]].custody_owner_public_key != claims.compressed_pubkey:
         return None
+    if isinstance(scope, closeout.CloseoutAuthority):
+        closeout.original_rows(state.generation_operations, scope)
     _packages(state, scope, now)
     return scope
 
 
 def requires_operation(scope, row):
-    if not scope or not row or row['kind'] not in KINDS:
+    if (not scope or not row or row['kind'] not in KINDS
+            or (isinstance(scope, closeout.CloseoutAuthority) and row['kind'] not in closeout.KINDS)):
         return False
     review = row.get('review') or {}
     return (row['network'] == 'testnet11' and row['generationId'] == scope.generation_id
@@ -59,11 +66,16 @@ def requires_operation(scope, row):
 
 
 def next_step(journal, scope, now):
+    if isinstance(scope, closeout.CloseoutAuthority):
+        if not closeout.START <= now < closeout.END:
+            return None, None
+        closeout.original_rows(journal, scope)
     for kind, key in zip(KINDS, scope.request_keys, strict=True):
         row = journal.request_status(key)
         if row is None:
             return (kind, None) if kind != 'OPEN_PROPOSAL' or now < scope.open_before else (None, None)
-        if not requires_operation(scope, row):
+        eligibility = scope.original if isinstance(scope, closeout.CloseoutAuthority) and kind not in closeout.KINDS else scope
+        if not requires_operation(eligibility, row):
             raise ValueError('The saved review differs from the approved sequence')
         if row['stage'] != 'CONFIRMED':
             if kind == 'OPEN_PROPOSAL' and now >= scope.open_before and not row['transactionId']:
@@ -152,6 +164,8 @@ def decorate(reply, state, scope, now):
 
 
 def require_prepare(body, state, scope, now):
+    if isinstance(scope, closeout.CloseoutAuthority) and body.kind not in closeout.KINDS:
+        raise ValueError('Only the final three operations are eligible for closeout')
     kind, row = next_step(state.generation_operations, scope, now)
     if row and row['review'].get('requestKey') == body.request_key:
         if row['review'] == body.document():

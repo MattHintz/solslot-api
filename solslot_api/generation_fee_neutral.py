@@ -8,6 +8,7 @@ from uuid import UUID
 import time
 
 from chia_rs.sized_bytes import bytes32
+from . import generation_fee_neutral_closeout as closeout
 from solslot_api.generation_chain_evidence import resolve_generation_chain
 from solslot_api.generation_coin_evidence import read_confirmed_coin
 from solslot_api.generation_execution import MaintenanceRequest, prepare_maintenance
@@ -101,6 +102,8 @@ def _saved(state,identity,body,a):
     row=journal.status(identity)
     doc=row['review']
     kind=row['kind']
+    if isinstance(a, closeout.CloseoutAuthority):
+        need(kind in closeout.KINDS, 'Only the final three operations are approved for closeout')
     cap=CAP if kind=='OPEN_PROPOSAL' else 0
     need(kind in KINDS and row['network']=='testnet11' and row['generationId']==a.generation_id
          and row['operationId']==identity and row['intentHash']==body.intent_hash and type(body.fee_cap_mojos) is int
@@ -118,7 +121,7 @@ async def _exact_predecessor(state, a, kind):
     need(prev and prev['stage']=='CONFIRMED' and prev['kind']==KINDS[index-1],'Predecessor must confirm')
     retained=journal.saved_funding(prev['operationId'])
     orig=journal.protocol_bundle(prev['operationId'])
-    need(retained and retained==_receipt(a,prev,orig) and prev['transactionId']==bundle_id(orig),
+    need(retained and closeout.proven_receipt(journal,a,prev,orig) and prev['transactionId']==bundle_id(orig),
          'Predecessor was not this exact fee-neutral operation')
     observed=await state.coinset.observe_exact_protocol_bundle(orig.to_json_dict())
     need(observed and observed['status']=='CONFIRMED' and observed['confirmed_height']==prev['confirmedHeight'],
@@ -169,7 +172,8 @@ def _receipt(a,row,bundle):
     tx=bundle_id(bundle)
     return dict(schema=MODE,authority=a.fingerprint,proposalId=a.proposal_id,kind=row['kind'],
                 originalId=tx,spendBundleId=tx,spendBundle=bundle.to_json_dict(),feeMojos='0',backingMojos='0',
-                feeCoinId=None)
+                feeCoinId=None, **({'action': closeout.ACTION, 'originalAuthority': a.original.fingerprint}
+                                 if isinstance(a, closeout.CloseoutAuthority) else {}))
 
 def _claim(journal,identity,document,now):
     encoded=canonical(document)
@@ -261,16 +265,20 @@ async def submit_fee_neutral(state,identity,body,authorization,*,clock=time.time
     document=_receipt(a,row,bundle)
     network=await state.coinset.get_network_info_primary()
     need(network.get('success') is True and network.get('network_name')=='testnet11','Primary Testnet11 required')
+    if isinstance(a, closeout.CloseoutAuthority):
+        need(closeout.START <= int(clock()) < closeout.END, 'The closeout dispatch window closed')
+        await closeout.verify_originals(state, a)
     if retained:
-        need(retained==document,'A different funded transaction is already held')
+        need(closeout.proven_receipt(journal,a,row,bundle),'A different funded transaction is already held')
         if await _observe(state.coinset,journal,row,bundle,clock):
             return journal.status(identity)
+        need(retained == document, 'Observe the original claimed transaction before continuing')
         need(row['stage'] not in ('CONFIRMED','EXPIRED_RECONCILED'),'Original inclusion needs reconciliation')
         if _waiting(journal,identity,int(clock())):
             return journal.status(identity)
     def window():
         now=int(clock())
-        need(now<a.closes_at and (row['kind']!='OPEN_PROPOSAL' or now<a.open_before),
+        need((not isinstance(a,closeout.CloseoutAuthority) or now >= closeout.START) and now<a.closes_at and (row['kind']!='OPEN_PROPOSAL' or now<a.open_before),
              'The approved governance dispatch window closed')
         return now
     _packages(state,a,window())

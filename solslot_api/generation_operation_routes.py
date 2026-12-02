@@ -64,6 +64,10 @@ async def prepare_operation(body:MaintenanceRequest,request:Request,
         if getattr(settings, 'generation_fee_neutral_policy_path', None):
             from .generation_fee_neutral_desk import authority, read_authority, require_prepare
             policy = read_authority(settings)
+            from .generation_fee_neutral_closeout import CloseoutAuthority, KINDS as CLOSEOUT_KINDS
+            if isinstance(policy[1], CloseoutAuthority) and (
+                    body.kind not in CLOSEOUT_KINDS or body.request_key not in policy[1].request_keys[2:]):
+                raise HTTPException(403, detail={'code': 'CLOSEOUT_SCOPE_REQUIRED'})
             if body.request_key in policy[1].request_keys[1:]:
                 now = int(time.time())
                 scope = authority(settings, request.app.state, claims, now, policy)
