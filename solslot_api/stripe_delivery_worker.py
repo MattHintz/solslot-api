@@ -268,12 +268,12 @@ class StripeDeliveryWorker:
                     if (
                         advanced is not None
                         and not advanced.last_error
-                        and operation.payment_rail == PAYMENT_RAIL_STRIPE
-                        and operation.delivery_kind == DELIVERY_SMARTDEED
                         and advanced.state != operation.state
                         and advanced.state in (
                             RECEIPT_FUNDING_PREPARED, RECEIPT_CONFIRMED, DELIVERY_PREPARED
                         )
+                        and operation.payment_rail == PAYMENT_RAIL_STRIPE
+                        and operation.delivery_kind == DELIVERY_SMARTDEED
                     ):
                         self._queue_changed.set()
                     if (polling and advanced is not None and not advanced.last_error
