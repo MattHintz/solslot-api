@@ -14,6 +14,7 @@ from .generation_deed_swap_scope import require_exchange_scope
 from .generation_deed_swap_wallet import BuyerDepositFeeTooLow, BuyerSelection, WalletReturn, wallet_review
 from .generation_sponsored_deed_swap import SponsorReviewRequest, SponsorReturn, sponsor_policy, sponsored_wallet_review
 from .generation_customer_portfolio import read_current_portfolio, h
+from .generation_companion_pair import read_companion_pair
 from .generation_public_catalog import confirmed_catalog_entry
 from .collection_endpoints import get_collection_store
 from .collection_store import CollectionStoreError
@@ -67,9 +68,10 @@ async def current_portfolio(launcher: Identity, request: Request, response: Resp
 
     try:
         async with asyncio.timeout(15):
+            companion = await read_companion_pair(settings, snapshot, runtime.provider)
             result = await read_current_portfolio(snapshot=snapshot, evidence=evidence,
                 sgt_bindings=index.anchor.issuance.bindings(), provider=runtime.provider,
-                metadata_for_edition=metadata)
+                metadata_for_edition=metadata, companion=companion)
         # Long reads cannot outlive native authority freshness or a wallet's
         # observed custody. This getter never refreshes a session or signs.
         latest = runtime.current_vault_snapshot(launcher)
