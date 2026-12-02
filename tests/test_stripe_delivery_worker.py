@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+from dataclasses import replace
+
 from chia.types.blockchain_format.coin import Coin
 from chia.types.blockchain_format.program import Program
 from chia.types.coin_spend import make_spend
@@ -55,6 +58,7 @@ from solslot_api.stripe_delivery_store import (
     FINALIZED,
     PAYMENT_RAIL_BASE_USDC,
     PAYMENT_RAIL_STRIPE,
+    PAYMENT_VERIFIED,
     RECEIPT_CONFIRMED,
     RECEIPT_FUNDING_PREPARED,
     RECEIPT_FUNDING_SUBMITTED,
@@ -186,6 +190,102 @@ def _queued(store):
         evidence={"paymentIntentId": "pi_test"},
         receipt_hash=_hex(_b32(2)),
     )
+
+
+@pytest.mark.asyncio
+async def test_paid_smartdeed_wakes_idle_worker_and_submits_prepared_receipt(tmp_path, monkeypatch):
+    store = StripeDeliveryStore(str(tmp_path / "delivery.db"))
+    worker = _worker(tmp_path, FakeProvider(), FakeSubmitter(), store)
+    worker.config = replace(worker.config, interval_seconds=60.0)
+    monkeypatch.setattr(worker, "_writes_are_open", lambda: True)
+    monkeypatch.setattr(worker, "_rail_is_enabled", lambda operation: True)
+    idle = asyncio.Event()
+    submitted = asyncio.Event()
+    phases = []
+    original_claim = store.claim_next
+
+    def observe_claim(**kwargs):
+        operation = original_claim(**kwargs)
+        if operation is None:
+            idle.set()
+        return operation
+
+    async def advance(operation):
+        phases.append(operation.state)
+        if operation.state == PAYMENT_VERIFIED:
+            return store.record_receipt_prepared(
+                operation.purchase_id, input_coin_id=_hex(_b32(3)), protocol_bundle={},
+                receipt_coin_id=_hex(_b32(4)), receipt_puzzle_hash=_hex(_b32(5)),
+            )
+        if operation.state == RECEIPT_FUNDING_PREPARED:
+            result = store.record_receipt_funding(
+                operation.purchase_id, bundle_id=_hex(_b32(6)), fee_mojos=1,
+                receipt_coin_id=operation.receipt_coin_id,
+                receipt_puzzle_hash=operation.receipt_puzzle_hash,
+                mempool_observed_at="2026-12-02T10:00:00Z",
+            )
+            submitted.set()
+            return result
+        raise AssertionError("A submitted receipt must wait for a chain observation")
+
+    monkeypatch.setattr(store, "claim_next", observe_claim)
+    monkeypatch.setattr(worker, "_advance", advance)
+    await worker.start()
+    try:
+        await asyncio.wait_for(idle.wait(), 3)
+        paid = _queued(store)
+        worker.notify_new_payment(paid)
+        worker.notify_new_payment(paid)
+        await asyncio.wait_for(submitted.wait(), 3)
+        assert phases == [PAYMENT_VERIFIED, RECEIPT_FUNDING_PREPARED]
+        replay = _queued(store)
+        assert replay.state == RECEIPT_FUNDING_SUBMITTED
+        assert replay.attempt_count == 2
+        worker.notify_new_payment(replay)
+        assert not worker._queue_changed.is_set()
+    finally:
+        await asyncio.wait_for(worker.stop(), 3)
+
+
+@pytest.mark.asyncio
+async def test_queue_notification_survives_an_inflight_pass(tmp_path, monkeypatch):
+    store = StripeDeliveryStore(str(tmp_path / "delivery.db"))
+    worker = _worker(tmp_path, FakeProvider(), FakeSubmitter(), store)
+    worker.config = replace(worker.config, interval_seconds=60.0)
+    started = asyncio.Event()
+    finish_pass = asyncio.Event()
+    checked_again = asyncio.Event()
+
+    async def reconcile():
+        if started.is_set():
+            checked_again.set()
+        else:
+            started.set()
+            await finish_pass.wait()
+
+    monkeypatch.setattr(worker, "reconcile_once", reconcile)
+    await worker.start()
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        worker.notify_new_payment(_queued(store))
+        finish_pass.set()
+        await asyncio.wait_for(checked_again.wait(), 3)
+    finally:
+        finish_pass.set()
+        await asyncio.wait_for(worker.stop(), 3)
+
+
+def test_no_accelerated_retries_for_failed_claims_or_other_rails(tmp_path):
+    store = StripeDeliveryStore(str(tmp_path / "delivery.db"))
+    worker = _worker(tmp_path, FakeProvider(), FakeSubmitter(), store)
+    paid = _queued(store)
+    for other in (
+        replace(paid, attempt_count=1),
+        replace(paid, delivery_kind=DELIVERY_SGT),
+        replace(paid, payment_rail=PAYMENT_RAIL_BASE_USDC),
+    ):
+        worker.notify_new_payment(other)
+    assert not worker._queue_changed.is_set()
 
 
 def test_exact_output_manifest_preserves_sgt_quantity_and_multiple_outputs():

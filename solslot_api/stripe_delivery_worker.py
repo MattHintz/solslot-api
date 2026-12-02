@@ -91,6 +91,7 @@ from .public_artifact import load_signed_public_artifact
 from .state import get_registry
 from .stripe_delivery_store import (
     StripeDeliveryNotFound,
+    DELIVERY_SMARTDEED,
     DELIVERY_PREPARED,
     DELIVERY_SUBMITTED,
     DELIVERY_CONFIRMING,
@@ -167,6 +168,7 @@ class StripeDeliveryWorker:
         self._task: asyncio.Task[None] | None = None
         self._last_healthy_queue_pass = 0.0
         self._stop = asyncio.Event()
+        self._queue_changed = asyncio.Event()
         self._advance_lock = asyncio.Lock()
         self._owner = f"stripe-delivery-{id(self):x}"
 
@@ -184,22 +186,33 @@ class StripeDeliveryWorker:
 
     async def stop(self) -> None:
         self._stop.set()
+        self._queue_changed.set()
         if self._task is not None:
             await self._task
             self._task = None
 
     async def _run_forever(self) -> None:
         while not self._stop.is_set():
+            self._queue_changed.clear()
             try:
                 await self.reconcile_once()
             except Exception:  # noqa: BLE001
                 logger.exception("Stripe protocol-asset delivery reconciliation failed")
             try:
                 await asyncio.wait_for(
-                    self._stop.wait(), timeout=self.config.interval_seconds
+                    self._queue_changed.wait(), timeout=self.config.interval_seconds
                 )
             except asyncio.TimeoutError:
                 pass
+
+    def notify_new_payment(self, operation: StripeDeliveryOperation) -> None:
+        if (
+            operation.payment_rail == PAYMENT_RAIL_STRIPE
+            and operation.delivery_kind == DELIVERY_SMARTDEED
+            and operation.state == PAYMENT_VERIFIED
+            and operation.attempt_count == 0
+        ):
+            self._queue_changed.set()
 
     async def reconcile_once(
         self,
@@ -250,6 +263,19 @@ class StripeDeliveryWorker:
             try:
                 async with asyncio.timeout(self.config.advance_timeout_seconds):
                     advanced = await self._advance(operation)
+                    # A prepared transaction can be submitted immediately. A submitted
+                    # transaction still waits for an independent chain observation.
+                    if (
+                        advanced is not None
+                        and not advanced.last_error
+                        and operation.payment_rail == PAYMENT_RAIL_STRIPE
+                        and operation.delivery_kind == DELIVERY_SMARTDEED
+                        and advanced.state != operation.state
+                        and advanced.state in (
+                            RECEIPT_FUNDING_PREPARED, RECEIPT_CONFIRMED, DELIVERY_PREPARED
+                        )
+                    ):
+                        self._queue_changed.set()
                     if (polling and advanced is not None and not advanced.last_error
                             and (not scoped_card or current_card_id is not None)):
                         self._last_healthy_queue_pass = time.monotonic()
