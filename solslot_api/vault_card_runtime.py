@@ -4,35 +4,55 @@ import logging
 import os
 import stat
 
+from chia_rs import Coin
+
 from .faucet import Faucet
 from .protocol_submission import ProtocolBundleSubmitter, ProtocolFeePolicy
 from .stripe_delivery_store import get_stripe_delivery_store
 from .stripe_delivery_worker import StripeDeliveryWorker, StripeDeliveryWorkerConfig
-from .vault_card_native import VaultCardNative
+from .vault_card_native import EASTMORELAND_DECEMBER_2_RELEASE, VaultCardNative
 
 logger = logging.getLogger(__name__)
 
 # This SHA-256 commits to the two deeds, buyer vault, fees and exact Testnet window.
 EASTMORELAND_CARD_RELEASE = "0xccdcf4b4405b7718d6797f6db537a50df31b0e7d4133f0e0d910a6b7272d94d7"
 
+# The eight fee inputs for this single release exclude the separate governance treasury coin.
+EASTMORELAND_FEE_PUZZLE = "0x985f94630074ea217d92a3bbe39813e9d7a1757405773a345b449b699150d8e0"
+EASTMORELAND_DECEMBER_2_FEE_INPUTS = frozenset({
+    "355a26e4247839c1179a2db12f44371ec8bc83b915580d3c6e0503a7b51f2835",
+    "71b717e6991162bcb8018c499e7d1cddde56169c7e38266a46436de4ca1d2bdb",
+    "8daf1125c26b01ba16cda5d68d7197043d6b5be807f5b56e08c20fa1de372529",
+    "be4d26ac0ec7eeb6c77c02f2b3c641297472a4f3e8a333ae3c61f28b05525752",
+    "ca845ce167378e7270327d59417db2cb44524881c757aa8df5cffa0179c69873",
+    "e9ce88ec5ce14169177adb20c4fd4522afe14f544563a3c3b4b2a560f4e8fb06",
+    "ead1c5691f47372be539a081f81d9daa61b0640d1bae183b479f205d210de9a8",
+    "fb2e530781b3555306461adffe370923d2da27aa409165a1b2123cc41de4d65a",
+})
+
 
 class CardPrimary:
     """Use the selected native primary for canonical inputs, outputs and mempool observations."""
 
-    def __init__(self, provider, *, external_advice_limit=None):
+    def __init__(self, provider, *, external_advice_limit=None, funding_inputs=None):
         self.provider = provider
         self.primary = provider.primary
         self.external_advice_limit = external_advice_limit
+        self.funding_inputs = funding_inputs
 
     @classmethod
     def for_release(cls, provider, release_id, fee_cap, settings):
-        if release_id != EASTMORELAND_CARD_RELEASE:
+        if release_id not in (EASTMORELAND_CARD_RELEASE, EASTMORELAND_DECEMBER_2_RELEASE):
             return cls(provider)
         if not settings.protocol_fee_native_admission_enabled:
             raise ValueError("The approved card fee requires primary native admission")
         # Compare unbuffered advice with the remaining budget before rounding.
         # Native admission and the sponsor-inclusive reprice use the ordinary submitter.
         limit = fee_cap * 10_000 // settings.protocol_fee_estimate_buffer_bps
+        if release_id == EASTMORELAND_DECEMBER_2_RELEASE:
+            if settings.vault_card_fee_puzzle_hash != EASTMORELAND_FEE_PUZZLE:
+                raise ValueError("Card fee wallet differs from the reviewed funding inputs")
+            return cls(provider, external_advice_limit=limit, funding_inputs=EASTMORELAND_DECEMBER_2_FEE_INPUTS)
         return cls(provider, external_advice_limit=limit)
 
     async def get_cost_fee_advice(self, *, cost, target_seconds):
@@ -48,9 +68,13 @@ class CardPrimary:
         return await self.provider.get_coin_record_by_name_primary(coin)
 
     async def get_coin_records_by_puzzle_hash(self, puzzle_hash, *, include_spent):
-        return await self.provider.get_coin_records_by_puzzle_hash_primary(
-            puzzle_hash, include_spent=include_spent
-        )
+        records = await self.provider.get_coin_records_by_puzzle_hash_primary(puzzle_hash, include_spent=include_spent)
+        if self.funding_inputs is None or include_spent or puzzle_hash != EASTMORELAND_FEE_PUZZLE:
+            return records
+        return [
+            record for record in records
+            if Coin.from_json_dict(record["coin"]).name().hex() in self.funding_inputs
+        ]
 
     async def get_mempool_items_by_coin_name(self, coin):
         return await self.primary.get_mempool_items_by_coin_name(coin)
