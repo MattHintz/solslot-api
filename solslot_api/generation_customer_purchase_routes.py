@@ -9,6 +9,7 @@ absent by default and its source remains unpublished until release review.
 import hashlib
 import hmac
 import re
+import sqlite3
 from typing import Annotated, Literal
 
 from chia_rs import G2Element
@@ -19,7 +20,7 @@ from pydantic import Field,model_validator
 from .config import Settings, get_settings
 from .generation_operations import canonical
 from .generation_customer_identity_routes import owner
-from .generation_customer_routes import CurrentGeneration, Identity, _origin
+from .generation_customer_routes import CurrentGeneration, Hash, Identity, _origin
 from .generation_customer_purchase_execution import CurrentNativePurchaseExecution, h
 from .generation_customer_issuer import TestnetIssuerPolicy
 from .generation_customer_collection_policy import TestnetCollectionIssuerPolicy
@@ -81,6 +82,10 @@ def context(request,settings,launcher):
                 and service.policy.buyer_vault!=bytes32.from_hexstr(launcher))):
         raise HTTPException(503,detail={'code':'CURRENT_CHECKOUT_NOT_OPEN',
             'message':'Test purchases are not open for this vault yet.'})
+    return service, purchase_owner_binding(settings,launcher,verified), verified.auth_type
+
+
+def purchase_owner_binding(settings,launcher,verified):
     secret=settings.vault_session_jwt_secret
     if len(secret)<32:
         raise HTTPException(503,detail={'code':'CURRENT_CHECKOUT_CONTEXT_UNAVAILABLE'})
@@ -88,8 +93,7 @@ def context(request,settings,launcher):
     # and browser storage are deliberately excluded from this owner binding.
     document=canonical(['current-purchase-owner-v1',settings.deployment_generation_id,
         launcher,verified.auth_type,verified.owner_key.lower()])
-    binding=hmac.new(secret.encode(),document.encode(),hashlib.sha256).hexdigest()
-    return service,binding,verified.auth_type
+    return hmac.new(secret.encode(),document.encode(),hashlib.sha256).hexdigest()
 
 
 def wallet_denied():
@@ -242,6 +246,27 @@ def customer_stage_receipt(service, identity, phase, binding, stage):
     if funded is not None and not 0 <= int(funded['feeMojos']) <= int(quoted_cap):
         raise ValueError('CURRENT_EXECUTION_FUNDED_FEE_EXCEEDS_QUOTE')
     return {**stage, 'feeCapMojos': quoted_cap}
+
+
+@router.get('/{launcher}/native-orders')
+def native_orders(launcher: Identity, request: Request, response: Response, settings: Configured,
+                  before: Hash | None = None):
+    from .generation_customer_purchase_history import UnknownNativeOrderCursor, native_order_page
+
+    private = {'Cache-Control': 'private, no-store'}
+    response.headers.update(private)
+    try:
+        verified = owner(request, settings, launcher)
+        binding = purchase_owner_binding(settings, launcher, verified)
+        return native_order_page(settings.payment_purchase_db_path, settings.deployment_generation_id,
+                                 settings.network, launcher, binding, before)
+    except HTTPException as exc:
+        exc.headers = {**(exc.headers or {}), **private}
+        raise
+    except UnknownNativeOrderCursor:
+        raise HTTPException(404, 'Earlier order cursor unavailable', headers=private) from None
+    except (ValueError, TypeError, LookupError, OSError, sqlite3.Error):
+        raise HTTPException(503, 'Chia order history is temporarily unavailable', headers=private) from None
 
 
 @router.get('/{launcher}/{identity}')
