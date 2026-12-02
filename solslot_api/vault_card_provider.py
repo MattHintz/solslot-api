@@ -8,10 +8,14 @@ from .protocol_artifacts import _stripe_restricted_key
 
 VERSION="2026-02-25.clover"
 def metadata(order):
-    return dict(rail="solslot_vault_card",purchase_id=order.purchase_id,protocol_purchase_id=order.purchase_id,
+    values = dict(rail="solslot_vault_card",purchase_id=order.purchase_id,protocol_purchase_id=order.purchase_id,
         batch_hash=order.batch_hash,purchase_artifact_hash=order.batch_hash,generation_id=order.generation_id,
         collection_id=order.collection_id,vault_launcher_id=order.vault_launcher_id,destination_puzzle_hash=order.destination_puzzle_hash,
         deed_launcher_ids=",".join(order.deed_launcher_ids),network=order.network)
+    if getattr(order, "bank_checkout_method", None):
+        values["checkout_method"] = order.bank_checkout_method
+        values["bank_configuration"] = order.bank_payment_configuration
+    return values
 
 
 def session_params(order,origin,now):

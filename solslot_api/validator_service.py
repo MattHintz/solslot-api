@@ -1344,6 +1344,9 @@ def _verify_stripe_provider_evidence(
         raise ValidatorEvidenceError(
             "Stripe evidence does not match this validator's account and mode"
         )
+    from .vault_bank_policy import confirmed_bank_charge, bank_session_matches
+    bank_scope = bool(current_order is not None and getattr(current_order, "bank_payment_configuration", None))
+    sessions = None
     from .vault_card_provider import VERSION as card_version, metadata as card_metadata
     secret=(load_stripe_restricted_key(settings,current_card=True) if current_order is not None else load_stripe_restricted_key(settings))
     headers = {
@@ -1370,6 +1373,10 @@ def _verify_stripe_provider_evidence(
                 charge_response = client.get(f"/v1/charges/{charge}")
                 charge_response.raise_for_status()
                 charge = charge_response.json()
+            if bank_scope:
+                found = client.get("/v1/checkout/sessions", params={"payment_intent": evidence.payment_intent_id, "limit": 2})
+                found.raise_for_status()
+                sessions = found.json()
     except (httpx.HTTPError, ValueError) as exc:
         raise ValidatorEvidenceError(
             "Stripe could not independently verify the paid purchase"
@@ -1380,10 +1387,15 @@ def _verify_stripe_provider_evidence(
         event.get("data"), Mapping
     ) else None
     metadata = intent.get("metadata")
+    if evidence.method_family == StripeMethodFamily.US_BANK_ACCOUNT and not confirmed_bank_charge(intent, event, charge, evidence):
+        raise ValidatorEvidenceError("Bank charge has not independently settled for this payment")
+    if bank_scope and not bank_session_matches(current_order, sessions, evidence.payment_intent_id, card_metadata(current_order)):
+        raise ValidatorEvidenceError("Original bank Checkout configuration or session differs")
     if current_order is not None:
         if (metadata!=card_metadata(current_order) or intent.get("amount")!=current_order.amount_minor
             or event.get("account",current_order.account_id)!=current_order.account_id
-            or evidence.method_family!=StripeMethodFamily.CARD or not isinstance(charge,Mapping)
+            or evidence.method_family != (StripeMethodFamily.US_BANK_ACCOUNT if getattr(current_order,"bank_payment_configuration",None)
+                                          else StripeMethodFamily.CARD) or not isinstance(charge,Mapping)
             or charge.get("payment_intent")!=evidence.payment_intent_id or charge.get("paid") is not True
             or charge.get("status")!="succeeded" or charge.get("amount")!=current_order.amount_minor
             or charge.get("currency")!=current_order.currency or charge.get("livemode") is not (current_order.mode=="live")):
@@ -1438,7 +1450,7 @@ def _verify_stripe_provider_evidence(
     observed_funding = (
         str(card.get("funding") or "unknown")
         if isinstance(card, Mapping)
-        else "not_applicable"
+        else ("unknown" if expected_method == "card" else "not_applicable")
     )
     expected_funding = {
         StripeFundingType.CREDIT: "credit",

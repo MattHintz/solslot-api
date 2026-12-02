@@ -57,6 +57,12 @@ class CoinsetClient:
         """Fetch a specific ancestor for canonical transaction-time proofs."""
         return await self._post("/get_block_record", {"header_hash": _hex0x(header_hash)})
 
+    async def get_block_record_by_height(self, height: int) -> dict[str, Any]:
+        return await self._post("/get_block_record_by_height", {"height": height})
+
+    async def get_additions_and_removals(self, header_hash: str) -> dict[str, Any]:
+        return await self._post("/get_additions_and_removals", {"header_hash": _hex0x(header_hash)})
+
     async def get_coin_record_by_name(self, coin_id: str) -> Optional[dict[str, Any]]:
         """Return a single CoinRecord or None when unconfirmed."""
         r = await self._post(
