@@ -131,12 +131,23 @@ async def check_inputs(request:Request,identity:Annotated[str,Path(pattern=r'^0x
 
 @router.post('/{identity}/assemble')
 async def assemble(request:Request,identity:Annotated[str,Path(pattern=r'^0x[0-9a-f]{64}$')],
-        settings:Annotated[Settings,Depends(get_settings)]):
+        settings:Annotated[Settings,Depends(get_settings)],claims:Annotated[AdminClaims,Depends(require_admin_jwt)]):
     store,index,provider,_=_services(request,settings,write=True)
     journal=getattr(request.app.state,'generation_operations',None)
     if journal is None or journal.generation_id!=store.generation_id:raise HTTPException(503,detail={'code':'GENERATION_OPERATIONS_NOT_READY'})
-    try:return await assemble_holder_ballot(identity,anchor=index.anchor,provider=provider,store=store,
-        consents=getattr(request.app.state,'generation_consents',None),journal=journal,index=index)
+    try:
+        if getattr(settings, 'generation_fee_neutral_policy_path', None):
+            from .generation_fee_neutral_desk import authority, read_authority
+            policy = read_authority(settings)
+            if identity == policy[1].ballot_id:
+                now = int(time.time())
+                scope = authority(settings, request.app.state, claims, now, policy)
+                if scope is None:
+                    raise HTTPException(403, detail={'code': 'ZERO_FEE_OWNER_REQUIRED'})
+                if now >= scope.open_before and not journal.request_status(scope.request_keys[0]):
+                    raise ValueError('The joint opening deadline has passed')
+        return await assemble_holder_ballot(identity,anchor=index.anchor,provider=provider,store=store,
+            consents=getattr(request.app.state,'generation_consents',None),journal=journal,index=index)
     except (ValueError,OSError,TimeoutError,RuntimeError,sqlite3.Error) as exc:raise _failure(exc) from exc
 
 
