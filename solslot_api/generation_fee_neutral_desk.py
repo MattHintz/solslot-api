@@ -119,9 +119,16 @@ def cached_view(state, now):
     if not index.verified or index.evidence is None:
         return None
     stamp = index.store.status(now, verified_in_process=True)
-    if stamp['status'] != 'READY':
+    snapshot = stamp.get('snapshot')
+    checked = stamp.get('lastCheckedAt')
+    if (not index.verified or stamp['status'] != 'READY' or not isinstance(snapshot, dict)
+            or type(checked) is not int or not 0 <= now - checked <= 90
+            or snapshot.get('checkedAt') != checked or stamp.get('network') != 'testnet11'
+            or snapshot.get('network') != 'testnet11'
+            or snapshot.get('generationId') != stamp.get('generationId')):
         return None
-    return index.evidence.public_status(now)
+    # The index task serializes its native Chia objects on their owning thread.
+    return snapshot
 
 
 def decorate(reply, state, scope, now):

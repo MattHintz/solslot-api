@@ -1,4 +1,5 @@
 """The committee grant is bound to the installed policy, enrolled owner and current chain state."""
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 from types import SimpleNamespace as NS
@@ -39,7 +40,8 @@ def context(tmp_path):
                                requiredVotes=15000, openedAt=None, votingClosesAt=None))
     index = NS(anchor=NS(issuance=NS(preparation_manifest_hash=bytes.fromhex(ident(9)[2:]))),
                verified=True, evidence=NS(public_status=lambda now: chain),
-               store=NS(status=lambda *a, **kw: {'status':'READY'}))
+               store=NS(status=lambda now, **kw: dict(status='READY', generationId=ident(1), network='testnet11',
+                                                       lastCheckedAt=now, snapshot=dict(chain, checkedAt=now))))
     rows = {}
     state = NS(generation_preparation=NS(preparation=prep), generation_index=index,
                generation_operations=NS(request_status=rows.get))
@@ -102,3 +104,41 @@ def test_two_exact_unlock_outputs_and_elapsed_consensus_hour(context):
     assert fields['stakes']['coinIds'] == [ident(41),ident(42)]
     c.chain['closedStakes'][1]['amount'] = 9999
     assert desk.maintenance_fields(c.chain,KINDS[4],c.scope,opened+3600) is None
+
+def test_confirmed_opening_can_be_read_on_the_api_worker(context):
+    from chia.types.blockchain_format.program import Program
+
+    c = context
+    when = c.scope.open_before - 1
+    # The generation monitor constructs a LazyNode on its own thread. Its
+    # serialization here would panic in an actual synchronous FastAPI handler.
+    program = Program.from_bytes(bytes(Program.to([1, 2, 3])))
+    c.state.generation_index.evidence = NS(public_status=lambda now: program.get_tree_hash())
+    c.rows[c.scope.request_keys[0]] = dict(operationId=ident(10), intentHash=ident(11), generationId=ident(1),
+                                          network='testnet11', kind=KINDS[0], stage='CONFIRMED',
+                                          transactionId=ident(12), review={'requestKey': c.scope.request_keys[0]})
+    reply = {'operations': []}
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        worker.submit(desk.decorate, reply, c.state, c.scope, when).result()
+    assert reply['zeroFeePreparation']['governanceCoinId'] == c.chain['chainEvidence']['governance']['coinId']
+    assert reply['zeroFeePreparation']['feeMojos'] == '0'
+
+
+@pytest.mark.parametrize('change', ['unverified', 'no_evidence', 'stale', 'future', 'unready', 'absent',
+                                     'wrong_time', 'wrong_generation', 'wrong_network', 'wrong_cache_network'])
+def test_worker_uses_only_its_current_verified_snapshot(context, change):
+    index = context.state.generation_index
+    now = context.scope.open_before - 1
+    stamp = index.store.status(now)
+    index.store.status = lambda *args, **kwargs: stamp
+    if change == 'unverified': index.verified = False
+    elif change == 'no_evidence': index.evidence = None
+    elif change == 'stale': stamp['lastCheckedAt'] = stamp['snapshot']['checkedAt'] = now - 91
+    elif change == 'future': stamp['lastCheckedAt'] = stamp['snapshot']['checkedAt'] = now + 1
+    elif change == 'unready': stamp['status'] = 'RECONCILING'
+    elif change == 'absent': stamp['snapshot'] = None
+    elif change == 'wrong_time': stamp['snapshot']['checkedAt'] -= 1
+    elif change == 'wrong_generation': stamp['snapshot']['generationId'] = ident(99)
+    elif change == 'wrong_network': stamp['snapshot']['network'] = 'mainnet'
+    elif change == 'wrong_cache_network': stamp['network'] = 'mainnet'
+    assert desk.cached_view(context.state, now) is None
