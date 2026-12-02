@@ -120,7 +120,7 @@ async def _require_admission(provider, execution, bundle, expires_at):
         raise ValueError("The signed fee does not satisfy current primary admission")
 
 
-async def recover_buyer_deposit(*, store, provider, authorize, launcher, deed, operation, send):
+async def recover_buyer_deposit(*, store, provider, authorize, launcher, deed, operation, send, before_submit=None):
     """Observe before retry. Only the exact durable bytes may be sent by this owner."""
     record = store.get(operation)
     if record is None or (record.vault_launcher_id, record.deed_launcher_id, record.direction) != (
@@ -170,6 +170,8 @@ async def recover_buyer_deposit(*, store, provider, authorize, launcher, deed, o
             # Cached confirmations can disappear on reorganization. A status read never resends.
             return dict(response, stage="RECONCILIATION_REQUIRED")
         await _require_admission(provider, execution, bundle, record.quote_expires_at)
+        if before_submit is not None:
+            await before_submit()
         check_owner()
         if time() >= record.quote_expires_at:
             raise ValueError("The signed swap expired")

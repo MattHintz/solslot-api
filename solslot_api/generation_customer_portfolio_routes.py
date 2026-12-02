@@ -8,7 +8,7 @@ from .generation_execution import Hash, Model
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from .config import Settings, get_settings
-from .credential_auth import verify_vault_session, vault_session_fingerprint
+from .isolated_swap_owner import owner_view, refresh_original_owner, scoped_owner
 from .generation_customer_routes import Identity, _runtime
 from .generation_deed_swap_scope import require_exchange_scope
 from .generation_deed_swap_wallet import BuyerDepositFeeTooLow, BuyerSelection, WalletReturn, wallet_review
@@ -23,11 +23,11 @@ router = APIRouter(prefix='/customer/vaults', tags=['current-customer-portfolio'
 
 async def _owner_context(launcher: Identity, request: Request, settings: Settings = Depends(get_settings)):
     # Authenticate before opening metadata stores or making network calls.
-    owner = verify_vault_session(settings, request, launcher)
-    runtime = _runtime(request, settings)
+    owner = owner_view(settings, request, launcher)
+    runtime = scoped_owner(request) or _runtime(request, settings)
     try:
         snapshot = runtime.current_vault_snapshot(launcher)
-        if (snapshot['owner'].lower() != owner.owner_key.lower()
+        if (snapshot['owner'].lower() != owner.key.lower()
                 or snapshot['authType'] != owner.auth_type):
             raise HTTPException(403, detail={'code': 'CURRENT_PORTFOLIO_OWNER_CHANGED'})
         return runtime, snapshot
@@ -147,11 +147,11 @@ def _sponsor_grant_hash(permit):
 
 def _current_swap_owner(launcher, deed, request, runtime, settings, *, writing):
     permit = require_exchange_scope(settings, request, launcher, deed, new=writing)
-    session = verify_vault_session(settings, request, launcher)
+    session = owner_view(settings, request, launcher)
     snapshot = runtime.current_vault_snapshot(launcher)
-    if snapshot["owner"].lower() != session.owner_key.lower() or snapshot["authType"] != session.auth_type:
+    if snapshot["owner"].lower() != session.key.lower() or snapshot["authType"] != session.auth_type:
         raise HTTPException(403, detail={"code": "CURRENT_PORTFOLIO_OWNER_CHANGED"})
-    return dict(snapshot, vaultSessionFingerprint=vault_session_fingerprint(session.session_id),
+    return dict(snapshot, vaultSessionFingerprint=session.fingerprint,
                 authorizedDeedCoin=permit.custody_coin, exchangeEnds=permit.ends,
                 sponsorGrantHash=_sponsor_grant_hash(permit))
 
@@ -174,9 +174,10 @@ async def _buyer_operation(launcher, deed, operation, request, context, settings
         return _current_swap_owner(launcher, deed, request, runtime, settings, writing=submit)
 
     async def recover():
+        await refresh_original_owner(request)
         return await recover_buyer_deposit(
             store=store, provider=runtime.provider, authorize=authorize, launcher=launcher,
-            deed=deed, operation=operation, send=submit,
+            deed=deed, operation=operation, send=submit, before_submit=lambda: refresh_original_owner(request),
         )
 
     try:
@@ -292,6 +293,7 @@ async def _sponsor_review(launcher, deed, operation, request, response, context,
         return _current_swap_owner(launcher, deed, request, runtime, settings, writing=writing)
     try:
         async with _swap_lock(request):
+            await refresh_original_owner(request)
             return await sponsored_wallet_review(store=store, runtime=runtime, permit=permit, authorize=authorize,
                     service=getattr(request.app.state,'generation_swap_sponsor',None),
                     operation=operation, request=review, returned=returned)
