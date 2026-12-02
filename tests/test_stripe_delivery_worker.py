@@ -61,6 +61,7 @@ from solslot_api.stripe_delivery_store import (
     StripeDeliveryStore,
 )
 from solslot_api.stripe_delivery_worker import (
+    StripeDeliveryError,
     StripeDeliveryWorker,
     StripeDeliveryWorkerConfig,
     _bound_outputs,
@@ -92,6 +93,27 @@ class FakeProvider:
     def __init__(self):
         self.records = {}
         self.mempool = {}
+        self.primary = self
+        self.height = 100
+        self.branch = 0
+
+    def header(self, height):
+        return "0x" + (1000 * self.branch + height).to_bytes(32, "big").hex()
+
+    async def get_network_info(self):
+        return {"success": True, "network_name": "testnet11"}
+
+    async def get_blockchain_state(self):
+        return {"success": True, "blockchain_state": {"sync": {"synced": True, "sync_mode": False},
+                "peak": {"height": self.height, "header_hash": self.header(self.height)}}}
+
+    async def get_block_record_by_height(self, height):
+        return {"success": True, "block_record": {"height": height, "header_hash": self.header(height)}}
+
+    async def get_additions_and_removals(self, digest):
+        height = int(digest, 16) - self.branch * 1000
+        return {"success": True, "additions": [r for r in self.records.values() if r["confirmed_block_index"] == height],
+                "removals": [r for r in self.records.values() if r["spent_block_index"] == height]}
 
     async def get_coin_record_by_name(self, coin_id):
         return self.records.get(coin_id.lower())
@@ -239,7 +261,7 @@ async def test_receipt_prepared_recovers_mempool_without_second_push(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_prepared_delivery_finalizes_only_one_atomic_block(tmp_path):
+async def test_paid_delivery_waits_through_replacement_outage_and_restart(tmp_path):
     store = StripeDeliveryStore(str(tmp_path / "delivery.db"))
     provider = FakeProvider()
     submitter = FakeSubmitter()
@@ -298,10 +320,54 @@ async def test_prepared_delivery_finalizes_only_one_atomic_block(tmp_path):
 
     worker = _worker(tmp_path, provider, submitter, store)
     _index_smartdeeds(worker, operation, bundle, (deed_output,))
-    finalized = await worker._confirm_delivery(operation)
+    provider.height = 30
+    provisional = await worker._confirm_delivery(operation)
+    assert provisional.state == "DELIVERY_CONFIRMING" and not provisional.finality.mature
+    assert provisional.finality.header_hash == provider.header(30)
+    assert worker.output_index.outputs(operation.purchase_id)[0].confirmation_height is None
+    from solslot_api.governed_output_index import reconcile_governed_delivery
+    assessed = await reconcile_governed_delivery(worker.output_index, provider, operation.purchase_id)
+    assert assessed.state != "CONFIRMED"
+    original_changes = provider.get_additions_and_removals
+    async def incomplete_changes(digest):
+        changes = await original_changes(digest)
+        return {**changes, "additions": []}
+    provider.get_additions_and_removals = incomplete_changes
+    with pytest.raises(ValueError, match="missing an expected delivery coin"):
+        await worker._advance(provisional)
+    provider.get_additions_and_removals = original_changes
+    provider.branch = 1
+    replaced = await worker._advance(provisional)
+    assert replaced.finality.height == provisional.finality.height
+    assert replaced.finality.header_hash != provisional.finality.header_hash and not replaced.finality.mature
+    provider.primary = None
+    with pytest.raises(StripeDeliveryError, match="configured Chia primary"):
+        await worker._advance(provisional)
+    assert store.get(operation.purchase_id).finality == replaced.finality
+    provider.primary = provider
+    provider.records.pop(_hex(deed_output.name()))
+    with pytest.raises(StripeDeliveryError, match="temporarily unavailable"):
+        await worker._advance(replaced)
+    assert store.get(operation.purchase_id).finality == replaced.finality
+    provider.branch = 2
+    pending = await worker._advance(replaced)
+    assert pending.state == "DELIVERY_CONFIRMING" and pending.finality is None
+    assert (pending.finality_network, pending.finality_depth) == ("testnet11", 3)
+    provider.records[_hex(deed_output.name())] = _record(deed_output, confirmed=31)
+    provider.records[_hex(treasury_output.name())] = _record(treasury_output, confirmed=31)
+    for c in (receipt_coin, deed_input):
+        provider.records[_hex(c.name())] = _record(c, confirmed=20, spent=31)
+    provider.height = 32
+    restarted = _worker(tmp_path, provider, submitter, StripeDeliveryStore(store.path))
+    pending = await restarted._advance(restarted.store.get(operation.purchase_id))
+    assert pending.finality.header_hash == provider.header(31) and not pending.finality.mature
+    provider.height = 33
+    finalized = await restarted._advance(pending)
 
     assert finalized.state == FINALIZED
-    assert finalized.confirmation_height == 30
+    assert finalized.confirmation_height == 31 and finalized.finality.mature
+    assert finalized.finality.peak_height == 33 and finalized.finality.network == "testnet11"
+    assert restarted.output_index.outputs(operation.purchase_id)[0].confirmation_height == 31
     assert submitter.calls == 0
 
 
@@ -706,3 +772,12 @@ async def test_sgt_delivery_uses_governed_sale_coin_and_vault_destination(
         if is_base
         else purchase.protocol_treasury_puzzle_hash
     )
+    if not is_base:
+        for coin in bundle.additions():
+            provider.records[_hex(coin.name())] = _record(coin, confirmed=50)
+        for coin in bundle.removals():
+            earlier = provider.records.get(_hex(coin.name()), {}).get("confirmed_block_index", 40)
+            provider.records[_hex(coin.name())] = _record(coin, confirmed=earlier, spent=50)
+        delivered = await worker._confirm_delivery(prepared)
+        assert delivered.state == FINALIZED and delivered.finality.height == 50
+        assert delivered.expected_sgt_output_coin_id == prepared.expected_sgt_output_coin_id

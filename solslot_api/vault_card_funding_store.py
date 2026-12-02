@@ -6,6 +6,7 @@ import re
 import time
 
 from chia_rs import Coin
+from .stripe_delivery_finality import DeliveryFinality
 
 ROLES = ("receipt_parent", "receipt_fee", "delivery_fee", "return_0", "return_1")
 TRANSITIONS = {
@@ -14,12 +15,17 @@ TRANSITIONS = {
     "RETURNING": {"RETURNED", "DELIVERED"},
     "RETURNED": {"REFUNDED"},
     "UNPAID_RETURNING": {"ABANDONED"},
+    "BANK_RETURNING": {"BANK_RETURNED"},
 }
-TERMINAL = {"DELIVERED", "REFUNDED", "ABANDONED"}
+TERMINAL = {"DELIVERED", "REFUNDED", "ABANDONED", "BANK_RETURNED"}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS vault_card_funding (
     purchase TEXT PRIMARY KEY, binding TEXT NOT NULL, cap INTEGER NOT NULL, till TEXT NOT NULL,
     state TEXT NOT NULL, payment TEXT UNIQUE, outcome TEXT, updated INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS vault_bank_funding_charge (
+    purchase TEXT PRIMARY KEY, payment TEXT UNIQUE NOT NULL, charge TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS vault_bank_delivery_started (
+    purchase TEXT PRIMARY KEY, payment TEXT NOT NULL, charge TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS vault_card_inputs (
     purchase TEXT NOT NULL, role TEXT NOT NULL, id TEXT NOT NULL, coin TEXT NOT NULL, locked INTEGER NOT NULL,
     PRIMARY KEY(purchase,role));
@@ -27,6 +33,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_vault_card_input ON vault_card_inputs(id) 
 CREATE TABLE IF NOT EXISTS vault_card_funded_stages (
     purchase TEXT NOT NULL, role TEXT NOT NULL, original TEXT NOT NULL, prepared TEXT NOT NULL,
     PRIMARY KEY(purchase,role));
+CREATE TRIGGER IF NOT EXISTS funded_card_requires_delivery_finality
+BEFORE UPDATE OF state ON vault_card_funding WHEN NEW.state='DELIVERED' AND (
+    json_type(NEW.outcome,'$.finality.required_confirmations') IS NOT 'integer'
+    OR json_extract(NEW.outcome,'$.finality.required_confirmations') < 3
+    OR json_extract(NEW.outcome,'$.finality.peak_height') - json_extract(NEW.outcome,'$.height') + 1
+       < json_extract(NEW.outcome,'$.finality.required_confirmations'))
+BEGIN SELECT RAISE(ABORT,'Card funding requires canonical delivery finality'); END;
 """
 
 
@@ -70,7 +83,9 @@ class CardFundingJournal:
                     (purchase,),
                 )
             }
+            bank = self.db.execute("SELECT charge FROM vault_bank_funding_charge WHERE purchase=?", (purchase,)).fetchone()
             return {
+                **({"bankCharge": bank[0]} if bank else {}),
                 **dict(record),
                 "binding": json.loads(record["binding"]),
                 "coins": coins,
@@ -128,7 +143,7 @@ class CardFundingJournal:
                 )
             return self.get(purchase)
 
-    def payment(self, binding, payment):
+    def payment(self, binding, payment, *, bank_charge=None):
         if not re.fullmatch(r"pi_[A-Za-z0-9]{6,128}", payment):
             raise ValueError("Invalid Stripe payment reference")
         purchase = binding["purchase_id"]
@@ -140,6 +155,14 @@ class CardFundingJournal:
                 or row["payment"] not in (None, payment)
             ):
                 raise ValueError("Card payment does not match funding")
+            if binding.get("bank_payment_configuration"):
+                if not isinstance(bank_charge, str) or not re.fullmatch(r"ch_[A-Za-z0-9]{1,200}", bank_charge):
+                    raise ValueError("The settled bank payment requires its original charge")
+                if row.get("bankCharge") not in (None, bank_charge) or row["state"] not in ("ALLOCATED", "PAID","DELIVERED","RETURNING","RETURNED","REFUNDED"):
+                    raise ValueError("Bank funding already stopped or the original charge changed")
+                self.db.execute("INSERT OR IGNORE INTO vault_bank_funding_charge VALUES(?,?,?)", (purchase, payment, bank_charge))
+            elif bank_charge is not None:
+                raise ValueError("A card funding allocation cannot accept bank evidence")
             if row["payment"] == payment:
                 return
             if row["state"] != "ALLOCATED":
@@ -147,6 +170,42 @@ class CardFundingJournal:
             self.db.execute(
                 "UPDATE vault_card_funding SET payment=?,state='PAID',updated=? WHERE purchase=?",
                 (payment, int(time.time()), purchase),
+            )
+
+    def begin_bank_delivery(self, purchase, payment, charge):
+        """Fence return before the first receipt parent signature, including across process restart."""
+        with self.writing():
+            row = self.get(purchase)
+            if (not row or row["state"] != "PAID" or row["payment"] != payment or not charge
+                    or row.get("bankCharge") != charge or not row["binding"].get("bank_payment_configuration")):
+                raise ValueError("Bank delivery no longer holds the original payment and charge")
+            self.db.execute("INSERT OR IGNORE INTO vault_bank_delivery_started VALUES(?,?,?)",(purchase,payment,charge))
+
+    def begin_bank_return(self, binding, proof):
+        """Exclude any pending delivery before locking return-only fees for a verified bank reversal."""
+        purchase = binding["purchase_id"]
+        with self.writing():
+            row = self.get(purchase)
+            if (not binding.get("bank_payment_configuration") or not row or row["binding"] != binding
+                    or row["payment"] not in (None, proof["paymentIntentId"]) or row.get("bankCharge") not in (None, proof["chargeId"])):
+                raise ValueError("Bank return differs from the protected order")
+            if row["state"] in ("BANK_RETURNING", "BANK_RETURNED"):
+                prior = json.loads(row["outcome"])
+                if row["state"] == "BANK_RETURNED":
+                    prior = prior["bankEvidence"]
+                if prior != proof:
+                    raise ValueError("Bank return differs from the original authenticated payment")
+                return
+            if row["state"] not in ("ALLOCATED", "PAID") or self.db.execute(
+                "SELECT 1 FROM vault_bank_delivery_started WHERE purchase=?", (purchase,)
+            ).fetchone() or self.db.execute(
+                "SELECT 1 FROM vault_card_funded_stages WHERE purchase=? AND role IN ('receipt_fee','delivery_fee')",
+                (purchase,),
+            ).fetchone():
+                raise ValueError("Funded or delivered bank order requires reconciliation")
+            self.db.execute(
+                "UPDATE vault_card_funding SET state='BANK_RETURNING',payment=?,outcome=?,updated=? WHERE purchase=?",
+                (proof["paymentIntentId"], canonical(proof), int(time.time()), purchase),
             )
 
     def transition(self, purchase, payment, from_states, state, outcome=None):
@@ -159,6 +218,19 @@ class CardFundingJournal:
             ):
                 raise ValueError("Card payment binding changed")
             encoded = canonical(outcome) if outcome is not None else None
+            if state == "DELIVERED" and row["state"] in {"PAID", "RETURNING", "DELIVERED"}:
+                proof = DeliveryFinality(**outcome["finality"])
+                if not proof.mature or outcome["height"] != proof.height or not outcome["bundle"]:
+                    raise ValueError("Mature canonical card delivery evidence is required")
+                if row["state"] == "DELIVERED":
+                    prior = json.loads(row["outcome"])
+                    if prior["bundle"] != outcome["bundle"]:
+                        raise ValueError("Card outcome is bound to another bundle")
+                    # An older worker may have closed the funding journal before the
+                    # delivery receipt. Re-certify that same payment and bundle.
+                    self.db.execute("UPDATE vault_card_funding SET outcome=?,updated=? WHERE purchase=?",
+                                    (encoded, int(time.time()), purchase))
+                    return
             if row["state"] == state:
                 if encoded != row["outcome"]:
                     raise ValueError("Card outcome is immutable")
@@ -195,7 +267,7 @@ class CardFundingJournal:
         with self.writing():
             row = self.get(purchase)
             expected = (
-                {"RETURNING", "UNPAID_RETURNING"}
+                {"RETURNING", "UNPAID_RETURNING", "BANK_RETURNING"}
                 if role.startswith("return_")
                 else {"PAID"}
             )

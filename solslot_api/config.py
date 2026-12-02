@@ -119,6 +119,11 @@ def validate_server_hardening_at_startup(settings: "Settings") -> None:
                         settings.vault_card_fee_puzzle_hash,settings.chia_primary_url))):
         raise RuntimeError("Current card worker requires an isolated Testnet sponsor and current release")
     if settings.stripe_settlement_enabled or settings.vault_card_delivery_enabled:
+        from .stripe_delivery_finality import required_confirmations
+        try:
+            required_confirmations(settings)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
         if not (settings.stripe_account_id or "").startswith("acct_"):
             raise RuntimeError(
                 "SOLSLOT_STRIPE_SETTLEMENT_ENABLED requires a configured "
@@ -1296,11 +1301,17 @@ class Settings(BaseSettings):
     vault_card_fee_puzzle_hash: Optional[str] = Field(default=None,pattern=r"^0x[0-9a-f]{64}$")
     vault_card_release_file: Optional[str] = None
     vault_card_release_sha256: Optional[str] = Field(default=None, pattern=r'^0x[0-9a-f]{64}$')
+    vault_bank_approved_scope_sha256: Optional[str] = Field(default=None, pattern=r'^0x[0-9a-f]{64}$')
+    vault_bank_continuity_file: Optional[str] = None
+    vault_bank_continuity_sha256: Optional[str] = Field(default=None,pattern=r'^0x[0-9a-f]{64}$')
+    vault_bank_fee_input_ids: tuple[str, ...] = ()
     vault_card_return_origin: Optional[str] = None
     vault_card_webhook_key_file: Optional[str] = None
     stripe_api_url: str = "https://api.stripe.com"
     stripe_delivery_db_path: str = "./state/stripe_deliveries_v1.db"
     stripe_delivery_worker_enabled: bool = False
+    stripe_testnet_delivery_confirmations: int = Field(3, ge=3)
+    stripe_mainnet_delivery_confirmations: Optional[int] = Field(None, ge=3)
     checkout_lifecycle_worker_enabled: bool = False
     stripe_delivery_interval_seconds: float = Field(15.0, ge=5.0, le=300.0)
     stripe_delivery_lease_seconds: int = Field(60, ge=30, le=600)

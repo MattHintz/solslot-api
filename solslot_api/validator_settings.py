@@ -49,6 +49,7 @@ class ValidatorSettings(BaseSettings):
     vault_card_reservations_enabled: bool = False
     vault_card_release_file: str = ''
     vault_card_release_sha256: str = Field(default='', pattern=r'^(|0x[0-9a-f]{64})$')
+    vault_bank_approved_scope_sha256: str = Field(default='', pattern=r'^(|0x[0-9a-f]{64})$')
     generation_sols_batch_enabled:bool=False
     generation_customer_identity_enabled:bool=False
     generation_customer_identity_recovery_enabled:bool=False

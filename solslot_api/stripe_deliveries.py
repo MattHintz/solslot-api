@@ -228,6 +228,7 @@ def serialize_stripe_delivery(
         "signerIndices": list(operation.signer_indices),
         "mempoolObservedAt": operation.mempool_observed_at,
         "confirmationHeight": operation.confirmation_height,
+        "chiaFinality": operation.finality.document() if operation.finality else None,
         "externalSettlementEvidence": operation.external_settlement_evidence,
         "settlementAuthorizationId": operation.settlement_authorization_id,
         "attemptCount": operation.attempt_count,

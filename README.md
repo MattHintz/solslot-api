@@ -97,7 +97,12 @@ share allocation, or delivery address.
   settings are bounded by `SOLSLOT_STRIPE_DELIVERY_INTERVAL_SECONDS` and
   `SOLSLOT_STRIPE_DELIVERY_LEASE_SECONDS`. The worker persists each exact
   receipt-funding and delivery bundle before submission, then finalizes only
-  after the expected asset and coordination output coins confirm atomically.
+  after the primary Chia node finds every committed asset and coordination
+  output and every exact input in one canonical block at the required depth.
+  The inclusion block counts as the first confirmation. Testnet11 defaults to
+  three via `SOLSLOT_STRIPE_TESTNET_DELIVERY_CONFIRMATIONS`. Mainnet requires
+  its own approved `SOLSLOT_STRIPE_MAINNET_DELIVERY_CONFIRMATIONS` value.
+  The paid operation retains the same execution while awaiting reconfirmation.
   `SOLSLOT_PAYMENT_KOS_EXECUTOR_URL`, request-key file, and matching BLS public
   key are mandatory. Key of Solomon is the sole submit/retry boundary and
   receives no Stripe or Base credential; hosted remote links require mTLS.

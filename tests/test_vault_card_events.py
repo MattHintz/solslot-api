@@ -103,6 +103,9 @@ async def test_signed_payment_resumes_once_and_waits_for_both_outputs(scenario,m
     assert events.card_status(t.r.app,t.s,t.o)=='REVIEW_REQUIRED'
     complete=replace(incomplete,expected_delivery_output_coin_ids=t.o.reserved_coin_ids)
     monkeypatch.setattr(ledger,'get',lambda _:complete)
+    assert events.card_status(t.r.app,t.s,t.o)=='PROCESSING'
+    from solslot_api.stripe_delivery_finality import DeliveryFinality
+    complete=replace(complete,finality=DeliveryFinality(t.o.network,121,'0x'+'01'*32,123,'0x'+'02'*32,3))
     assert events.card_status(t.r.app,t.s,t.o)=='DELIVERED'
     assert await events.advance(t.r.app,t.s,restarted,row,t.o.expires_at+10)=='DONE'
     t.provider.refund_payment.assert_not_awaited()

@@ -47,6 +47,8 @@ class VaultCardRecord:
     session_id:str|None=None
     payment_intent_id:str|None=None
     session_expires_at:int|None=None
+    bank_payment_configuration:str|None=None
+    bank_checkout_method:str|None=None
 
     @property
     def genesis_artifact_hash(self):
@@ -55,6 +57,14 @@ class VaultCardRecord:
 
     def check(self):
         batch=purchase_batch_from_json(self.batch)
+        if self.bank_checkout_method is not None and (
+            self.bank_checkout_method != "us_bank_account" or not self.bank_payment_configuration
+        ):
+            raise ValueError("Invalid bank Checkout method")
+        if self.bank_payment_configuration is not None and not re.fullmatch(
+            r"pmc_[A-Za-z0-9]+", self.bank_payment_configuration
+        ):
+            raise ValueError("Invalid bank payment configuration")
         if (purchase_batch_to_json(batch)!=self.batch or self.purchase_id!=h(batch.purchase_id) or self.batch_hash!=h(batch.batch_hash)
             or self.network!=batch.network or (self.network,self.mode) not in {("mainnet","live"),("testnet11","test")}
             or not re.fullmatch("acct_[A-Za-z0-9]+",self.account_id) or self.currency!="usd"
@@ -83,6 +93,10 @@ class VaultCardStore:
                 purchase_id TEXT PRIMARY KEY,release_id TEXT NOT NULL UNIQUE,document TEXT NOT NULL,
                 session_id TEXT UNIQUE,payment_intent_id TEXT UNIQUE,first_dispatch INTEGER,session_expires_at INTEGER,request_json TEXT)''')
 
+            db.execute("""CREATE INDEX IF NOT EXISTS vault_card_order_owner
+                ON vault_card_orders(json_extract(document, '$.vault_launcher_id'),
+                                     json_extract(document, '$.owner_key'),
+                                     json_extract(document, '$.generation_id'))""")
             db.execute("CREATE TABLE IF NOT EXISTS vault_card_fences (purchase_id TEXT PRIMARY KEY, closed_at INTEGER NOT NULL)")
 
     @contextmanager
@@ -143,6 +157,10 @@ class VaultCardStore:
         order.check()
         doc=asdict(order)
         for field in ("session_id","payment_intent_id","session_expires_at"):doc.pop(field)
+        if doc["bank_payment_configuration"] is None:
+            del doc["bank_payment_configuration"]  # Keep the original card order's signed representation.
+        if doc["bank_checkout_method"] is None:
+            del doc["bank_checkout_method"]
         raw=canonical(doc)
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")

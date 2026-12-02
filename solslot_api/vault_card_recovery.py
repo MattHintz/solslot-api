@@ -35,6 +35,18 @@ async def recover_expired(app, settings, inbox, orders, provider, order, *, now)
     from .vault_stripe_protection import prepare_unpaid_release
     if (order.network,order.mode,order.account_id) != (settings.network,settings.stripe_mode,settings.stripe_account_id):
         return 'REVIEW'
+    if order.bank_payment_configuration and order.session_id:
+        from .vault_bank_payment import reconcile_bank
+        from .vault_card_provider import EvidenceMismatch
+        try:
+            bank_session = checked_session(order,await provider.retrieve_session(order.session_id),
+                                           expected_expiry=order.session_expires_at)
+            if bank_session.get('payment_intent') and bank_session.get('status') != 'expired':
+                return await reconcile_bank(app,settings,inbox,orders,provider,order,now)
+            if inbox.bank_evidence(order):
+                return await reconcile_bank(app,settings,inbox,orders,provider,order,now)
+        except EvidenceMismatch:
+            return 'REVIEW'
     if inbox.settlement(order.purchase_id):
         return 'DONE'  # The durable payment job owns the terminal outcome.
     if (await provider.account()).get('id') != order.account_id:
@@ -46,9 +58,9 @@ async def recover_expired(app, settings, inbox, orders, provider, order, *, now)
         evidence = None
     else:
         if not order.session_id:
-            if now >= dispatch['first_dispatch']+23*3600:
-                # Stripe can forget an idempotency key before our worker recovers.
-                # Search the original dispatch window without issuing another POST.
+            if order.bank_payment_configuration or now >= dispatch['first_dispatch']+23*3600:
+                # Search for the original session. A bank recovery must never initiate a debit.
+                # Stripe can also forget a card idempotency key after a day.
                 original = await matching_object(
                     provider, 'checkout/sessions',
                     {'created[gte]': max(0, dispatch['first_dispatch']-300),
@@ -56,6 +68,8 @@ async def recover_expired(app, settings, inbox, orders, provider, order, *, now)
                     lambda session: session.get('client_reference_id') == order.purchase_id
                     and session.get('metadata') == metadata(order))
                 if original is None:
+                    if order.bank_payment_configuration and now < dispatch['session_expires_at']:
+                        return 'PENDING'
                     return 'REVIEW'
                 checked_session(order, original, expected_expiry=dispatch['session_expires_at'])
                 order = orders.bind_session(order.purchase_id, original['id'], original.get('payment_intent'))
@@ -115,3 +129,12 @@ def save_expiry(inbox,purchase_id,state):
     with closing(inbox.connect()) as db, db:
         db.execute("""UPDATE vault_card_expiry SET state=?,next_at=? WHERE purchase_id=? AND state='PENDING'""",
                    (state,int(time.time())+30,purchase_id))
+
+def save_bank_outcome(inbox, purchase_id, state):
+    # A bank return can surface after an earlier completed expiry pass.
+    with closing(inbox.connect()) as db, db:
+        db.execute("""INSERT INTO vault_card_expiry(purchase_id,state) VALUES(?,?)
+                      ON CONFLICT(purchase_id) DO UPDATE SET state=CASE
+                      WHEN vault_card_expiry.state='REVIEW' OR excluded.state='REVIEW' THEN 'REVIEW'
+                      WHEN vault_card_expiry.state='BANK_RETURNED' THEN 'BANK_RETURNED'
+                      ELSE excluded.state END""", (purchase_id,state))

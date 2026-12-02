@@ -24,7 +24,7 @@ from .generation_storage import connect_generation_sqlite
 from .payment_purchase_store import get_payment_purchase_store
 from .stripe_delivery_store import FINALIZED, MANUAL_REVIEW, StripeDeliveryNotFound, get_stripe_delivery_store
 from .validator_quorum import configured_validator_pubkeys
-from .vault_card_provider import metadata as order_metadata
+from .vault_card_provider import EvidenceMismatch, metadata as order_metadata, require
 from .vault_card_store import VaultCardStore
 
 router = APIRouter()
@@ -32,15 +32,10 @@ log = logging.getLogger(__name__)
 PAID = 'payment_intent.succeeded'
 ALERTS = {'charge.refunded', 'refund.created', 'refund.updated', 'refund.failed',
           'charge.dispute.created', 'charge.dispute.updated', 'charge.dispute.closed'}
-
-
-class EvidenceMismatch(ValueError):
-    """Verified provider objects conflict with the retained order."""
-
-
-def require(condition, message):
-    if not condition:
-        raise EvidenceMismatch(message)
+BANK_EVENTS = {'checkout.session.completed', 'checkout.session.async_payment_succeeded',
+               'checkout.session.async_payment_failed', 'payment_intent.processing',
+               'payment_intent.payment_failed', 'payment_intent.canceled', 'charge.failed',
+               'charge.dispute.funds_withdrawn', 'charge.dispute.funds_reinstated'}
 
 
 def verified_payload(raw, signature, key, now):
@@ -92,6 +87,12 @@ class CardInbox:
                     purchase_id TEXT PRIMARY KEY, payment_id TEXT NOT NULL UNIQUE,
                     event_id TEXT NOT NULL UNIQUE, evidence TEXT NOT NULL,
                     refund_id TEXT UNIQUE, refunded INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS vault_bank_payments (
+                    purchase_id TEXT PRIMARY KEY, payment_id TEXT NOT NULL UNIQUE, charge_id TEXT NOT NULL UNIQUE,
+                    status TEXT NOT NULL CHECK(status IN ('PENDING','SETTLED','FAILED','RETURNED')),
+                    updated_at INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS vault_bank_reconciliation (
+                    purchase_id TEXT PRIMARY KEY, next_at INTEGER NOT NULL DEFAULT 0);
             """)
 
     def connect(self):
@@ -121,9 +122,14 @@ class CardInbox:
                        (state,reason,int(time.time())+(min(300, 3 * (2**min(7,row['attempts']))) if reason else 5),
                         row['event_id'], row['attempts']+1))
 
-    def paid(self, order, event_id, evidence, payment_id):
+    def paid(self, order, event_id, evidence, payment_id, *, bank_charge=None, observed_at=None):
         document = json.dumps(evidence, sort_keys=True, separators=(',', ':'))
         with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if order.bank_payment_configuration:
+                require(order.payment_intent_id == payment_id, "Bank settlement payment differs")
+                status = self._bank_observation(db,order,bank_charge,"SETTLED",observed_at)
+                require(status == "SETTLED", "Bank charge returned before settlement was recorded")
             db.execute("INSERT OR IGNORE INTO vault_card_settlement(purchase_id,payment_id,event_id,evidence) VALUES(?,?,?,?)",
                        (order.purchase_id,payment_id,event_id,document))
             row = db.execute("SELECT * FROM vault_card_settlement WHERE purchase_id=?", (order.purchase_id,)).fetchone()
@@ -135,13 +141,55 @@ class CardInbox:
             row = db.execute("SELECT * FROM vault_card_settlement WHERE purchase_id=?", (purchase_id,)).fetchone()
             return dict(row) if row else None
 
+    def bank_evidence(self, order):
+        if not order.bank_payment_configuration:
+            return None
+        with closing(self.connect()) as db:
+            row = db.execute("""SELECT b.*, o.session_id, o.payment_intent_id FROM vault_bank_payments b
+                                JOIN vault_card_orders o USING (purchase_id) WHERE purchase_id=?""",(order.purchase_id,)).fetchone()
+        if row is None:
+            return None
+        require(row["payment_intent_id"] == row["payment_id"] and order.payment_intent_id in (None,row["payment_id"])
+                and order.session_id in (None,row["session_id"]), "Saved bank payment identity changed")
+        return dict(status=row["status"], updatedAt=row["updated_at"], purchaseId=order.purchase_id,
+                    generationId=order.generation_id, sessionId=row["session_id"], paymentIntentId=row["payment_id"],
+                    chargeId=row["charge_id"], accountId=order.account_id, mode=order.mode, paymentMethod="us_bank_account")
+
+    def bank_observation(self, order, charge_id, status, at):
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return self._bank_observation(db,order,charge_id,status,at)
+
+    def _bank_observation(self, db, order, charge_id, status, at):
+        require(order.bank_payment_configuration and order.session_id and order.payment_intent_id
+                and re.fullmatch(r'ch_[A-Za-z0-9]+', charge_id or '') and type(at) is int and at > 0
+                and status in {'PENDING', 'SETTLED', 'FAILED', 'RETURNED'}, "Incomplete bank observation")
+        db.execute("INSERT OR IGNORE INTO vault_bank_payments VALUES(?,?,?,?,?)",
+                   (order.purchase_id, order.payment_intent_id, charge_id, status, at))
+        row = db.execute("SELECT * FROM vault_bank_payments WHERE purchase_id=?", (order.purchase_id,)).fetchone()
+        require(row and (row["payment_id"], row["charge_id"]) == (order.payment_intent_id, charge_id),
+                "Another bank charge is linked to this payment")
+        previous = row["status"]
+        if previous == status or status == "PENDING" or (previous == "RETURNED" and status == "SETTLED"):
+            return previous
+        require(previous == "PENDING" or (previous == "SETTLED" and status == "RETURNED"),
+                "Conflicting final bank outcomes")
+        db.execute("UPDATE vault_bank_payments SET status=?, updated_at=max(updated_at,?) WHERE purchase_id=?",
+                   (status, at, order.purchase_id))
+        return status
+
     def review(self, purchase_id):
         with closing(self.connect()) as db:
             return bool(db.execute("SELECT 1 FROM vault_card_events WHERE purchase_id=? AND state='REVIEW' UNION ALL SELECT 1 FROM vault_card_expiry WHERE purchase_id=? AND state='REVIEW' LIMIT 1", (purchase_id,purchase_id)).fetchone())
 
     def expired(self, purchase_id):
         with closing(self.connect()) as db:
-            return bool(db.execute("SELECT 1 FROM vault_card_expiry WHERE purchase_id=? AND state='DONE'",
+            return bool(db.execute("SELECT 1 FROM vault_card_expiry WHERE purchase_id=? AND state IN ('DONE','BANK_RETURNED')",
+                                   (purchase_id,)).fetchone())
+
+    def bank_inventory_returned(self, purchase_id):
+        with closing(self.connect()) as db:
+            return bool(db.execute("SELECT 1 FROM vault_card_expiry WHERE purchase_id=? AND state='BANK_RETURNED'",
                                    (purchase_id,)).fetchone())
 
     def refund(self, purchase_id, refund_id, succeeded):
@@ -157,6 +205,18 @@ def card_status(app, settings, order):
     row = inbox.settlement(order.purchase_id)
     if inbox.review(order.purchase_id):
         return 'REVIEW_REQUIRED'
+    bank = inbox.bank_evidence(order)
+    if bank and bank["status"] in ("FAILED", "RETURNED"):
+        try:
+            operation = get_stripe_delivery_store(settings.stripe_delivery_db_path).get(order.purchase_id)
+        except StripeDeliveryNotFound:
+            operation = None
+        from .vault_bank_policy import bank_delivery_started
+        if operation is not None and bank_delivery_started(operation):
+            return 'REVIEW_REQUIRED'
+        return 'EXPIRED' if inbox.bank_inventory_returned(order.purchase_id) else 'PROCESSING'
+    if bank and bank["status"] == "PENDING":
+        return 'PROCESSING'
     if not row:
         return 'EXPIRED' if inbox.expired(order.purchase_id) else None
     if row['refunded']:
@@ -169,6 +229,9 @@ def card_status(app, settings, order):
         outputs = operation.expected_deed_output_coin_ids
         if (operation.evidence.get('paymentIntentId') == row['payment_id'] and operation.confirmation_height
                 and len(set(outputs)) == len(outputs) == len(order.deed_launcher_ids)):
+            if (operation.finality is None or not operation.finality.mature or operation.finality.network != order.network
+                    or operation.finality.height != operation.confirmation_height):
+                return 'PROCESSING'
             return 'DELIVERED'
         return 'REVIEW_REQUIRED'
     return 'REVIEW_REQUIRED' if operation.state == MANUAL_REVIEW else 'PROCESSING'
@@ -191,15 +254,17 @@ async def receive(request: Request, settings: Settings = Depends(get_settings)):
             or event.get('account', settings.stripe_account_id) != settings.stripe_account_id):
         raise HTTPException(409, 'Stripe account or mode mismatch.')
     kind, obj = event['type'],event['data']['object']
-    if kind != PAID and kind not in ALERTS:
+    if kind != PAID and kind not in ALERTS and kind not in BANK_EVENTS:
         return {'received':True}
     orders = VaultCardStore(settings.payment_purchase_db_path)
-    payment_id = obj.get('id') if kind == PAID else obj.get('payment_intent')
+    payment_id = obj.get('id') if kind.startswith('payment_intent.') else obj.get('payment_intent')
     meta = obj.get('metadata') or {}
     order = orders.get(meta.get('purchase_id')) if meta.get('rail') == 'solslot_vault_card' else None
     if order is None and isinstance(payment_id,str):
         order = orders.by_payment_intent(payment_id)
-    if order is None:
+    if order is None and kind.startswith("checkout.session."):
+        order = orders.by_session(obj.get("id"))
+    if order is None or (kind in BANK_EVENTS and not order.bank_payment_configuration):
         return {'received':True}
     if not re.fullmatch(r'pi_[A-Za-z0-9]+', payment_id or '') or not isinstance(obj.get('id'),str):
         raise HTTPException(400, 'Invalid payment reference.')
@@ -237,16 +302,28 @@ def payment_evidence(order, intent, session, event, now):
             and type(event.get('created')) is int and 0 < intent.get('created',0) <= event['created'] <= now+300,
             'Paid amount or status differs')
     details = charge.get('payment_method_details') or {}
-    require(details.get('type') == 'card', 'Unexpected card payment method')
+    expected_method = 'us_bank_account' if getattr(order, 'bank_payment_configuration', None) else 'card'
+    require(details.get('type') == expected_method, 'Unexpected Stripe payment method')
     require(charge.get('disputed') is False and charge.get('refunded') is False
             and type(charge.get('amount_refunded')) is int and charge.get('amount_refunded') == 0, 'Charge has refund or dispute activity')
     funding = {'credit':StripeFundingType.CREDIT,'debit':StripeFundingType.DEBIT,
                'prepaid':StripeFundingType.PREPAID,'unknown':StripeFundingType.UNKNOWN}
-    card_funding = (details.get('card') or {}).get('funding','unknown')
-    require(card_funding in funding, 'Unknown funding type')
+    if expected_method == 'us_bank_account':
+        from .vault_bank_payment import checked_charge
+        charge = checked_charge(order, intent, session)
+        require(charge and charge.get("status") == "succeeded", "Bank charge has not succeeded")
+        original_charge = event["data"]["object"].get("latest_charge")
+        if isinstance(original_charge, dict):
+            original_charge = original_charge.get("id")
+        require(original_charge == charge["id"], "Bank charge changed after payment confirmation")
+        method_family, funding_type = StripeMethodFamily.US_BANK_ACCOUNT, StripeFundingType.BANK_ACCOUNT
+    else:
+        card_funding = (details.get('card') or {}).get('funding','unknown')
+        require(card_funding in funding, 'Unknown funding type')
+        method_family, funding_type = StripeMethodFamily.CARD, funding[card_funding]
     return StripeSettlementEvidenceV1(stripe_account_id=order.account_id,livemode=live,payment_intent_id=pid,
-        event_id=event['id'],amount_minor=order.amount_minor,currency=order.currency,method_family=StripeMethodFamily.CARD,
-        funding_type=funding[card_funding],processing_charge_minor=0,status=StripePaymentStatus.SUCCEEDED,
+        event_id=event['id'],amount_minor=order.amount_minor,currency=order.currency,method_family=method_family,
+        funding_type=funding_type,processing_charge_minor=0,status=StripePaymentStatus.SUCCEEDED,
         refunded_minor=0,refund_state=StripeRefundState.NONE,dispute_state=StripeDisputeState.NONE,observed_at=event['created'])
 
 
@@ -285,6 +362,19 @@ async def advance(app, settings, inbox, row, now):
             and event.get('livemode') is (order.mode == 'live') and event.get('account',order.account_id) == order.account_id
             and event['data']['object']['id'] == row['object_id'], 'Stripe event differs')
     settled = inbox.settlement(order.purchase_id)
+    if order.bank_payment_configuration:
+        from .vault_bank_payment import reconcile_bank
+        require(order.generation_id == settings.deployment_generation_id, "Bank order belongs to another generation")
+        if row['kind'] in BANK_EVENTS or row['kind'].startswith("charge.dispute."):
+            result = await reconcile_bank(app,settings,inbox,orders,provider,order,now,notice=event)
+            if result in ('DONE','REVIEW'):
+                from .vault_card_recovery import save_bank_outcome
+                save_bank_outcome(inbox, order.purchase_id, result)
+            # The durable reconciler owns every future check of this exact session.
+            return 'REVIEW' if result == 'REVIEW' else 'DONE'
+        bank = inbox.bank_evidence(order)
+        if bank and bank['status'] in ('FAILED','RETURNED') and row['kind'] == PAID:
+            return 'DONE' if bank['status'] == 'RETURNED' else 'REVIEW'
     if row['kind'] != PAID:
         if not settled:
             raise RuntimeError('Waiting for payment evidence')
@@ -309,7 +399,9 @@ async def advance(app, settings, inbox, row, now):
             raise RuntimeError('Waiting for Checkout confirmation')
         evidence = payment_evidence(order,intent,session,event,now)
         order = orders.bind_payment_intent(order.purchase_id,order.session_id,row['payment_id'])
-        settled = inbox.paid(order,event['id'],stripe_settlement_evidence_to_json(evidence),row['payment_id'])
+        bank_charge = intent['latest_charge']['id'] if order.bank_payment_configuration else None
+        settled = inbox.paid(order,event['id'],stripe_settlement_evidence_to_json(evidence),row['payment_id'],
+                             bank_charge=bank_charge,observed_at=event['created'])
     payment_id = settled['payment_id']
     require(payment_id == row['payment_id'], 'Original payment changed')
     if settled['refunded']:
@@ -320,6 +412,23 @@ async def advance(app, settings, inbox, row, now):
     if card_status(app,settings,order) == 'DELIVERED':
         return 'DONE'
     if now < order.expires_at:
+        if order.bank_payment_configuration:
+            # Re-read the original charge before handing it to the two delivery validators.
+            # They independently fetch it again before endorsing the original deed pair.
+            intent,session = await asyncio.gather(provider.retrieve_payment_intent(payment_id),
+                                                  provider.retrieve_session(order.session_id))
+            if (intent.get("latest_charge") or {}).get("disputed") is True:
+                result = await reconcile_bank(app,settings,inbox,orders,provider,order,now)
+                return 'REVIEW' if result == 'REVIEW' else 'DONE'
+            canonical_event = event
+            if event['id'] != settled['event_id']:
+                # Two event IDs can describe one successful debit. The first verified receipt owns delivery.
+                canonical_event = await provider.retrieve_event(settled['event_id'])
+                require(canonical_event.get('id') == settled['event_id'], "Original success event changed")
+                payment_evidence(order,intent,session,event,now)
+            proof = payment_evidence(order,intent,session,canonical_event,now)
+            require(stripe_settlement_evidence_to_json(proof) == json.loads(settled["evidence"]),
+                    "Original bank settlement evidence changed")
         queue_delivery(settings,order,json.loads(settled['evidence']))
         return 'PENDING'
     # A transaction already in flight can still confirm. Independent chain evidence
@@ -332,7 +441,12 @@ async def advance(app, settings, inbox, row, now):
     else:
         refund = await recover_refund(provider,order,payment_id)
         if refund is None:
-            refund = await provider.refund_payment(order,payment_id)
+            if order.bank_payment_configuration:
+                bank = inbox.bank_evidence(order)
+                require(bank and bank["status"] == "SETTLED", "Bank reversal needs reconciliation before refund")
+                refund = await provider.refund_payment(order,payment_id,bank_charge_id=bank["chargeId"])
+            else:
+                refund = await provider.refund_payment(order,payment_id)
     require(isinstance(refund.get('id'),str) and re.fullmatch(r're_[A-Za-z0-9]+',refund['id'])
             and refund.get('payment_intent') == payment_id and refund.get('amount') == order.amount_minor
             and refund.get('currency') == order.currency and refund.get('metadata',{}).get('purchase_id') == order.purchase_id,
@@ -351,6 +465,8 @@ async def run_card_events(app, settings):
     inbox = CardInbox(settings.payment_purchase_db_path)
     from .vault_card_recovery import expired_job, recover_expired, save_expiry
     from .vault_card_provider import VaultCardProvider
+    from .vault_bank_payment import due_order, reconcile_bank
+    from .vault_card_recovery import save_bank_outcome
     orders = VaultCardStore(settings.payment_purchase_db_path)
     next_scan = 0.
     while True:
@@ -359,6 +475,19 @@ async def run_card_events(app, settings):
                 now = int(time.time())
                 purchase = expired_job(inbox,now)
                 next_scan = time.monotonic()+5
+                bank_id = due_order(inbox, now)
+                if bank_id:
+                    try:
+                        async with asyncio.timeout(60):
+                            result = await reconcile_bank(app,settings,inbox,orders,VaultCardProvider(settings),
+                                                          orders.get(bank_id),now)
+                    except EvidenceMismatch:
+                        result = 'REVIEW'
+                    except Exception as exc:
+                        log.warning('Bank status will retry (%s)',type(exc).__name__)
+                        result = 'PENDING'
+                    if result in ('DONE','REVIEW'):
+                        save_bank_outcome(inbox, bank_id, result)
                 if purchase:
                     try:
                         async with asyncio.timeout(90):
