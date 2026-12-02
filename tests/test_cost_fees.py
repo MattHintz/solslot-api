@@ -146,6 +146,7 @@ async def test_exact_card_order_prices_each_bundle_using_native_admission(
 ):
     from solslot_api.vault_card_runtime import CardPrimary, EASTMORELAND_CARD_RELEASE
     from solslot_api.vault_card_native import EASTMORELAND_DECEMBER_2_RELEASE
+    from solslot_api.vault_card_runtime import EASTMORELAND_FEE_PUZZLE
 
     puzzle = Program.to((1, [[51, bytes32(b'2' * 32), 1]]))
     coin = Coin(bytes32(b'1' * 32), puzzle.get_tree_hash(), uint64(1))
@@ -165,7 +166,8 @@ async def test_exact_card_order_prices_each_bundle_using_native_admission(
         values["estimates"]["standard"]["fee"] = advisory
         return parse_tiers(values, cost=cost, target_seconds=target_seconds, source=source)
 
-    config = SimpleNamespace(protocol_fee_native_admission_enabled=True, protocol_fee_estimate_buffer_bps=12_500)
+    config = SimpleNamespace(protocol_fee_native_admission_enabled=True, protocol_fee_estimate_buffer_bps=12_500,
+                             vault_card_fee_puzzle_hash=EASTMORELAND_FEE_PUZZLE)
     provider = SimpleNamespace(primary=object(), get_fee_estimate=node_quote, get_cost_fee_advice=cost_quote)
     release_id = EASTMORELAND_CARD_RELEASE if approved else "0x" + "7" * 64
     primary = CardPrimary.for_release(provider, release_id, 20, config)
@@ -207,3 +209,28 @@ async def test_advisory_timeout_is_bounded_and_outage_has_a_retry_cooldown():
     fallback.get_fee_tiers_by_cost = recovered
     advice = await adapter.quote(cost=300, target_seconds=300)
     assert calls == [100, 300] and advice.cost == 300
+
+@pytest.mark.asyncio
+async def test_current_card_retries_only_reviewed_funding_inputs(monkeypatch):
+    from solslot_api import vault_card_runtime as runtime
+    from unittest.mock import AsyncMock
+
+    puzzle = bytes32.from_hexstr(runtime.EASTMORELAND_FEE_PUZZLE)
+    selected = Coin(bytes32(b"a"*32), puzzle, uint64(100))
+    other = Coin(bytes32(b"b"*32), puzzle, uint64(100))
+    checked = {"coin": selected.to_json_dict()}
+    unrelated = {"coin": other.to_json_dict()}
+    read = AsyncMock(side_effect=[[unrelated, checked], [unrelated], [unrelated], [unrelated]])
+    provider = SimpleNamespace(primary=object(), get_coin_records_by_puzzle_hash_primary=read)
+    config = SimpleNamespace(protocol_fee_native_admission_enabled=True, protocol_fee_estimate_buffer_bps=12_500,
+                             vault_card_fee_puzzle_hash=runtime.EASTMORELAND_FEE_PUZZLE)
+    monkeypatch.setattr(runtime, "EASTMORELAND_DECEMBER_2_FEE_INPUTS", frozenset({selected.name().hex()}))
+    current = runtime.CardPrimary.for_release(provider, runtime.EASTMORELAND_DECEMBER_2_RELEASE, 20, config)
+    assert await current.get_coin_records_by_puzzle_hash(runtime.EASTMORELAND_FEE_PUZZLE, include_spent=False) == [checked]
+    assert await current.get_coin_records_by_puzzle_hash(runtime.EASTMORELAND_FEE_PUZZLE, include_spent=False) == []
+    assert await current.get_coin_records_by_puzzle_hash(runtime.EASTMORELAND_FEE_PUZZLE, include_spent=True) == [unrelated]
+    previous = runtime.CardPrimary.for_release(provider, runtime.EASTMORELAND_CARD_RELEASE, 20, config)
+    assert await previous.get_coin_records_by_puzzle_hash(runtime.EASTMORELAND_FEE_PUZZLE, include_spent=False) == [unrelated]
+    config.vault_card_fee_puzzle_hash = "0x" + "11" * 32
+    with pytest.raises(ValueError, match="fee wallet differs"):
+        runtime.CardPrimary.for_release(provider, runtime.EASTMORELAND_DECEMBER_2_RELEASE, 20, config)
