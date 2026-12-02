@@ -291,7 +291,13 @@ async def return_transfer(*,store,runtime,service,scope,snapshot,operation,hash_
     return envelope(saved_transfer(store,grant_hash,session,operation,owner=snapshot["ownerPublicKey"]))
 
 
-async def observe_transfer(*,store,runtime,scope,snapshot,operation,send=False):
+def confirmed_transfer_child(bundle, custody_coin):
+    child, = (coin for coin in bundle.additions()
+              if hx(coin.parent_coin_info) == custody_coin and coin.amount == 1)
+    return hx(child.name())
+
+
+async def observe_transfer(*,store,runtime,scope,snapshot,operation,send=False,before_submit=None):
     identity=digest(asdict(scope))
     session=snapshot["vaultSessionFingerprint"]
     row=saved_transfer(store,identity,session,operation,owner=snapshot["ownerPublicKey"])
@@ -313,6 +319,8 @@ async def observe_transfer(*,store,runtime,scope,snapshot,operation,send=False):
         if not send or row["height"] is not None or not scope.live() or time()>=row["expires"]:
             return envelope(row,stage="RECONCILIATION_REQUIRED" if row["status"]!="SEALED" or time()>=row["expires"] else "SEALED")
         await _require_admission(provider,dict(spendBundle=raw,feeTargetSeconds=300,feeMojos=review["feeMojos"]),bundle,row["expires"])
+        if before_submit is not None:
+            await before_submit()
         if time()>=row["expires"] or not scope.live():
             raise ValueError("The approved transfer window closed")
         seen=await provider.push_tx_confirmed_in_primary_mempool(raw,required_coin_id=review["feeCoinId"],
@@ -322,8 +330,8 @@ async def observe_transfer(*,store,runtime,scope,snapshot,operation,send=False):
         raise ValueError("Unexpected primary transfer evidence")
     height=None
     if stage=="CONFIRMED":
-        child,=(c for c in bundle.additions() if hx(c.parent_coin_info)==review["deedCoinId"] and c.amount==1)
-        height=await execution_confirmation_height(provider,bundle,hx(child.name()))
+        child = confirmed_transfer_child(bundle,review["deedCoinId"])
+        height=await execution_confirmation_height(provider,bundle,child)
         if height is None or height!=seen.get("confirmed_height"):
             raise ValueError("The exact recipient deed and four inputs await confirmation")
     with store._transaction() as db:

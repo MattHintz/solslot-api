@@ -7,7 +7,7 @@ from pydantic import Field
 from starlette.responses import JSONResponse
 
 from .config import get_settings
-from .credential_auth import verify_vault_session, vault_session_fingerprint
+from .isolated_swap_owner import owner_view, refresh_original_owner
 from .generation_customer_routes import Identity, _origin
 from .generation_customer_portfolio_routes import _owner_context
 from .generation_deed_swap_scope import HASH
@@ -69,7 +69,6 @@ async def perform(launcher,deed,req,res,context,settings,action,operation=None,b
         raise HTTPException(503,detail={"code":"TRANSFER_WINDOW_CLOSED"},headers={"Cache-Control":"no-store"})
     if writing:
         _origin(req,settings)
-    session=verify_vault_session(settings,req,launcher)
     runtime,_=context
     store=getattr(req.app.state,"sols_swap_store",None)
     service=getattr(req.app.state,"generation_swap_sponsor",None)
@@ -78,19 +77,21 @@ async def perform(launcher,deed,req,res,context,settings,action,operation=None,b
     try:
         async with _swap_lock(req):
             # The authenticated browser session is checked again after acquiring the write lock.
-            session=verify_vault_session(settings,req,launcher)
+            await refresh_original_owner(req)
+            session=owner_view(settings,req,launcher)
             snap=runtime.current_vault_snapshot(launcher)
-            if (snap["owner"].lower()!=session.owner_key.lower() or snap["authType"]!=session.auth_type
+            if (snap["owner"].lower()!=session.key.lower() or snap["authType"]!=session.auth_type
                     or snap["authType"]!="chia_bls" or snap["vault"]["identityVerified"] is not True):
                 raise HTTPException(403,detail={"code":"TRANSFER_OWNER_CHANGED"})
             shared=dict(store=store,runtime=runtime,scope=grant,
-                        snapshot=dict(snap,vaultSessionFingerprint=vault_session_fingerprint(session.session_id)))
+                        snapshot=dict(snap,vaultSessionFingerprint=session.fingerprint))
             if action=="review":
                 return await prepare_transfer(**shared,service=service,recover_only=not writing)
             if action in ("sender","recipient"):
                 return await return_transfer(**shared,operation=operation,service=service,side=action,
                                              signature=body.signature.lower(),hash_value=body.review_hash)
-            return await observe_transfer(**shared,operation=operation,send=writing)
+            return await observe_transfer(**shared,operation=operation,send=writing,
+                                          before_submit=lambda: refresh_original_owner(req))
     except TransferReviewNotFound as exc:
         raise HTTPException(404,detail={"code":"TRANSFER_REVIEW_NOT_FOUND"},headers={"Cache-Control":"no-store"}) from exc
     except (ValueError,KeyError,TypeError,ProtocolSubmissionError) as exc:
