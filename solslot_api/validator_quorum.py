@@ -1594,6 +1594,14 @@ async def collect_stripe_settlement_quorum(
     if client is None:
         client = _private_validator_client(settings)
 
+    request_options = {}
+    if current_generation:
+        from .vault_card_runtime import EASTMORELAND_BANK_RELEASE
+        if (settings.network == "testnet11" and settings.stripe_mode == "test"
+                and settings.vault_card_release_sha256 == EASTMORELAND_BANK_RELEASE
+                and settings.vault_bank_approved_scope_sha256 == EASTMORELAND_BANK_RELEASE):
+            request_options["timeout"] = 90.0
+
     async def request_signature(
         index: int,
         url: str,
@@ -1605,6 +1613,7 @@ async def collect_stripe_settlement_quorum(
                     "claim": claim.model_dump(mode="json"),
                     "claimHash": claim_hash,
                 },
+                **request_options,
             )
             response.raise_for_status()
             parsed = ValidatorSignatureResponse.model_validate(response.json())
