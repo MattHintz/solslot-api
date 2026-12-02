@@ -12,6 +12,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict
 
+from .vault_card_window import card_intake_deadline
 from .config import Settings, get_settings
 from .credential_auth import verify_vault_session
 from .generation_customer_routes import Identity, _origin
@@ -46,6 +47,9 @@ def dto(settings,vault,collection,state='UNAVAILABLE',order=None,requested=False
         deedLauncherIds=list(order.deed_launcher_ids) if order else [],quantity=len(order.deed_launcher_ids) if order else 0,
         amountMinor=order.amount_minor if order else 0,currency='usd',expiresAt=order.expires_at if order else None,
         reservationRequested=requested,paymentReceived=paid)
+    if order and order.payment_expires_at is not None:
+        result["paymentExpiresAt"] = order.payment_expires_at
+        result["checkoutCreationEndsAt"] = card_intake_deadline(order.expires_at, order.payment_expires_at)
     if order and order.bank_payment_configuration:
         result["paymentMethods"] = ["us_bank_account"]
         bank = CardInbox(settings.payment_purchase_db_path).bank_evidence(order)
@@ -79,9 +83,9 @@ def funding_journal(app):
     return journal if isinstance(journal, CardFundingJournal) else None
 
 
-def checkout_deadline(expires_at, bank_configuration):
+def checkout_deadline(expires_at, bank_configuration, payment_expires_at=None):
     # Keep Stripe's minimum session lifetime and the original collection's settlement allowance.
-    deadline = expires_at - 1950
+    deadline = card_intake_deadline(expires_at, payment_expires_at)
     if bank_configuration:
         from .vault_bank_policy import BANK_COVERAGE_SECONDS
         deadline -= BANK_COVERAGE_SECONDS
@@ -91,7 +95,7 @@ def checkout_deadline(expires_at, bank_configuration):
 def attach_closed_payment_window(document, store, order, now):
     if (document['reservationRequested'] and not document['paymentReceived'] and document['state'] != 'REVIEW_REQUIRED'
             and not order.session_id and not order.payment_intent_id
-            and now >= checkout_deadline(order.expires_at,order.bank_payment_configuration)
+            and now >= checkout_deadline(order.expires_at,order.bank_payment_configuration,order.payment_expires_at)
             and not store.dispatch(order.purchase_id)):
         document['paymentWindowClosed'] = True
     return document
@@ -117,7 +121,7 @@ class VaultCardCheckout:
     def active_time(self):
         scope = self.native.scope
         return scope.validFrom <= int(self.clock()) < checkout_deadline(
-            scope.expiresAt,getattr(scope,'bankPaymentConfiguration',None))
+            scope.expiresAt,getattr(scope,'bankPaymentConfiguration',None),getattr(scope,'paymentExpiresAt',None))
 
     def integrations(self):
         s=self.settings

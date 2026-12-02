@@ -10,6 +10,7 @@ from chia.wallet.puzzles.singleton_top_layer_v1_1 import (
     lineage_proof_for_coinsol,
 )
 from solslot_puzzles.payment_artifacts_v3 import purchase_batch_from_json
+from .vault_card_window import V3_RECOVERY_GRACE_SECONDS, card_intake_deadline
 from .vault_card_native import VaultCardNative
 from .validator_quorum import _private_validator_client, configured_validator_pubkeys
 
@@ -191,6 +192,12 @@ async def validator_proof(settings, provider):
         observation = await private_observation(provider.primary,order,order.vault_coin_id)
         check(not observation["pending"], "Bank order vault is pending")
         bank_reader = {key:observation[key] for key in ("readUntil","bankReceiptParentId")}
+    if getattr(order,"payment_expires_at",None) is not None:
+        from .vault_card_pending_read import private_observation
+        observation = await private_observation(provider.primary,order,order.vault_coin_id)
+        check(not observation["pending"], "Original card vault is pending")
+        bank_reader = {"paymentExpiresAt":order.payment_expires_at,"nativeExpiresAt":order.expires_at,
+                       "readUntil":observation["readUntil"]}
     return CurrentCardSignerProof(evidence, native.release_id,bank_reader=bank_reader)
 
 
@@ -208,13 +215,14 @@ def checkout_readiness_seconds(order, now):
     elif order.session_id:
         deadline = min(order.session_expires_at or 0, order.expires_at - 120)
     else:
-        deadline = order.expires_at - 1950
+        deadline = card_intake_deadline(order.expires_at, getattr(order,"payment_expires_at",None))
     return min(CHECKOUT_READINESS_SECONDS, deadline - max(now, time.time()))
 
 
 async def validator_coverage(settings, order, *, receipt_parent=None):
     native = VaultCardNative.configured(settings)
-    check(native.release_id == order.release_id and native.scope.expiresAt == order.expires_at,
+    check(native.release_id == order.release_id and native.scope.expiresAt == order.expires_at
+          and getattr(native.scope,"paymentExpiresAt",None) == getattr(order,"payment_expires_at",None),
           "Private validator release differs from the order")
     keys = configured_validator_pubkeys(settings)
     urls = settings.zkpassport_validator_urls
@@ -249,6 +257,9 @@ async def validator_coverage(settings, order, *, receipt_parent=None):
                         return False
                     expected.update(readUntil=order.expires_at+BANK_RECOVERY_SECONDS,bankReceiptParentId=parent)
                     return parent if d == expected else False
+                if getattr(order, "payment_expires_at", None) is not None:
+                    expected.update(paymentExpiresAt=order.payment_expires_at,nativeExpiresAt=order.expires_at,
+                                    readUntil=order.expires_at + V3_RECOVERY_GRACE_SECONDS)
                 return d == expected
 
             proofs = await asyncio.gather(*(one(i) for i in native.scope.signerIndices),
@@ -271,6 +282,7 @@ def check_release(app, order):
     check(
         native.release_id == order.release_id
         and getattr(scope, "bankPaymentConfiguration", None) == getattr(order, "bank_payment_configuration", None)
+        and getattr(scope, "paymentExpiresAt", None) == getattr(order, "payment_expires_at", None)
         and getattr(scope, "bank_checkout_method", None) == getattr(order, "bank_checkout_method", None)
         and (
             scope.network,
