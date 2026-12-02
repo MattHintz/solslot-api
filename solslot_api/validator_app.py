@@ -372,13 +372,14 @@ def create_validator_app(
 
     @application.post('/v1/generation/vault-card/settlement',response_model=ValidatorSignatureResponse)
     async def sign_current_card_settlement(request: StripeSettlementSignRequest):
-        from starlette.concurrency import run_in_threadpool
-        proof=await card_proof()
-        settings=current_settings()
+        from .validator_service import sign_current_stripe_settlement
+        proof = await card_proof()
+        settings = current_settings()
         try:
-            proof=await proof.bind_receipt(request.claim,application.state.generation_provider)
-            signature=await run_in_threadpool(sign_stripe_settlement_claim,settings,application.state.validator_ledger,
-                                              request.claim,request.claimHash,current=proof)
+            signature = await sign_current_stripe_settlement(
+                settings, application.state.validator_ledger, request.claim, request.claimHash,
+                proof=proof, provider=application.state.generation_provider,
+            )
         except (ValidatorEvidenceError,ValueError) as exc:
             raise HTTPException(409,'Current card settlement proof differs') from exc
         return ValidatorSignatureResponse(claimHash=request.claim.canonical_hash(),signerIndex=settings.signer_index,

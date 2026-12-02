@@ -418,7 +418,14 @@ async def test_scoped_worker_paid_delivery_and_terminal_refund_exclusion(
     pid, op = paid(f)
     signed = []
 
+    disputed = [False]
+
     def provider_read(request):
+        assert threading.get_ident() != owner_thread
+        if request.url.path.startswith("/v1/payment_intents/"):
+            independent_reads.append(request.headers["authorization"])
+            if len(independent_reads) <= 2:
+                reads_overlap.wait(timeout=6)
         assert request.headers["stripe-version"] == "2026-02-25.clover"
         intent = dict(
             id=pid,
@@ -438,7 +445,7 @@ async def test_scoped_worker_paid_delivery_and_terminal_refund_exclusion(
                 amount=f.o.amount_minor,
                 currency="usd",
                 refunded=False,
-                disputed=False,
+                disputed=disputed[0],
                 amount_refunded=0,
                 payment_method_details={"type": "card", "card": {"funding": "credit"}},
             ),
@@ -466,7 +473,7 @@ async def test_scoped_worker_paid_delivery_and_terminal_refund_exclusion(
     monkeypatch.setattr(
         signer,
         "load_stripe_restricted_key",
-        lambda _s, *, current_card: "simulated" if current_card else None,
+        lambda _s, *, current_card: f"simulated-{_s.signer_index}" if current_card else None,
     )
     monkeypatch.setattr(
         signer,
@@ -475,41 +482,48 @@ async def test_scoped_worker_paid_delivery_and_terminal_refund_exclusion(
     )
     monkeypatch.setattr(signer, "_fetch_coin", lambda s, c, *a, **kw: f.node.records[c])
 
+    from solslot_api.validator_app import create_validator_app
+    from solslot_puzzles.generation_sgt import GenesisIssuancePlan
+    import threading
+
+    owner_thread = threading.get_ident()
+    independent_reads = []
+    reads_overlap = threading.Barrier(2)
+    plan = GenesisIssuancePlan(b(1), b(2), b(3), b(4), b(5), (b(6), b(7), b(8)), b(9))
+    expected_tail = plan.bindings().tail_hash
+    original_anchor = generation_index.load_generation_read_anchor
+
+    def native_anchor(settings):
+        # Exercise the actual Chia serialization used to read a generation.
+        assert plan.bindings().tail_hash == expected_tail
+        assert threading.get_ident() == owner_thread
+        return original_anchor(settings)
+
+    monkeypatch.setattr(generation_index, "load_generation_read_anchor", native_anchor)
+    clients = []
+    recorded = {}
+    for index in (0, 1):
+        s = SimpleNamespace(**{
+            **vars(f.x.s), "vault_card_settlement_enabled": True,
+            "signer_index": index, "roster_pubkeys": f.roster,
+            "bridge_policy_hash": f.o.bridge_policy_hash,
+        })
+        app = create_validator_app(settings=s, ledger=f.x.ledgers[index])
+        app.state.validator_ledger = f.x.ledgers[index]
+        app.state.generation_provider = f.p
+        clients.append(httpx.ASGITransport(app=app))
+
     async def signer_request(request):
         assert request.url.path == "/v1/generation/vault-card/settlement"
         i = ["one.invalid", "two.invalid", "three.invalid"].index(request.url.host)
         if i == 2:
             return httpx.Response(503)
-        s = SimpleNamespace(
-            **{
-                **vars(f.x.s),
-                "vault_card_settlement_enabled": True,
-                "signer_index": i,
-                "roster_pubkeys": f.roster,
-                "bridge_policy_hash": f.o.bridge_policy_hash,
-            }
-        )
-        raw = json.loads(request.content)
-        claim = quorum.StripeSettlementClaim.model_validate(raw["claim"])
-        proof = await settlement.validator_proof(s, f.p)
-        with pytest.raises(ValueError):
-            proof.require_claim(
-                claim.model_copy(update={"credential_vault_coin_id": hx(b(17))})
-            )
-        proof = await proof.bind_receipt(claim, f.p)
-        signature = signer.sign_stripe_settlement_claim(
-            s, f.x.ledgers[i], claim, raw["claimHash"], current=proof
-        )
+        response = await clients[i].handle_async_request(request)
+        await response.aread()
+        assert response.status_code == 200, response.text
+        recorded[i] = (request, response.json())
         signed.append(i)
-        return httpx.Response(
-            200,
-            json=dict(
-                claimHash=raw["claimHash"],
-                signerIndex=i,
-                validatorPubkey=f.roster[i],
-                signature=signature,
-            ),
-        )
+        return response
 
     monkeypatch.setattr(
         quorum,
@@ -538,7 +552,24 @@ async def test_scoped_worker_paid_delivery_and_terminal_refund_exclusion(
     )
     op = await advance("RECEIPT_CONFIRMED")
     op = await advance("DELIVERY_PREPARED")
-    assert signed == [0, 1]
+    assert sorted(signed) == [0, 1]
+    assert sorted(independent_reads) == ["Bearer simulated-0", "Bearer simulated-1"]
+    for i, (request, saved_response) in recorded.items():
+        original = json.loads(request.content)
+        bad = dict(original["claim"], credential_vault_coin_id=hx(b(17)))
+        bad_hash = quorum.StripeSettlementClaim.model_validate(bad).canonical_hash()
+        async with httpx.AsyncClient(transport=clients[i], base_url="https://private.invalid") as client:
+            assert (await client.post(request.url.path, json={"claim": bad, "claimHash": bad_hash})).status_code == 409
+            for field, value in (("protocol_puzzle_hash", hx(b(16))), ("receipt_puzzle_hash", hx(b(15)))):
+                changed = dict(original["claim"], **{field: value})
+                changed_hash = quorum.StripeSettlementClaim.model_validate(changed).canonical_hash()
+                reply = await client.post(request.url.path, json={"claim": changed, "claimHash": changed_hash})
+                assert reply.status_code == 409
+            disputed[0] = True
+            assert (await client.post(request.url.path, json=original)).status_code == 409
+            disputed[0] = False
+            assert (await client.post(request.url.path, json=original)).json() == saved_response
+    assert len(recorded) == 2
     op = await advance("DELIVERY_SUBMITTED")
     saved = SpendBundle.from_json_dict(op.delivery_exact_bundle["spendBundle"])
     assert (
