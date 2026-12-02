@@ -139,6 +139,9 @@ async def assemble(request:Request,identity:Annotated[str,Path(pattern=r'^0x[0-9
         if getattr(settings, 'generation_fee_neutral_policy_path', None):
             from .generation_fee_neutral_desk import authority, read_authority
             policy = read_authority(settings)
+            from .generation_fee_neutral_closeout import CloseoutAuthority
+            if isinstance(policy[1], CloseoutAuthority):
+                raise HTTPException(403, detail={'code': 'CLOSEOUT_CANNOT_OPEN_OR_ASSEMBLE'})
             if identity == policy[1].ballot_id:
                 now = int(time.time())
                 scope = authority(settings, request.app.state, claims, now, policy)
