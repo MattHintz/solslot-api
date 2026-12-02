@@ -40,6 +40,7 @@ EASTMORELAND_DECEMBER_2_RELEASE = '0x8fa104a655aa1f5b81835989c3ca6b8cc566ce6daff
 
 
 EASTMORELAND_SEPARATE_CARD_RELEASE = '0xae1f20637eeecd59138a1654f6e336c5ff24b692e57348ddc3fd52e63a8f369c'
+EASTMORELAND_INDEPENDENT_CARD_RELEASE = '0x681fe6aa602111a36fac66b650cf7c20dbd7222ade56e917c7e9a8d5f99d776e'
 
 
 class VaultCardRelease(BaseModel):
@@ -99,7 +100,8 @@ class VaultCardRelease(BaseModel):
             canonical = json.dumps(document, sort_keys=True, separators=(',', ':')).encode()
             if (self.network != 'testnet11' or self.senderSourceCommit != R3_SENDER
                     or self.paymentExpiresAt - self.validFrom != V3_PAYMENT_WINDOW_SECONDS or self.expiresAt - self.paymentExpiresAt != V3_DELIVERY_GRACE_SECONDS
-                    or '0x' + hashlib.sha256(canonical).hexdigest() != EASTMORELAND_SEPARATE_CARD_RELEASE):
+                    or '0x' + hashlib.sha256(canonical).hexdigest() not in (
+                        EASTMORELAND_SEPARATE_CARD_RELEASE, EASTMORELAND_INDEPENDENT_CARD_RELEASE)):
                 raise ValueError('Separated card window differs from the reviewed Testnet order')
             return self
         if bank:
