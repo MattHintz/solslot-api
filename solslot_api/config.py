@@ -1304,6 +1304,7 @@ class Settings(BaseSettings):
     vault_bank_approved_scope_sha256: Optional[str] = Field(default=None, pattern=r'^0x[0-9a-f]{64}$')
     vault_bank_continuity_file: Optional[str] = None
     vault_bank_continuity_sha256: Optional[str] = Field(default=None,pattern=r'^0x[0-9a-f]{64}$')
+    vault_bank_fee_input_ids: tuple[str, ...] = ()
     vault_card_return_origin: Optional[str] = None
     vault_card_webhook_key_file: Optional[str] = None
     stripe_api_url: str = "https://api.stripe.com"

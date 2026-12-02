@@ -211,6 +211,36 @@ async def test_advisory_timeout_is_bounded_and_outage_has_a_retry_cooldown():
     assert calls == [100, 300] and advice.cost == 300
 
 @pytest.mark.asyncio
+async def test_bank_uses_approved_unspent_card_inputs_and_their_returned_change(monkeypatch):
+    from unittest.mock import AsyncMock
+    from solslot_api import vault_card_runtime as runtime
+
+    puzzle = bytes32.from_hexstr(runtime.EASTMORELAND_FEE_PUZZLE)
+    roots = [Coin(bytes32([n] * 32), puzzle, uint64(1_000)) for n in range(1, 9)]
+    change = Coin(roots[0].name(), puzzle, uint64(700))
+    other = Coin(bytes32.zeros, puzzle, uint64(500))
+    roots_hash = frozenset(c.name().hex() for c in roots)
+    monkeypatch.setattr(runtime, 'EASTMORELAND_DECEMBER_2_FEE_INPUTS', roots_hash)
+    ids = ['0x' + c.name().hex() for c in (change, other, *roots[1:5])]
+    read = AsyncMock(return_value=[{'coin': c.to_json_dict()} for c in (change, other, *roots)])
+    provider = SimpleNamespace(primary=object(), get_coin_records_by_puzzle_hash_primary=read)
+    settings = SimpleNamespace(vault_bank_fee_input_ids=ids, protocol_fee_estimate_buffer_bps=12_500,
+                               protocol_fee_native_admission_enabled=True, vault_card_fee_puzzle_hash=runtime.EASTMORELAND_FEE_PUZZLE)
+    adapter = runtime.CardPrimary.for_release(provider, runtime.EASTMORELAND_BANK_RELEASE, 400_000_000, settings)
+    assert adapter.external_advice_limit == 320_000_000
+    seen = await adapter.get_coin_records_by_puzzle_hash(runtime.EASTMORELAND_FEE_PUZZLE, include_spent=False)
+    assert [Coin.from_json_dict(row['coin']) for row in seen] == [change, *roots[1:5]]
+    for invalid in (ids[:5], ids[:5] + ids[:1], ids[:5] + ['invalid']):
+        settings.vault_bank_fee_input_ids = invalid
+        with pytest.raises(ValueError, match='reconciled company fee inputs'):
+            runtime.CardPrimary.for_release(provider, runtime.EASTMORELAND_BANK_RELEASE, 400_000_000, settings)
+    settings.vault_bank_fee_input_ids = ids
+    settings.protocol_fee_native_admission_enabled = False
+    with pytest.raises(ValueError, match='requires primary native admission'):
+        runtime.CardPrimary.for_release(provider, runtime.EASTMORELAND_BANK_RELEASE, 400_000_000, settings)
+
+
+@pytest.mark.asyncio
 async def test_current_card_retries_only_reviewed_funding_inputs(monkeypatch):
     from solslot_api import vault_card_runtime as runtime
     from unittest.mock import AsyncMock

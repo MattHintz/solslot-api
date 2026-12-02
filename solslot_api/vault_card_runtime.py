@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 import stat
 
 from chia_rs import Coin
@@ -16,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 # This SHA-256 commits to the two deeds, buyer vault, fees and exact Testnet window.
 EASTMORELAND_CARD_RELEASE = "0xccdcf4b4405b7718d6797f6db537a50df31b0e7d4133f0e0d910a6b7272d94d7"
+EASTMORELAND_BANK_RELEASE = "0xebef1f68dac8f99be6e8642da5dafc3f84f76bc14b5aeebd65756a2edd151ffe"
 
 # The eight fee inputs for this single release exclude the separate governance treasury coin.
 EASTMORELAND_FEE_PUZZLE = "0x985f94630074ea217d92a3bbe39813e9d7a1757405773a345b449b699150d8e0"
@@ -34,21 +36,30 @@ EASTMORELAND_DECEMBER_2_FEE_INPUTS = frozenset({
 class CardPrimary:
     """Use the selected native primary for canonical inputs, outputs and mempool observations."""
 
-    def __init__(self, provider, *, external_advice_limit=None, funding_inputs=None):
+    def __init__(self, provider, *, external_advice_limit=None, funding_inputs=None, require_returned_inputs=False):
         self.provider = provider
         self.primary = provider.primary
         self.external_advice_limit = external_advice_limit
         self.funding_inputs = funding_inputs
+        self.require_returned_inputs = require_returned_inputs
 
     @classmethod
     def for_release(cls, provider, release_id, fee_cap, settings):
-        if release_id not in (EASTMORELAND_CARD_RELEASE, EASTMORELAND_DECEMBER_2_RELEASE):
+        if release_id not in (EASTMORELAND_CARD_RELEASE, EASTMORELAND_DECEMBER_2_RELEASE, EASTMORELAND_BANK_RELEASE):
             return cls(provider)
         if not settings.protocol_fee_native_admission_enabled:
             raise ValueError("The approved card fee requires primary native admission")
         # Compare unbuffered advice with the remaining budget before rounding.
         # Native admission and the sponsor-inclusive reprice use the ordinary submitter.
         limit = fee_cap * 10_000 // settings.protocol_fee_estimate_buffer_bps
+        if release_id == EASTMORELAND_BANK_RELEASE:
+            ids = settings.vault_bank_fee_input_ids
+            if (settings.vault_card_fee_puzzle_hash != EASTMORELAND_FEE_PUZZLE
+                    or not 6 <= len(ids) <= 8 or len(set(ids)) != len(ids)
+                    or not all(re.fullmatch(r"0x[0-9a-f]{64}", coin_id) for coin_id in ids)):
+                raise ValueError("The bank order requires the reconciled company fee inputs")
+            return cls(provider, external_advice_limit=limit, funding_inputs=frozenset(i[2:] for i in ids),
+                       require_returned_inputs=True)
         if release_id == EASTMORELAND_DECEMBER_2_RELEASE:
             if settings.vault_card_fee_puzzle_hash != EASTMORELAND_FEE_PUZZLE:
                 raise ValueError("Card fee wallet differs from the reviewed funding inputs")
@@ -71,10 +82,20 @@ class CardPrimary:
         records = await self.provider.get_coin_records_by_puzzle_hash_primary(puzzle_hash, include_spent=include_spent)
         if self.funding_inputs is None or include_spent or puzzle_hash != EASTMORELAND_FEE_PUZZLE:
             return records
-        return [
-            record for record in records
-            if Coin.from_json_dict(record["coin"]).name().hex() in self.funding_inputs
-        ]
+        selected = []
+        for record in records:
+            coin = Coin.from_json_dict(record["coin"])
+            coin_id = coin.name().hex()
+            if coin_id not in self.funding_inputs:
+                continue
+            if self.require_returned_inputs and (
+                    coin_id not in EASTMORELAND_DECEMBER_2_FEE_INPUTS
+                    and coin.parent_coin_info.hex() not in EASTMORELAND_DECEMBER_2_FEE_INPUTS):
+                continue
+            if self.require_returned_inputs and "0x" + coin.puzzle_hash.hex() != EASTMORELAND_FEE_PUZZLE:
+                continue
+            selected.append(record)
+        return selected
 
     async def get_mempool_items_by_coin_name(self, coin):
         return await self.primary.get_mempool_items_by_coin_name(coin)
