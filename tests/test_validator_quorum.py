@@ -359,8 +359,14 @@ async def test_primary_purchase_collects_two_signers_for_deed_coin_message():
 
 
 @pytest.mark.asyncio
-async def test_stripe_batch_quorum_signs_one_exact_two_deed_receipt():
+@pytest.mark.parametrize("generation,exact",[(False, False),(False, True),(True, False),(True, True)])
+async def test_stripe_batch_quorum_signs_one_exact_two_deed_receipt(generation, exact):
+    from solslot_api.vault_card_native import EASTMORELAND_DECEMBER_2_RELEASE
     keys = _keys()
+    settings = _settings(keys)
+    settings.stripe_mode = "test"
+    if exact:
+        settings.vault_card_release_sha256 = EASTMORELAND_DECEMBER_2_RELEASE
     claim = _stripe_batch_claim(keys)
     pubkeys = tuple(bytes(key.get_g1()) for key in keys)
     messages = claim.signature_messages(pubkeys)  # type: ignore[arg-type]
@@ -368,6 +374,8 @@ async def test_stripe_batch_quorum_signs_one_exact_two_deed_receipt():
 
     async def handler(request: httpx.Request) -> httpx.Response:
         index = int(request.url.host.split("-")[1].split(".")[0])
+        assert request.extensions["timeout"]["read"] == (90 if generation and exact else 8)
+        assert request.url.path == ("/v1/generation/vault-card/settlement" if generation else "/v1/stripe-settlement/sign")
         body = json.loads(request.content)
         assert body["claim"] == claim.model_dump(mode="json")
         signature = AugSchemeMPL.aggregate(
@@ -383,11 +391,12 @@ async def test_stripe_batch_quorum_signs_one_exact_two_deed_receipt():
             },
         )
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=8) as client:
         result = await collect_stripe_settlement_quorum(
-            _settings(keys),
+            settings,
             claim,
             client=client,
+            current_generation=generation,
         )
 
     assert result.signer_indices == (0, 1)
