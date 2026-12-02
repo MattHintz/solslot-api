@@ -7,6 +7,7 @@ import sqlite3
 from contextlib import closing,contextmanager
 from dataclasses import asdict,dataclass,replace
 from pathlib import Path
+from .vault_card_window import V3_DELIVERY_GRACE_SECONDS, card_intake_deadline
 from .generation_storage import connect_generation_sqlite
 from solslot_puzzles.payment_artifacts_v3 import purchase_batch_from_json,purchase_batch_to_json
 
@@ -49,6 +50,7 @@ class VaultCardRecord:
     session_expires_at:int|None=None
     bank_payment_configuration:str|None=None
     bank_checkout_method:str|None=None
+    payment_expires_at:int|None=None
 
     @property
     def genesis_artifact_hash(self):
@@ -57,6 +59,11 @@ class VaultCardRecord:
 
     def check(self):
         batch=purchase_batch_from_json(self.batch)
+        if self.payment_expires_at is not None and (
+            type(self.payment_expires_at) is not int or self.network != "testnet11" or self.bank_payment_configuration
+            or self.payment_expires_at <= 0 or self.expires_at - self.payment_expires_at != V3_DELIVERY_GRACE_SECONDS
+        ):
+            raise ValueError("Invalid separated card payment window")
         if self.bank_checkout_method is not None and (
             self.bank_checkout_method != "us_bank_account" or not self.bank_payment_configuration
         ):
@@ -161,6 +168,8 @@ class VaultCardStore:
             del doc["bank_payment_configuration"]  # Keep the original card order's signed representation.
         if doc["bank_checkout_method"] is None:
             del doc["bank_checkout_method"]
+        if doc["payment_expires_at"] is None:
+            del doc["payment_expires_at"]
         raw=canonical(doc)
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")

@@ -10,6 +10,7 @@ from chia.wallet.wallet_spend_bundle import WalletSpendBundle
 from chia_rs import AugSchemeMPL, G1Element, G2Element
 from pydantic import BaseModel, ConfigDict
 
+from .vault_card_window import card_intake_deadline
 from .faucet import AGG_SIG_ME_DATA
 from .generation_index import load_generation_read_anchor
 from .protocol_submission import ProtocolBundleSubmitter
@@ -56,7 +57,7 @@ async def sign_reservation(settings,ledger,provider,body,*,clock=time.time):
     native=VaultCardNative.configured(settings)
     indices=native.scope.signerIndices
     index=settings.signer_index
-    if index not in indices or not native.scope.validFrom<=int(clock())<native.scope.expiresAt-1950:
+    if index not in indices or not native.scope.validFrom<=int(clock())<card_intake_deadline(native.scope.expiresAt, getattr(native.scope, 'paymentExpiresAt', None)):
         raise ValueError('Signer or reservation window unavailable')
     evidence=await native.from_primary(load_generation_read_anchor(settings),provider)
     if evidence.inventory.evidence.registry.state.pause_mask & 8:
@@ -66,7 +67,7 @@ async def sign_reservation(settings,ledger,provider,body,*,clock=time.time):
     roster=tuple(bytes.fromhex(k.removeprefix('0x')) for k in settings.roster_pubkeys)
     messages=signing_messages(evidence,indices,roster)
     key=load_validator_private_key(settings)
-    if bytes(key.get_g1())!=roster[index] or not native.scope.validFrom<=int(clock())<native.scope.expiresAt-1950:
+    if bytes(key.get_g1())!=roster[index] or not native.scope.validFrom<=int(clock())<card_intake_deadline(native.scope.expiresAt, getattr(native.scope, 'paymentExpiresAt', None)):
         raise ValueError('Validated signer or reservation deadline differs')
     signatures=[]
     for pos,row in enumerate(messages):
