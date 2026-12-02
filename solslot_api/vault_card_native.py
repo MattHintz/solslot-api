@@ -10,10 +10,11 @@ from typing import Annotated, Literal
 
 from chia.wallet.util.compute_additions import compute_additions
 from chia_rs.sized_bytes import bytes32
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 from solslot_puzzles.payment_artifacts_v3 import build_purchase_batch_v1, purchase_batch_to_json
 from solslot_puzzles.vault_driver import puzzle_hash_for_p2_vault
 
+from .vault_card_window import V3_DELIVERY_GRACE_SECONDS, V3_PAYMENT_WINDOW_SECONDS
 from .bootstrap_manifest import content_hash
 from .generation_chain_evidence import current_evidence_unchanged
 from .generation_coin_evidence import read_confirmed_coin
@@ -39,9 +40,12 @@ R3_RETURNED_ORDER_SCOPE = '689207df3452ee57a93ad8220a09ae43c6cee64c6b8dcc6927bd2
 EASTMORELAND_DECEMBER_2_RELEASE = '0x8fa104a655aa1f5b81835989c3ca6b8cc566ce6daff4acce2e99a64fdcaa4140'
 
 
+EASTMORELAND_SEPARATE_CARD_RELEASE = '0xae1f20637eeecd59138a1654f6e336c5ff24b692e57348ddc3fd52e63a8f369c'
+
+
 class VaultCardRelease(BaseModel):
     model_config = ConfigDict(extra='forbid', frozen=True)
-    schemaVersion: Literal['solslot.vault-card-release.v2', 'solslot.vault-bank-release.v1', 'solslot.vault-bank-release.v2']
+    schemaVersion: Literal['solslot.vault-card-release.v2', 'solslot.vault-card-release.v3', 'solslot.vault-bank-release.v1', 'solslot.vault-bank-release.v2']
     bankPaymentConfiguration: Annotated[str, Field(pattern=r'^pmc_[A-Za-z0-9]{1,128}$')] | None = None
     network: Literal['testnet11', 'mainnet']
     mode: Literal['test', 'live']
@@ -61,10 +65,18 @@ class VaultCardRelease(BaseModel):
     signerIndices: tuple[int, int]
     validFrom: int
     expiresAt: int
+    paymentExpiresAt: Annotated[int, Field(strict=True)] | None = None
     credentialPolicyVersion: int = Field(ge=2)
     maximumFeePerStageMojos: int = Field(gt=0,lt=2**64,strict=True)
     maximumTotalFeeMojos: int = Field(gt=0,lt=2**64,strict=True)
     senderSourceCommit: str | None = None
+
+    @model_serializer(mode='wrap')
+    def serialize_release(self, serialize):
+        document = serialize(self)
+        if self.paymentExpiresAt is None:
+            document.pop('paymentExpiresAt', None)
+        return document
 
     @model_validator(mode='after')
     def check(self):
@@ -80,6 +92,17 @@ class VaultCardRelease(BaseModel):
         bank = self.schemaVersion in ('solslot.vault-bank-release.v1', 'solslot.vault-bank-release.v2')
         if bank != (self.bankPaymentConfiguration is not None):
             raise ValueError('A bank-only release requires its explicit payment method configuration')
+        separate = self.schemaVersion == 'solslot.vault-card-release.v3'
+        if separate != (self.paymentExpiresAt is not None):
+            raise ValueError('Separate payment deadline requires a v3 card release')
+        if separate:
+            document = self.model_dump(mode='json', exclude={'bankPaymentConfiguration'})
+            canonical = json.dumps(document, sort_keys=True, separators=(',', ':')).encode()
+            if (self.network != 'testnet11' or self.senderSourceCommit != R3_SENDER
+                    or self.paymentExpiresAt - self.validFrom != V3_PAYMENT_WINDOW_SECONDS or self.expiresAt - self.paymentExpiresAt != V3_DELIVERY_GRACE_SECONDS
+                    or '0x' + hashlib.sha256(canonical).hexdigest() != EASTMORELAND_SEPARATE_CARD_RELEASE):
+                raise ValueError('Separated card window differs from the reviewed Testnet order')
+            return self
         if bank:
             from .vault_bank_policy import BANK_COVERAGE_SECONDS, CHECKOUT_WINDOW_SECONDS
             span = self.expiresAt - self.validFrom
@@ -87,7 +110,7 @@ class VaultCardRelease(BaseModel):
                     or not BANK_COVERAGE_SECONDS < span <= BANK_COVERAGE_SECONDS + CHECKOUT_WINDOW_SECONDS):
                 raise ValueError('Bank reservation and delivery coverage exceeds the supported Testnet scope')
         if self.senderSourceCommit is not None:
-            fixed=self.model_dump(mode='json',exclude={'validFrom','expiresAt','senderSourceCommit','bankPaymentConfiguration'})
+            fixed=self.model_dump(mode='json',exclude={'validFrom','expiresAt','senderSourceCommit','bankPaymentConfiguration','paymentExpiresAt'})
             # Retain every reviewed order coordinate. Only the separately pinned bank release changes the method and window.
             fixed['schemaVersion'] = 'solslot.vault-card-release.v2'
             if bank:
@@ -99,7 +122,7 @@ class VaultCardRelease(BaseModel):
                 approved = digest == R3_BANK_COLLECTION_SCOPE
             else:
                 # Preserve fingerprints for card scopes saved before the bank option existed.
-                document = self.model_dump(mode='json', exclude={'bankPaymentConfiguration'})
+                document = self.model_dump(mode='json', exclude={'bankPaymentConfiguration','paymentExpiresAt'})
                 canonical = json.dumps(document, sort_keys=True, separators=(',', ':')).encode()
                 exact_release = '0x' + hashlib.sha256(canonical).hexdigest()
                 approved = (digest in (R3_ORDER_SCOPE, R3_RETURNED_ORDER_SCOPE) or exact_release == EASTMORELAND_DECEMBER_2_RELEASE) and self.expiresAt - self.validFrom == 7200
@@ -235,7 +258,7 @@ class VaultCardNative:
             collection_id=s.collectionId,vault_launcher_id=s.vaultLauncherId,destination_puzzle_hash=h(batch.vault_p2_puzzle_hash),
             deed_launcher_ids=s.deedLauncherIds,reserved_coin_ids=tuple(h(t.reserved_coin.name()) for t in transitions),
             network=s.network,mode=s.mode,account_id=s.accountId,amount_minor=batch.total_rail_amount,currency='usd',
-            expires_at=s.expiresAt,batch=purchase_batch_to_json(batch),release_id=self.release_id,
+            expires_at=s.expiresAt,payment_expires_at=s.paymentExpiresAt,batch=purchase_batch_to_json(batch),release_id=self.release_id,
             original_coin_ids=s.originalCoinIds,vault_coin_id=h(vault.coin.name()),credential_root=h(vault.root),
             owner_key=owner_key,owner_auth_type=kind,policy_version=s.credentialPolicyVersion,
             bridge_policy_hash=h(bindings.bridge_policy),generation_anchor_hash=s.generationAnchorHash,

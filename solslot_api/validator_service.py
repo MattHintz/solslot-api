@@ -1373,7 +1373,7 @@ def _verify_stripe_provider_evidence(
                 charge_response = client.get(f"/v1/charges/{charge}")
                 charge_response.raise_for_status()
                 charge = charge_response.json()
-            if bank_scope:
+            if bank_scope or getattr(current_order,"payment_expires_at",None) is not None:
                 found = client.get("/v1/checkout/sessions", params={"payment_intent": evidence.payment_intent_id, "limit": 2})
                 found.raise_for_status()
                 sessions = found.json()
@@ -1391,6 +1391,19 @@ def _verify_stripe_provider_evidence(
         raise ValidatorEvidenceError("Bank charge has not independently settled for this payment")
     if bank_scope and not bank_session_matches(current_order, sessions, evidence.payment_intent_id, card_metadata(current_order)):
         raise ValidatorEvidenceError("Original bank Checkout configuration or session differs")
+    if getattr(current_order, "payment_expires_at", None) is not None:
+        from .vault_card_provider import checked_session
+        docs = sessions.get("data") if isinstance(sessions, Mapping) else None
+        if (not isinstance(docs, list) or len(docs) != 1 or sessions.get("has_more") is not False
+                or not isinstance(docs[0], Mapping) or docs[0].get("status") != "complete"
+                or docs[0].get("payment_status") != "paid" or docs[0].get("payment_intent") != evidence.payment_intent_id
+                or type(event.get("created")) is not int or event["created"] != evidence.observed_at
+                or not 0 < evidence.observed_at < current_order.payment_expires_at or time.time() >= current_order.expires_at):
+            raise ValidatorEvidenceError("Card payment did not settle in the original Session window")
+        try:
+            checked_session(current_order,docs[0],expected_expiry=current_order.payment_expires_at)
+        except ValueError as exc:
+            raise ValidatorEvidenceError("Original card Session does not match the reviewed window") from exc
     if current_order is not None:
         if (metadata!=card_metadata(current_order) or intent.get("amount")!=current_order.amount_minor
             or event.get("account",current_order.account_id)!=current_order.account_id

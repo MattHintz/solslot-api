@@ -7,6 +7,7 @@ import time
 from chia.types.blockchain_format.program import Program
 from chia.types.coin_spend import make_spend
 from chia_rs import Coin, G2Element, SpendBundle
+from .vault_card_window import card_intake_deadline
 from .protocol_submission import PreparedProtocolBundle
 from .vault_card_funding_store import CardFundingJournal, ROLES, hx
 from .inventory_recovery import timeout_items, release_peak
@@ -31,6 +32,8 @@ def bound(order):
         doc.pop(key, None)
     if doc.get("bank_payment_configuration") is None:
         doc.pop("bank_payment_configuration", None)
+    if doc.get("payment_expires_at") is None:
+        doc.pop("payment_expires_at", None)
     if doc.get("bank_checkout_method") is None:
         doc.pop("bank_checkout_method", None)
     for key in ("deed_launcher_ids", "reserved_coin_ids", "original_coin_ids"):
@@ -147,7 +150,7 @@ async def reservations(worker, order, now):
     )
     node = worker.provider.primary
     peak = await release_peak(node, order.network)
-    deadline = order.expires_at - 1920
+    deadline = card_intake_deadline(order.expires_at, order.payment_expires_at) if order.payment_expires_at is not None else order.expires_at - 1920
     if order.session_id:
         deadline = min(order.session_expires_at or 0, order.expires_at - 120)
     check(max(now, await canonical_time(node, peak)) < deadline, "Card reservation window is too short")

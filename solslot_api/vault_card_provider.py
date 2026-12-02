@@ -1,9 +1,11 @@
 """Sols Lot's fixed Stripe API origin and server-built Checkout Session."""
 import hashlib
 import re
+import time
 from urllib.parse import urlencode,urlsplit
 
 import httpx
+from .vault_card_window import V3_RECOVERY_GRACE_SECONDS, card_intake_deadline
 from .protocol_artifacts import _stripe_restricted_key
 
 VERSION="2026-02-25.clover"
@@ -20,6 +22,8 @@ def metadata(order):
         batch_hash=order.batch_hash,purchase_artifact_hash=order.batch_hash,generation_id=order.generation_id,
         collection_id=order.collection_id,vault_launcher_id=order.vault_launcher_id,destination_puzzle_hash=order.destination_puzzle_hash,
         deed_launcher_ids=",".join(order.deed_launcher_ids),network=order.network)
+    if getattr(order, "payment_expires_at", None) is not None:
+        values["payment_expires_at"] = str(order.payment_expires_at)
     if getattr(order, "bank_checkout_method", None):
         values["checkout_method"] = order.bank_checkout_method
         values["bank_configuration"] = order.bank_payment_configuration
@@ -31,7 +35,9 @@ def session_params(order,origin,now):
     if (u.scheme!="https" or not u.hostname or u.username or u.password or origin!="https://"+u.netloc or len(",".join(order.deed_launcher_ids))>500):
         raise ValueError("Invalid card checkout origin or order")
     ref=origin+"/checkout/card-return?"+urlencode(dict(vault=order.vault_launcher_id,collection=order.collection_id,purchase=order.purchase_id))
-    expiry=min(now+86400,order.expires_at-120)
+    if getattr(order, 'payment_expires_at', None) is not None and now >= card_intake_deadline(order.expires_at, order.payment_expires_at):
+        raise ValueError("Card intake is closed")
+    expiry=min(now+86400,getattr(order,'payment_expires_at',None) or order.expires_at-120)
     if order.bank_payment_configuration:
         from .vault_bank_policy import BANK_COVERAGE_SECONDS
         expiry=min(expiry, order.expires_at-BANK_COVERAGE_SECONDS)
@@ -66,6 +72,8 @@ def checked_session(order,session,*,expected_expiry):
         from .vault_bank_policy import bank_configuration_matches
         if not bank_configuration_matches(order, session):
             raise ValueError("Stripe returned a different bank payment configuration")
+    if getattr(order,"payment_expires_at",None) is not None and expected_expiry != order.payment_expires_at:
+        raise ValueError("Stripe Session expiry differs from the saved card deadline")
     if (not isinstance(sid,str) or not re.fullmatch("cs_"+order.mode+"_[A-Za-z0-9]+",sid)
         or session.get("object")!="checkout.session" or session.get("mode")!="payment"
         or session.get("livemode") is not (order.mode=="live") or session.get("currency")!=order.currency
@@ -145,6 +153,9 @@ class VaultCardProvider:
         if account.get("charges_enabled") is not True:raise ValueError("This Stripe account cannot receive card payments")
         if order.bank_payment_configuration:
             await self.check_bank_configuration(order)
+        end = getattr(order, "payment_expires_at", None)
+        if end is not None and (time.time() >= card_intake_deadline(order.expires_at, end) or params.get("expires_at") != str(end)):
+            raise ValueError("Original card Session cannot be created after intake closes")
         return await self._api("POST","/v1/checkout/sessions",data=params,key=self._key(order,"checkout"))
     async def refund_payment(self,order,payment_intent_id,*,bank_charge_id=None):
         if order.payment_intent_id!=payment_intent_id or self.settings.stripe_account_id!=order.account_id or self.settings.stripe_mode!=order.mode:
@@ -171,10 +182,16 @@ class VaultCardProvider:
         if (self.settings.stripe_account_id, self.settings.stripe_mode) != (order.account_id, order.mode):
             raise ValueError('Stripe account or mode changed')
         expiry = dispatch['session_expires_at']
-        if not dispatch['first_dispatch'] <= now < min(expiry, order.expires_at - 120):
+        payment_end = getattr(order, 'payment_expires_at', None)
+        lookup_end = min(expiry, order.expires_at - 120)
+        if payment_end is not None:
+            if expiry != payment_end:
+                raise EvidenceMismatch('Saved card dispatch and payment cutoff disagree')
+            lookup_end = order.expires_at + V3_RECOVERY_GRACE_SECONDS
+        if not dispatch['first_dispatch'] <= now < lookup_end:
             return None
         await self.account()
-        params = {'created[gte]': dispatch['first_dispatch'] - 300, 'created[lte]': now, 'limit': 100}
+        params = {'created[gte]': dispatch['first_dispatch'] - 300, 'created[lte]': min(now, expiry), 'limit': 100}
         found = None
         for _ in range(10):
             page = await self._api('GET', '/v1/checkout/sessions', params=params)
@@ -184,7 +201,7 @@ class VaultCardProvider:
                 if item.get('client_reference_id') == order.purchase_id:
                     candidate = checked_session(order, item, expected_expiry=expiry)
                     if found is not None:
-                        raise ValueError('More than one Checkout Session matches the original order')
+                        raise EvidenceMismatch('More than one Checkout Session matches the original order')
                     found = candidate
             if page.get('has_more') is False:
                 if found is None:
@@ -199,6 +216,11 @@ class VaultCardProvider:
         dispatch=store.dispatch(order.purchase_id)
         if not dispatch or not dispatch['first_dispatch']<=now<dispatch['first_dispatch']+23*3600:
             raise ValueError("Previous dispatch requires manual reconciliation")
+        if getattr(order,"payment_expires_at",None) is not None and not order.session_id and now >= card_intake_deadline(order.expires_at, order.payment_expires_at):
+            original = await self.find_dispatched_session(order, dispatch, now=now)
+            if original is None:
+                raise ValueError("Original card Session requires read-only reconciliation")
+            return store.bind_session(order.purchase_id, original['id'], original.get('payment_intent'))
         if order.session_id:
             await self.account()
             session=await self.retrieve_session(order.session_id)

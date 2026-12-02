@@ -11,7 +11,7 @@ from .faucet import Faucet
 from .protocol_submission import ProtocolBundleSubmitter, ProtocolFeePolicy
 from .stripe_delivery_store import get_stripe_delivery_store
 from .stripe_delivery_worker import StripeDeliveryWorker, StripeDeliveryWorkerConfig
-from .vault_card_native import EASTMORELAND_DECEMBER_2_RELEASE, VaultCardNative
+from .vault_card_native import EASTMORELAND_DECEMBER_2_RELEASE, EASTMORELAND_SEPARATE_CARD_RELEASE, VaultCardNative
 
 logger = logging.getLogger(__name__)
 
@@ -44,14 +44,24 @@ class CardPrimary:
         self.require_returned_inputs = require_returned_inputs
 
     @classmethod
-    def for_release(cls, provider, release_id, fee_cap, settings):
-        if release_id not in (EASTMORELAND_CARD_RELEASE, EASTMORELAND_DECEMBER_2_RELEASE, EASTMORELAND_BANK_RELEASE):
+    def for_release(cls, provider, release_id, fee_cap, settings, *, separated_card=False):
+        if separated_card and release_id != EASTMORELAND_SEPARATE_CARD_RELEASE:
+            raise ValueError("Separated card scope must match the exact reviewed bytes")
+        if release_id not in (EASTMORELAND_CARD_RELEASE, EASTMORELAND_DECEMBER_2_RELEASE, EASTMORELAND_BANK_RELEASE, EASTMORELAND_SEPARATE_CARD_RELEASE):
             return cls(provider)
         if not settings.protocol_fee_native_admission_enabled:
             raise ValueError("The approved card fee requires primary native admission")
         # Compare unbuffered advice with the remaining budget before rounding.
         # Native admission and the sponsor-inclusive reprice use the ordinary submitter.
         limit = fee_cap * 10_000 // settings.protocol_fee_estimate_buffer_bps
+        if release_id == EASTMORELAND_SEPARATE_CARD_RELEASE:
+            ids = getattr(settings, "vault_card_retest_fee_input_ids", ())
+            if (settings.vault_card_fee_puzzle_hash != EASTMORELAND_FEE_PUZZLE
+                    or not 1 <= len(ids) <= len(EASTMORELAND_DECEMBER_2_FEE_INPUTS) or len(set(ids)) != len(ids)
+                    or not all(isinstance(value, str) and re.fullmatch(r"0x[0-9a-f]{64}", value) for value in ids)):
+                raise ValueError("The Testnet card retest requires its reconciled company fee inputs")
+            return cls(provider, external_advice_limit=limit, funding_inputs=frozenset(value[2:] for value in ids),
+                       require_returned_inputs=True)
         if release_id == EASTMORELAND_BANK_RELEASE:
             ids = settings.vault_bank_fee_input_ids
             if (settings.vault_card_fee_puzzle_hash != EASTMORELAND_FEE_PUZZLE
@@ -185,7 +195,8 @@ def build_worker(app, settings, executor):
     cap = min(native.scope.maximumFeePerStageMojos, settings.protocol_maximum_fee_mojos)
     if not 0 < settings.protocol_minimum_fee_mojos <= cap:
         raise ValueError("Card fee minimum exceeds approved cap")
-    primary = CardPrimary.for_release(app.state.coinset, native.release_id, cap, settings)
+    primary = CardPrimary.for_release(app.state.coinset, native.release_id, cap, settings,
+                                      separated_card=getattr(native.scope, "paymentExpiresAt", None) is not None)
     submitter = ProtocolBundleSubmitter(
         provider=primary,
         faucet=till,

@@ -3,6 +3,7 @@ import time
 from contextlib import closing
 import re
 
+from .vault_card_window import V3_RECOVERY_GRACE_SECONDS
 from .vault_card_provider import checked_session, metadata
 
 
@@ -58,7 +59,14 @@ async def recover_expired(app, settings, inbox, orders, provider, order, *, now)
         evidence = None
     else:
         if not order.session_id:
-            if order.bank_payment_configuration or now >= dispatch['first_dispatch']+23*3600:
+            if order.payment_expires_at is not None:
+                if now >= order.expires_at + V3_RECOVERY_GRACE_SECONDS:
+                    return 'REVIEW'
+                original = await provider.find_dispatched_session(order, dispatch, now=now)
+                if original is None:
+                    return 'PENDING'
+                order = orders.bind_session(order.purchase_id, original['id'], original.get('payment_intent'))
+            elif order.bank_payment_configuration or now >= dispatch['first_dispatch']+23*3600:
                 # Search for the original session. A bank recovery must never initiate a debit.
                 # Stripe can also forget a card idempotency key after a day.
                 original = await matching_object(
@@ -76,6 +84,11 @@ async def recover_expired(app, settings, inbox, orders, provider, order, *, now)
             else:
                 order = await provider.recover_session(order,orders,now=now)
         session = await provider.retrieve_session(order.session_id)
+        if order.payment_expires_at is not None:
+            try:
+                checked_session(order, session, expected_expiry=dispatch['session_expires_at'])
+            except (ValueError, TypeError, AttributeError):
+                return 'REVIEW'
         if (not isinstance(session,dict) or session.get('id') != order.session_id
                 or session.get('livemode') is not (order.mode=='live') or session.get('metadata') != metadata(order)
                 or session.get('client_reference_id') != order.purchase_id

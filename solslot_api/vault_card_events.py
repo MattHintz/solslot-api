@@ -301,6 +301,9 @@ def payment_evidence(order, intent, session, event, now):
                 session.get('amount_total'),intent.get('amount_received'),intent.get('amount'),charge.get('amount_captured')))
             and type(event.get('created')) is int and 0 < intent.get('created',0) <= event['created'] <= now+300,
             'Paid amount or status differs')
+    if getattr(order, "payment_expires_at", None) is not None:
+        from .vault_card_provider import checked_session
+        checked_session(order,session,expected_expiry=order.payment_expires_at)
     details = charge.get('payment_method_details') or {}
     expected_method = 'us_bank_account' if getattr(order, 'bank_payment_configuration', None) else 'card'
     require(details.get('type') == expected_method, 'Unexpected Stripe payment method')
@@ -412,6 +415,11 @@ async def advance(app, settings, inbox, row, now):
     if card_status(app,settings,order) == 'DELIVERED':
         return 'DONE'
     if now < order.expires_at:
+        if order.payment_expires_at is not None:
+            # A real late capture remains payable back to the buyer after both deeds return.
+            # The immutable success event time controls eligibility, independent of webhook arrival.
+            if int(json.loads(settled["evidence"])["observedAt"]) >= order.payment_expires_at:
+                return 'PENDING'
         if order.bank_payment_configuration:
             # Re-read the original charge before handing it to the two delivery validators.
             # They independently fetch it again before endorsing the original deed pair.
