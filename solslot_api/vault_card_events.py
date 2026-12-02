@@ -429,7 +429,11 @@ async def advance(app, settings, inbox, row, now):
             proof = payment_evidence(order,intent,session,canonical_event,now)
             require(stripe_settlement_evidence_to_json(proof) == json.loads(settled["evidence"]),
                     "Original bank settlement evidence changed")
-        queue_delivery(settings,order,json.loads(settled['evidence']))
+        operation = queue_delivery(settings,order,json.loads(settled['evidence']))
+        worker = getattr(app.state, 'stripe_delivery_worker', None)
+        notify = getattr(worker, 'notify_new_payment', None)
+        if notify is not None:
+            notify(operation)
         return 'PENDING'
     # A transaction already in flight can still confirm. Independent chain evidence
     # of BOTH returned reservations must precede a full refund.

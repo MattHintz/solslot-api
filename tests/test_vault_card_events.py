@@ -293,6 +293,7 @@ async def test_owner_checkout_signed_stripe_reply_reaches_funded_native_worker(t
         assert projection['paymentReceived'] and projection['state']=='PROCESSING'
         op=f.worker.store.get(o.purchase_id)
         assert op.evidence['paymentIntentId']==pi
+        assert f.worker._queue_changed.is_set()
         prepared=await f.worker._advance(op)
         funded=f.fondos.cards.get(o.purchase_id)
         assert prepared.receipt_funding_input_coin_id==h(funded['coins']['receipt_parent'].name())

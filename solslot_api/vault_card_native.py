@@ -1,4 +1,5 @@
 """Prepare one release-authorized order from confirmed issuance and stamped native custody."""
+import asyncio
 import hashlib
 import json
 import os
@@ -191,7 +192,8 @@ class VaultCardNative:
             raise ValueError('Primary node network differs')
         b=bytes32.from_hexstr
         inventory=await resolve_current_primary_inventory(settings=self.settings,anchor=anchor,provider=provider,
-            collection=b(s.collectionId),edition_hash=b(s.editionId),metadata_root=b(s.metadataRoot))
+            collection=b(s.collectionId),edition_hash=b(s.editionId),metadata_root=b(s.metadataRoot),
+            deed_launchers=tuple(b(launcher) for launcher in s.deedLauncherIds), checkout_release=self.release_id)
         bindings=customer_bindings_from_evidence(read_generation_preparation(self.settings),anchor,inventory.evidence)
         vault=await resolve_native_identity_vault(bindings=bindings,launcher=b(s.vaultLauncherId),provider=provider)
         _,values=vault.inner.uncurry()
@@ -249,28 +251,31 @@ class VaultCardNative:
         await unspent(provider,evidence.vault.coin)
         if await card_coin_pending(provider.primary,evidence.order,h(evidence.vault.coin.name())):
             raise ValueError('Vault has a pending spend')
-        stages=[]
-        heights=set()
-        for t in evidence.transitions:
+        async def inspect(t):
             coin=t.spend.coin
             old=read_confirmed_coin(await provider.get_coin_record_by_name_primary(h(coin.name())),coin.name())
             if old.coin!=coin:
                 raise ValueError('Incorrect original coin')
             if not old.spent_height:
                 pending=await card_coin_pending(provider.primary,evidence.order,h(coin.name()))
-                stages.append('PENDING' if pending else 'AVAILABLE')
-                continue
+                return ('PENDING' if pending else 'AVAILABLE'), None
             actual=_spend(await provider.get_puzzle_and_solution_primary(h(coin.name()),old.spent_height),coin)
             if actual != t.spend:
                 raise ValueError('Original deed went to another order')
             nxt=await unspent(provider,t.reserved_coin)
             if nxt.confirmed_height!=old.spent_height or await card_coin_pending(provider.primary,evidence.order,h(nxt.coin.name())):
                 raise ValueError('Reservation no longer available')
-            heights.add(nxt.confirmed_height)
-            stages.append('CONFIRMED')
-        if len(set(stages))!=1 or len(heights)>1:
+            return 'CONFIRMED', nxt.confirmed_height
+
+        # The two input histories are independent. Finish both reads before
+        # accepting the same stage and confirmation height for the entire order.
+        results = await asyncio.gather(*(inspect(t) for t in evidence.transitions), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        if not results or len(set(results)) != 1:
             raise ValueError('Both deeds must be reserved atomically')
-        return stages[0],next(iter(heights),None)
+        return results[0]
 
     @staticmethod
     def retain(purchases,evidence,now):

@@ -80,7 +80,8 @@ class CurrentPrimaryInventory:
 
 
 async def resolve_current_primary_inventory(*, settings, anchor, provider,
-        collection: bytes32, edition_hash: bytes32, metadata_root: bytes32):
+        collection: bytes32, edition_hash: bytes32, metadata_root: bytes32,
+        deed_launchers: tuple[bytes32, ...] | None = None, checkout_release: str | None = None):
     """Reconstruct exact minted terms and currently spendable inventory.
 
     Network errors and inconsistent evidence abort the read; they never become
@@ -94,9 +95,14 @@ async def resolve_current_primary_inventory(*, settings, anchor, provider,
             or any(not isinstance(value, bytes32) or value == bytes32.zeros
                    for value in (collection, edition_hash, metadata_root))):
         raise ValueError('CURRENT_PRIMARY_GENERATION_CHANGED')
-    if (await provider.get_network_info_primary()).get('network_name') != 'testnet11':
+    network_info = await provider.get_network_info_primary()
+    if network_info.get('network_name') != 'testnet11':
         raise ValueError('CURRENT_PRIMARY_NETWORK_CHANGED')
-    chain = await resolve_generation_chain(anchor, provider=provider)
+    if checkout_release is None:
+        chain = await resolve_generation_chain(anchor, provider=provider)
+    else:
+        from .vault_card_authority_reads import checkout_authority_history
+        chain = await checkout_authority_history(anchor, provider, checkout_release, network_info)
     mints = [history for history in chain.economic_components.values()
              if isinstance(history.state, GenerationMint)]
     pools = [history for history in chain.economic_components.values()
@@ -119,9 +125,16 @@ async def resolve_current_primary_inventory(*, settings, anchor, provider,
     if edition.commitment != edition_hash or edition.metadata_root != metadata_root:
         raise ValueError('CURRENT_PRIMARY_REVIEWED_EDITION_CHANGED')
     originals = transition.before.inventories(edition)
-    if (not originals or len(originals) > 100
-            or len({item.terms.deed_launcher_id for item in originals}) != len(originals)):
+    by_launcher = {item.terms.deed_launcher_id: item for item in originals}
+    if not originals or len(originals) > 100 or len(by_launcher) != len(originals):
         raise ValueError('CURRENT_PRIMARY_ISSUANCE_INCONSISTENT')
+    if deed_launchers is not None:
+        if (not deed_launchers or len(set(deed_launchers)) != len(deed_launchers)
+                or any(launcher not in by_launcher for launcher in deed_launchers)):
+            raise ValueError('CURRENT_PRIMARY_REVIEWED_DEEDS_MISSING')
+        # The edition and its authorities have been verified in full above.
+        # Only the requested coins' current custody is needed for this order.
+        originals = tuple(by_launcher[launcher] for launcher in deed_launchers)
     limit = asyncio.Semaphore(4)
 
     async def inspect(item):

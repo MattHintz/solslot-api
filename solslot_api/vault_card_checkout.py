@@ -20,6 +20,7 @@ from .vault_card_events import CardInbox, card_status, signing_key
 from .vault_card_funding_store import CardFundingJournal
 from .vault_card_native import Hash,VaultCardNative
 from .vault_card_provider import VaultCardProvider,checked_session,session_params
+from .vault_card_progress import add_chain_estimate, confirmed_deeds, matches_payment, paid_delivery_progress
 from .vault_card_reservations import reserve
 from .vault_card_store import VaultCardStore
 from .vault_stripe_protection import allocate_current_card_coverage,bound,current_card_coverage
@@ -302,22 +303,34 @@ class VaultCardCheckout:
 
 
 def receipt(app,settings,order,state,requested=True):
-    paid=bool(CardInbox(settings.payment_purchase_db_path).settlement(order.purchase_id))
-    doc=dto(settings,order.vault_launcher_id,order.collection_id,state,order,requested,paid)
+    from .stripe_delivery_store import FINALIZED, StripeDeliveryNotFound, get_stripe_delivery_store
+    settlement = CardInbox(settings.payment_purchase_db_path).settlement(order.purchase_id)
+    doc=dto(settings,order.vault_launcher_id,order.collection_id,state,order,requested,bool(settlement))
     include_old_delivery = state == 'REVIEW_REQUIRED' and doc.get("bankPayment",{}).get("status") == 'RETURNED'
-    if state=='DELIVERED' or include_old_delivery:
-        from .stripe_delivery_store import FINALIZED, StripeDeliveryNotFound, get_stripe_delivery_store
-        try:
-            op=get_stripe_delivery_store(settings.stripe_delivery_db_path).get(order.purchase_id)
-        except StripeDeliveryNotFound:
-            if include_old_delivery:
-                return doc
+    if not settlement or (state not in ('PROCESSING', 'DELIVERED') and not include_old_delivery):
+        if state == 'DELIVERED':
+            raise ValueError('Incomplete confirmed delivery')
+        return doc
+    ledger = get_stripe_delivery_store(settings.stripe_delivery_db_path)
+    try:
+        op = ledger.get(order.purchase_id)
+    except StripeDeliveryNotFound:
+        if state == 'DELIVERED':
             raise
+        return doc
+    if not matches_payment(order, settlement, op):
+        if state == 'DELIVERED':
+            raise ValueError('Incomplete confirmed delivery')
+        return doc
+    if state == 'PROCESSING' and doc.get('bankPayment', {}).get('status') not in ('FAILED', 'RETURNED', 'PENDING'):
+        progress = paid_delivery_progress(order, op, ledger, int(time.time()))
+        if progress:
+            doc['deliveryProgress'] = progress
+    if state=='DELIVERED' or include_old_delivery:
         if include_old_delivery and op.state != FINALIZED:
             return doc
         outputs=op.expected_deed_output_coin_ids
-        settlement = CardInbox(settings.payment_purchase_db_path).settlement(order.purchase_id)
-        if (not settlement or op.state != FINALIZED or op.evidence.get('paymentIntentId') != settlement['payment_id']
+        if (op.state != FINALIZED
                 or not op.finality or not op.finality.mature
                 or op.finality.network != order.network or op.finality.height != op.confirmation_height
                 or not op.confirmation_height or len(set(outputs))!=len(outputs)
@@ -326,6 +339,9 @@ def receipt(app,settings,order,state,requested=True):
                 return doc
             raise ValueError('Incomplete confirmed delivery')
         doc['delivery']=dict(confirmationHeight=op.confirmation_height,deedOutputCoinIds=list(outputs))
+        deeds = confirmed_deeds(settings, order, op)
+        if deeds:
+            doc['delivery']['deeds'] = deeds
     return doc
 
 
@@ -361,6 +377,7 @@ async def call(request,response,settings,vault,collection,click=None,purchase=No
         if purchase is not None:
             document=historical(request,settings,vault,collection,purchase,owner)
             if document['paymentReceived'] or document.get('bankPayment') or document.get('paymentWindowClosed') or document['state'] in ('DELIVERED','REFUNDED','REVIEW_REQUIRED','EXPIRED'):
+                await add_chain_estimate(request.app, document)
                 return document
             if (not service or not settings.vault_card_checkout_enabled
                     or not (stored:=service.store.by_release(service.native.release_id)) or stored.purchase_id!=purchase):

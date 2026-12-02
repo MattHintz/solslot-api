@@ -290,10 +290,10 @@ class StripeDeliveryStore:
             connection.execute("COMMIT")
 
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
+    def _connect(self, *, timeout: float = 10) -> Iterator[sqlite3.Connection]:
         connection = connect_generation_sqlite(
             self.path,
-            timeout=10,
+            timeout=timeout,
             isolation_level=None,
         )
         connection.row_factory = sqlite3.Row
@@ -377,6 +377,30 @@ class StripeDeliveryStore:
             connection.execute("COMMIT")
         assert row is not None
         return _record(row)
+
+    def recent_delivery_seconds(self, order, method_family: int, now: int) -> list[int]:
+        """An anonymous sample of comparable, canonically confirmed deliveries."""
+        with self._connect(timeout=0.1) as connection:
+            rows = connection.execute(
+                """SELECT updated_at - CAST(json_extract(evidence_json,'$.observedAt') AS INTEGER)
+                   FROM (
+                       SELECT * FROM stripe_delivery_operations
+                       WHERE state=? AND updated_at BETWEEN ? AND ? AND purchase_id<>?
+                       ORDER BY updated_at DESC LIMIT 256
+                   ) WHERE payment_rail=? AND delivery_kind=?
+                     AND json_extract(chia_finality_json,'$.network')=?
+                     AND json_extract(chia_finality_json,'$.height')=confirmation_height
+                     AND json_extract(chia_finality_json,'$.peak_height') - confirmation_height + 1
+                         >= json_extract(chia_finality_json,'$.required_confirmations')
+                     AND json_extract(evidence_json,'$.stripeAccountId')=?
+                     AND json_extract(evidence_json,'$.livemode')=?
+                     AND json_extract(evidence_json,'$.methodFamily')=?
+                     AND json_array_length(expected_delivery_output_coin_ids_json)=?
+                   ORDER BY updated_at DESC LIMIT 40""",
+                (FINALIZED, now - 7 * 86400, now, order.purchase_id, PAYMENT_RAIL_STRIPE, DELIVERY_SMARTDEED,
+                 order.network, order.account_id, order.mode == 'live', method_family, len(order.deed_launcher_ids)),
+            ).fetchall()
+        return [row[0] for row in rows if type(row[0]) is int and 0 < row[0] <= 7 * 86400]
 
     def get(self, purchase_id: str) -> StripeDeliveryOperation:
         with self._connect() as connection:
