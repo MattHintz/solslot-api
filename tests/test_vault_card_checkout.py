@@ -560,3 +560,87 @@ async def test_private_order_history_available_when_sales_closed(tmp_path, monke
         unavailable.touch()
         assert (await client.get(url)).status_code == 503 and unavailable.stat().st_size == 0
         assert not x.seen
+
+@pytest.mark.asyncio
+async def test_resume_original_g_pay_session_after_new_order_cutoff(tmp_path, monkeypatch):
+    x = setup(tmp_path, monkeypatch)
+    evidence = await x.n.reconstruct(x.r.customers, x.r.snapshot)
+    order = x.store.save(evidence.order)
+    await x.service.advance(x.app, x.r.customers, x.r.snapshot, order)
+    x.confirm_chain(evidence)
+    await x.service.advance(x.app, x.r.customers, x.r.snapshot, order)
+    now = int(time.time())
+    params = x.store.begin_dispatch(order, provider.session_params(order, x.s.vault_card_return_origin, now), now=now)
+    session = await x.prov.create_session(order, params)
+    sid = session['id']
+    session['url'] = f'https://checkout.stripe.com/g/pay/{sid}#opaque'
+    x.external[sid] = session
+    x.service.clock = lambda: order.expires_at - 1800
+    async def list_or_retrieve(method, path, **kwargs):
+        assert method == 'GET'
+        if path == '/v1/checkout/sessions':
+            return {'object': 'list', 'data': [session], 'has_more': False}
+        return await original_api(method, path, **kwargs)
+    original_api = x.prov._api
+    monkeypatch.setattr(x.prov, '_api', list_or_retrieve)
+    async with x.client as client:
+        client.cookies.set(credential_auth.VAULT_SESSION_COOKIE, x.r.token)
+        client.headers['Origin'] = x.s.vault_card_return_origin
+        receipt = (await client.get(x.url)).json()
+        assert receipt['state'] == 'CHECKOUT_OPEN'
+        assert 'checkoutUrl' not in receipt
+        assert x.store.get(order.purchase_id).session_id == sid
+        msg = dict(purchaseId=order.purchase_id, batchHash=order.batch_hash, intent='checkout')
+        response = await client.post(x.url + '/checkout', json=msg)
+        assert response.json()['checkoutUrl'] == session['url']
+        x.service.clock = lambda: int(params['expires_at'])
+        expired = (await client.post(x.url + '/checkout', json=msg)).json()
+        assert expired['checkoutUrl'] is None
+    assert sum(req.method == 'POST' for req in x.seen) == 1
+    assert x.store.dispatch(order.purchase_id)['params'] == params
+
+
+@pytest.mark.asyncio
+async def test_original_hosted_checkout_link_is_scoped_to_the_provider_and_session(tmp_path, monkeypatch):
+    x = setup(tmp_path, monkeypatch)
+    order = (await x.n.reconstruct(x.r.customers, x.r.snapshot)).order
+    at = int(time.time())
+    params = provider.session_params(order, x.s.vault_card_return_origin, at)
+    session = await x.prov.create_session(order, params)
+    sid = session['id']
+    expiry = int(params['expires_at'])
+    for path in ('/c/pay/', '/g/pay/'):
+        link = f'https://checkout.stripe.com{path}{sid}#opaque'
+        assert provider.checked_session(order, {**session, 'url': link}, expected_expiry=expiry)['url'] == link
+    for link in (f'https://checkout.stripe.com/g/pay/{sid}?q=1', f'https://checkout.stripe.com/g/pay/{sid}?#fragment',
+                 f'https://checkout.stripe.com/g/pay/{sid}/', 'https://checkout.stripe.com/g/pay/cs_test_other',
+                 f'https://checkout.stripe.com.invalid/g/pay/{sid}', f'https://checkout.stripe.com@other.invalid/g/pay/{sid}',
+                 f'http://checkout.stripe.com/g/pay/{sid}', f'https://checkout.stripe.com/v/pay/{sid}'):
+        with pytest.raises(ValueError, match='URL'):
+            provider.checked_session(order, {**session, 'url': link}, expected_expiry=expiry)
+
+
+@pytest.mark.asyncio
+async def test_dispatched_session_search_rejects_ambiguous_or_unverified_results(tmp_path, monkeypatch):
+    x = setup(tmp_path, monkeypatch)
+    order = (await x.n.reconstruct(x.r.customers, x.r.snapshot)).order
+    now = int(time.time())
+    params = provider.session_params(order, x.s.vault_card_return_origin, now)
+    session = await x.prov.create_session(order, params)
+    dispatch = dict(first_dispatch=now, session_expires_at=int(params['expires_at']))
+    candidates = []
+    async def list_original(method, path, **kwargs):
+        assert method == 'GET'
+        if path == '/v1/account':
+            return {'object': 'account', 'id': order.account_id}
+        assert path == '/v1/checkout/sessions'
+        return dict(object='list', data=candidates, has_more=False)
+    monkeypatch.setattr(x.prov, '_api', list_original)
+    assert await x.prov.find_dispatched_session(order, dispatch, now=now) is None
+    candidates.extend([session, session])
+    with pytest.raises(ValueError, match='More than one'):
+        await x.prov.find_dispatched_session(order, dispatch, now=now)
+    candidates[:] = [{**session, 'amount_total': 1}]
+    with pytest.raises(ValueError, match='different card order'):
+        await x.prov.find_dispatched_session(order, dispatch, now=now)
+    assert await x.prov.find_dispatched_session(order, dispatch, now=dispatch['session_expires_at']) is None

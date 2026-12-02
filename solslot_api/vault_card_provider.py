@@ -49,8 +49,10 @@ def checked_session(order,session,*,expected_expiry):
     if pi is not None and (not isinstance(pi,str) or not re.fullmatch("pi_[A-Za-z0-9]+",pi) or order.payment_intent_id not in (None,pi)):
         raise ValueError("Stripe returned a different PaymentIntent")
     if session["status"]=="open":
-        link=urlsplit(session.get("url") or "")
-        if (link.scheme!="https" or link.netloc!="checkout.stripe.com" or link.path!="/c/pay/"+sid
+        url=session.get("url") or ""
+        link=urlsplit(url)
+        hosted_path=(link.path=="/c/pay/"+sid or (link.path=="/g/pay/"+sid and "?" not in url.split("#",1)[0]))
+        if (link.scheme!="https" or link.netloc!="checkout.stripe.com" or not hosted_path
             or session.get("payment_status")!="unpaid"):
             raise ValueError("Stripe Checkout URL is unavailable")
     return session
@@ -112,6 +114,35 @@ class VaultCardProvider:
         data={"payment_intent":payment_intent_id,"amount":str(order.amount_minor),
               "metadata[rail]":"solslot_vault_card","metadata[purchase_id]":order.purchase_id}
         return await self._api("POST","/v1/refunds",data=data,key=self._key(order,"refund"))
+
+    async def find_dispatched_session(self, order, dispatch, *, now):
+        """Look up the original provider receipt after admission closes without creating a session."""
+        if (self.settings.stripe_account_id, self.settings.stripe_mode) != (order.account_id, order.mode):
+            raise ValueError('Stripe account or mode changed')
+        expiry = dispatch['session_expires_at']
+        if not dispatch['first_dispatch'] <= now < min(expiry, order.expires_at - 120):
+            return None
+        await self.account()
+        params = {'created[gte]': dispatch['first_dispatch'] - 300, 'created[lte]': now, 'limit': 100}
+        found = None
+        for _ in range(10):
+            page = await self._api('GET', '/v1/checkout/sessions', params=params)
+            if page.get('object') != 'list' or not isinstance(page.get('data'), list):
+                raise ValueError('Invalid original Checkout Session search')
+            for item in page['data']:
+                if item.get('client_reference_id') == order.purchase_id:
+                    candidate = checked_session(order, item, expected_expiry=expiry)
+                    if found is not None:
+                        raise ValueError('More than one Checkout Session matches the original order')
+                    found = candidate
+            if page.get('has_more') is False:
+                if found is None:
+                    return None
+                return checked_session(order, await self.retrieve_session(found['id']), expected_expiry=expiry)
+            if not page['data'] or not isinstance(page['data'][-1].get('id'), str):
+                break
+            params['starting_after'] = page['data'][-1]['id']
+        raise ValueError('Original Checkout Session lookup is incomplete')
 
     async def recover_session(self,order,store,*,now):
         dispatch=store.dispatch(order.purchase_id)

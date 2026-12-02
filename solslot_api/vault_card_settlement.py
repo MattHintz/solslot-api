@@ -194,8 +194,11 @@ CHECKOUT_READINESS_SECONDS = 90
 def checkout_readiness_seconds(order, now):
     # New dispatches require Stripe's 30-minute session and the original
     # native headroom. Bound an already-open Session by its existing rules.
-    headroom = 1920 if order.session_id else 1950
-    return min(CHECKOUT_READINESS_SECONDS, order.expires_at - headroom - max(now, time.time()))
+    if order.session_id:
+        deadline = min(order.session_expires_at or 0, order.expires_at - 120)
+    else:
+        deadline = order.expires_at - 1950
+    return min(CHECKOUT_READINESS_SECONDS, deadline - max(now, time.time()))
 
 
 async def validator_coverage(settings, order):
