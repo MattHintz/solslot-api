@@ -12,6 +12,8 @@ def metadata(order):
         batch_hash=order.batch_hash,purchase_artifact_hash=order.batch_hash,generation_id=order.generation_id,
         collection_id=order.collection_id,vault_launcher_id=order.vault_launcher_id,destination_puzzle_hash=order.destination_puzzle_hash,
         deed_launcher_ids=",".join(order.deed_launcher_ids),network=order.network)
+    if getattr(order, "payment_expires_at", None) is not None:
+        values["payment_expires_at"] = str(order.payment_expires_at)
     if getattr(order, "bank_checkout_method", None):
         values["checkout_method"] = order.bank_checkout_method
         values["bank_configuration"] = order.bank_payment_configuration

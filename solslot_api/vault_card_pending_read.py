@@ -10,6 +10,7 @@ from pathlib import Path
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from .vault_card_window import V3_RECOVERY_GRACE_SECONDS
 from .coinset_client import CoinsetClient
 from .generation_primary_reader import HEX32, PrimaryReadClient, decode_request
 
@@ -151,6 +152,8 @@ async def private_observation(primary, order, coin_id):
             or type(response["pending"]) is not bool or type(response["readUntil"]) is not int
             or response["readUntil"] <= max(order.expires_at, time.time())):
         raise ValueError("Invalid private card pending observation")
+    if getattr(order,"payment_expires_at",None) is not None and response["readUntil"] != order.expires_at + V3_RECOVERY_GRACE_SECONDS:
+        raise ValueError("Private read lease differs from original card recovery window")
     if bank:
         from .vault_bank_policy import BANK_RECOVERY_SECONDS
         ids = sorted([order.vault_coin_id, *order.original_coin_ids,*order.reserved_coin_ids])

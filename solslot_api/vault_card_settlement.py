@@ -192,6 +192,12 @@ async def validator_proof(settings, provider):
         observation = await private_observation(provider.primary,order,order.vault_coin_id)
         check(not observation["pending"], "Bank order vault is pending")
         bank_reader = {key:observation[key] for key in ("readUntil","bankReceiptParentId")}
+    if getattr(order,"payment_expires_at",None) is not None:
+        from .vault_card_pending_read import private_observation
+        observation = await private_observation(provider.primary,order,order.vault_coin_id)
+        check(not observation["pending"], "Original card vault is pending")
+        bank_reader = {"paymentExpiresAt":order.payment_expires_at,"nativeExpiresAt":order.expires_at,
+                       "readUntil":observation["readUntil"]}
     return CurrentCardSignerProof(evidence, native.release_id,bank_reader=bank_reader)
 
 
