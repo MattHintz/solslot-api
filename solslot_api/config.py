@@ -1501,6 +1501,8 @@ class Settings(BaseSettings):
     # Both default off so an API upgrade cannot expose an unfinished desk.
     # Operator-reviewed canonical consent request for a single unsigned Testnet valuation.
     generation_valuation_request_digest: Optional[str] = Field(default=None, pattern=r"^0x[0-9a-f]{64}$")
+    generation_fee_neutral_policy_path: Optional[str] = None
+    generation_fee_neutral_policy_hash: Optional[str] = Field(default=None, pattern=r"^0x[0-9a-f]{64}$")
     deployment_generation_id: Optional[str] = Field(default=None, pattern=r"^0x[0-9a-f]{64}$")
     generation_preparation_path: Optional[str] = None
     generation_preparation_hash: Optional[str] = Field(default=None,pattern=r"^0x[0-9a-f]{64}$")
@@ -1660,6 +1662,13 @@ class Settings(BaseSettings):
 
     @model_validator(mode='after')
     def isolate_generation_runtime(self):
+        if bool(self.generation_fee_neutral_policy_path) != bool(self.generation_fee_neutral_policy_hash):
+            raise ValueError('The zero-fee vote requires its reviewed policy and digest together')
+        if self.generation_fee_neutral_policy_path and (
+            self.network != 'testnet11' or not self.generation_valuation_request_digest
+            or not self.deployment_generation_id or self.generation_execution_enabled
+        ):
+            raise ValueError('The zero-fee vote requires its isolated Testnet governance profile')
         from urllib.parse import urlsplit
         origin=urlsplit(self.generation_customer_public_origin)
         if (origin.scheme!='https' or not origin.hostname or origin.username or origin.password
