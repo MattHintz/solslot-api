@@ -203,6 +203,20 @@ def build_worker(app, settings, executor):
             mempool_poll_seconds=settings.protocol_mempool_poll_seconds,
         ),
     )
+    config = StripeDeliveryWorkerConfig(
+        enabled=True,
+        interval_seconds=settings.stripe_delivery_interval_seconds,
+        lease_seconds=settings.stripe_delivery_lease_seconds,
+    )
+    if native.release_id == EASTMORELAND_BANK_RELEASE and settings.vault_bank_approved_scope_sha256 == EASTMORELAND_BANK_RELEASE:
+        # Both registered validators independently reconstruct both reserved deeds.
+        # Keep their checks and the exact receipt submission inside one exclusive lease.
+        config = StripeDeliveryWorkerConfig(
+            enabled=True,
+            interval_seconds=config.interval_seconds,
+            advance_timeout_seconds=180,
+            lease_seconds=max(210, config.lease_seconds),
+        )
     return StripeDeliveryWorker(
         settings=settings,
         faucet=till,
@@ -210,9 +224,5 @@ def build_worker(app, settings, executor):
         submitter=submitter,
         exact_executor=executor,
         store=deliveries,
-        config=StripeDeliveryWorkerConfig(
-            enabled=True,
-            interval_seconds=settings.stripe_delivery_interval_seconds,
-            lease_seconds=settings.stripe_delivery_lease_seconds,
-        ),
+        config=config,
     )

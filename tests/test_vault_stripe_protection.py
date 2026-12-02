@@ -746,6 +746,18 @@ async def test_private_worker_construction_leaves_legacy_fee_and_queue_closed(
     )
     app = SimpleNamespace(state=state)
     worker = build_worker(app, cfg, f.exact)
+    assert (worker.config.advance_timeout_seconds, worker.config.lease_seconds) == (20, 120)
+    from solslot_api import vault_card_runtime
+    with monkeypatch.context() as exact_scope:
+        exact_scope.setattr(vault_card_runtime, "EASTMORELAND_BANK_RELEASE", f.o.release_id)
+        exact_scope.setattr(cfg, "vault_bank_approved_scope_sha256", f.o.release_id, raising=False)
+        exact_scope.setattr(cfg, "vault_bank_fee_input_ids", ["0x" + coin_id for coin_id in sorted(vault_card_runtime.EASTMORELAND_DECEMBER_2_FEE_INPUTS)], raising=False)
+        exact_scope.setattr(vault_card_runtime, "EASTMORELAND_FEE_PUZZLE", cfg.vault_card_fee_puzzle_hash)
+        exact_scope.setattr(cfg, "protocol_fee_native_admission_enabled", True)
+        scoped = build_worker(app, cfg, f.exact)
+        assert (scoped.config.advance_timeout_seconds, scoped.config.lease_seconds) == (180, 210)
+        assert await scoped.reconcile_once("0x" + "00" * 32) is None
+        assert scoped.current_card_order().purchase_id == f.o.purchase_id
     assert state.protocol_submitter is None and state.faucet is None
     assert (
         worker.submitter.policy.maximum_mojos == 7
