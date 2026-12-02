@@ -96,6 +96,7 @@ class CurrentCardSignerProof:
     evidence: object
     release: str
     receipt_record: dict | None = None
+    bank_reader: dict | None = None
 
     async def bind_receipt(self, claim, provider):
         from chia_rs.sized_bytes import bytes32
@@ -184,7 +185,13 @@ async def validator_proof(settings, provider):
         ),
         "Native mint authority differs from signed validator release",
     )
-    return CurrentCardSignerProof(evidence, native.release_id)
+    bank_reader = None
+    if getattr(order,"bank_payment_configuration",None):
+        from .vault_card_pending_read import private_observation
+        observation = await private_observation(provider.primary,order,order.vault_coin_id)
+        check(not observation["pending"], "Bank order vault is pending")
+        bank_reader = {key:observation[key] for key in ("readUntil","bankReceiptParentId")}
+    return CurrentCardSignerProof(evidence, native.release_id,bank_reader=bank_reader)
 
 
 COLD_VALIDATOR_PROOF_SECONDS = 65
@@ -194,11 +201,18 @@ CHECKOUT_READINESS_SECONDS = 90
 def checkout_readiness_seconds(order, now):
     # New dispatches require Stripe's 30-minute session and the original
     # native headroom. Bound an already-open Session by its existing rules.
-    headroom = 1920 if order.session_id else 1950
-    return min(CHECKOUT_READINESS_SECONDS, order.expires_at - headroom - max(now, time.time()))
+    if getattr(order, "bank_payment_configuration", None):
+        from .vault_bank_policy import BANK_COVERAGE_SECONDS
+        latest = order.expires_at - BANK_COVERAGE_SECONDS
+        deadline = min(order.session_expires_at or 0, latest) if order.session_id else latest - 1950
+    elif order.session_id:
+        deadline = min(order.session_expires_at or 0, order.expires_at - 120)
+    else:
+        deadline = order.expires_at - 1950
+    return min(CHECKOUT_READINESS_SECONDS, deadline - max(now, time.time()))
 
 
-async def validator_coverage(settings, order):
+async def validator_coverage(settings, order, *, receipt_parent=None):
     native = VaultCardNative.configured(settings)
     check(native.release_id == order.release_id and native.scope.expiresAt == order.expires_at,
           "Private validator release differs from the order")
@@ -216,7 +230,8 @@ async def validator_coverage(settings, order):
                 r = await client.get(urls[i].rstrip("/") + "/v1/generation/vault-card/ready",
                                      timeout=seconds)
                 r.raise_for_status()
-                return r.json() == {
+                d = r.json()
+                expected = {
                     "releaseId": order.release_id,
                     "purchaseId": order.purchase_id,
                     "batchHash": order.batch_hash,
@@ -225,12 +240,27 @@ async def validator_coverage(settings, order):
                     "signerIndex": i,
                     "validatorPubkey": "0x" + keys[i].hex(),
                 }
+                if getattr(order,"bank_payment_configuration",None):
+                    from .vault_bank_policy import BANK_RECOVERY_SECONDS
+                    from .generation_primary_reader import HEX32
+                    parent = d.get("bankReceiptParentId")
+                    if (not isinstance(parent,str) or not HEX32.fullmatch(parent) or int(parent,16)==0
+                            or (receipt_parent is not None and parent != receipt_parent)):
+                        return False
+                    expected.update(readUntil=order.expires_at+BANK_RECOVERY_SECONDS,bankReceiptParentId=parent)
+                    return parent if d == expected else False
+                return d == expected
 
             proofs = await asyncio.gather(*(one(i) for i in native.scope.signerIndices),
                                           return_exceptions=True)
     except TimeoutError:
         raise ValueError("Two independent validators have not proved this card order in time") from None
-    check(all(proof is True for proof in proofs), "Two independent validators have not proved this card order")
+    if getattr(order, "bank_payment_configuration", None):
+        check(len(proofs) == 2 and isinstance(proofs[0], str) and proofs[0] == proofs[1],
+              "Two independent validators have not proved this bank order's original receipt parent")
+    else:
+        check(len(proofs) == 2 and all(proof is True for proof in proofs),
+              "Two independent validators have not proved this card order")
     check(checkout_readiness_seconds(order, time.time()) > 0, "Insufficient time for the original card checkout")
 
 
@@ -240,6 +270,8 @@ def check_release(app, order):
     scope = native.scope
     check(
         native.release_id == order.release_id
+        and getattr(scope, "bankPaymentConfiguration", None) == getattr(order, "bank_payment_configuration", None)
+        and getattr(scope, "bank_checkout_method", None) == getattr(order, "bank_checkout_method", None)
         and (
             scope.network,
             scope.mode,

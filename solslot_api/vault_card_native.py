@@ -30,6 +30,8 @@ Hash = Annotated[str, Field(pattern=r'^0x[0-9a-f]{64}$')]
 R3_SENDER = '8c7d9f78c173ac2e4f38115592c6158173d20534'
 R3_PREPARATION_SENDER = 'f2194a3be59cd9f218fa4f5332381dfedb5e8ca5'
 # Canonical SHA-256 of the reviewed native scope, excluding its opening/closing times and sender amendment.
+# Immutable Eastmoreland generation, edition, vault, destinations, signers and fee ceilings.
+R3_BANK_COLLECTION_SCOPE = '6b69fb2de4788ad2d0a3d8b3e0111d39e14af5839665daf192cfe7d7dbf6bb06'
 R3_ORDER_SCOPE = 'e70b044c0c02b1be722ac9455e8a8acab87d061209e9b48825ee2672d77e6638'
 R3_RETURNED_ORDER_SCOPE = '689207df3452ee57a93ad8220a09ae43c6cee64c6b8dcc6927bd2a5033cf7ac6'
 # Full canonical release, including the successor coins, signer pair, nonces, fee caps and timestamps.
@@ -38,7 +40,8 @@ EASTMORELAND_DECEMBER_2_RELEASE = '0x8fa104a655aa1f5b81835989c3ca6b8cc566ce6daff
 
 class VaultCardRelease(BaseModel):
     model_config = ConfigDict(extra='forbid', frozen=True)
-    schemaVersion: Literal['solslot.vault-card-release.v2']
+    schemaVersion: Literal['solslot.vault-card-release.v2', 'solslot.vault-bank-release.v1', 'solslot.vault-bank-release.v2']
+    bankPaymentConfiguration: Annotated[str, Field(pattern=r'^pmc_[A-Za-z0-9]{1,128}$')] | None = None
     network: Literal['testnet11', 'mainnet']
     mode: Literal['test', 'live']
     accountId: Annotated[str, Field(pattern=r'^acct_[A-Za-z0-9]+$')]
@@ -73,15 +76,39 @@ class VaultCardRelease(BaseModel):
                 or self.maximumTotalFeeMojos < self.maximumFeePerStageMojos*5
                 or not 0 < self.validFrom < self.expiresAt):
             raise ValueError('Invalid vault card scope')
+        bank = self.schemaVersion in ('solslot.vault-bank-release.v1', 'solslot.vault-bank-release.v2')
+        if bank != (self.bankPaymentConfiguration is not None):
+            raise ValueError('A bank-only release requires its explicit payment method configuration')
+        if bank:
+            from .vault_bank_policy import BANK_COVERAGE_SECONDS, CHECKOUT_WINDOW_SECONDS
+            span = self.expiresAt - self.validFrom
+            if (self.network != 'testnet11' or self.senderSourceCommit != R3_SENDER
+                    or not BANK_COVERAGE_SECONDS < span <= BANK_COVERAGE_SECONDS + CHECKOUT_WINDOW_SECONDS):
+                raise ValueError('Bank reservation and delivery coverage exceeds the supported Testnet scope')
         if self.senderSourceCommit is not None:
-            fixed=self.model_dump(mode='json',exclude={'validFrom','expiresAt','senderSourceCommit'})
+            fixed=self.model_dump(mode='json',exclude={'validFrom','expiresAt','senderSourceCommit','bankPaymentConfiguration'})
+            # Retain every reviewed order coordinate. Only the separately pinned bank release changes the method and window.
+            fixed['schemaVersion'] = 'solslot.vault-card-release.v2'
+            if bank:
+                # Different original unspent deeds need new nonces, a new full scope hash and separate approval.
+                for key in ('deedLauncherIds','originalCoinIds','authorizationNonce','batchNonce'):
+                    fixed.pop(key)
             digest=hashlib.sha256(json.dumps(fixed,sort_keys=True,separators=(',',':')).encode()).hexdigest()
-            canonical = json.dumps(self.model_dump(mode='json'), sort_keys=True, separators=(',', ':')).encode()
-            exact_release = '0x' + hashlib.sha256(canonical).hexdigest()
-            approved = digest in (R3_ORDER_SCOPE, R3_RETURNED_ORDER_SCOPE) or exact_release == EASTMORELAND_DECEMBER_2_RELEASE
-            if self.senderSourceCommit!=R3_SENDER or not approved or self.expiresAt-self.validFrom!=7200:
+            if bank:
+                approved = digest == R3_BANK_COLLECTION_SCOPE
+            else:
+                # Preserve fingerprints for card scopes saved before the bank option existed.
+                document = self.model_dump(mode='json', exclude={'bankPaymentConfiguration'})
+                canonical = json.dumps(document, sort_keys=True, separators=(',', ':')).encode()
+                exact_release = '0x' + hashlib.sha256(canonical).hexdigest()
+                approved = (digest in (R3_ORDER_SCOPE, R3_RETURNED_ORDER_SCOPE) or exact_release == EASTMORELAND_DECEMBER_2_RELEASE) and self.expiresAt - self.validFrom == 7200
+            if self.senderSourceCommit != R3_SENDER or not approved:
                 raise ValueError('Sender amendment requires the exact approved two-hour card release')
         return self
+
+    @property
+    def bank_checkout_method(self):
+        return "us_bank_account" if self.schemaVersion == "solslot.vault-bank-release.v2" else None
 
     def executor_source(self, historical):
         if self.senderSourceCommit is None:
@@ -137,6 +164,8 @@ class VaultCardNative:
         if digest != settings.vault_card_release_sha256:
             raise ValueError('Vault card release digest differs')
         scope=VaultCardRelease.model_validate_json(raw)
+        if scope.bankPaymentConfiguration and digest != getattr(settings, 'vault_bank_approved_scope_sha256', None):
+            raise ValueError('This exact bank release requires its separate reviewed approval')
         native=cls(settings,scope,digest)
         native.check_profile()
         return native
@@ -209,7 +238,9 @@ class VaultCardNative:
             owner_key=owner_key,owner_auth_type=kind,policy_version=s.credentialPolicyVersion,
             bridge_policy_hash=h(bindings.bridge_policy),generation_anchor_hash=s.generationAnchorHash,
             technology_fee_puzzle_hash=s.technologyFeePuzzleHash,primary_proceeds_puzzle_hash=s.primaryProceedsPuzzleHash,
-            maximum_fee_per_stage_mojos=s.maximumFeePerStageMojos,maximum_total_fee_mojos=s.maximumTotalFeeMojos).check()
+            maximum_fee_per_stage_mojos=s.maximumFeePerStageMojos,maximum_total_fee_mojos=s.maximumTotalFeeMojos,
+            bank_payment_configuration=s.bankPaymentConfiguration,
+            bank_checkout_method=s.bank_checkout_method).check()
         return VaultCardEvidence(order,tuple(items),vault,tuple(transitions),inventory)
 
     @staticmethod

@@ -10,6 +10,8 @@ from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+MAX_IDENTITY_PROOF_AGE_SECONDS = 7 * 24 * 60 * 60
+
 _HEX32_RE = re.compile(r"^(0x)?[0-9a-fA-F]{64}$")
 _ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 _PUBKEY_RE = re.compile(r"^(0x)?[0-9a-fA-F]{96}$")
@@ -47,6 +49,7 @@ class ValidatorSettings(BaseSettings):
     vault_card_reservations_enabled: bool = False
     vault_card_release_file: str = ''
     vault_card_release_sha256: str = Field(default='', pattern=r'^(|0x[0-9a-f]{64})$')
+    vault_bank_approved_scope_sha256: str = Field(default='', pattern=r'^(|0x[0-9a-f]{64})$')
     generation_sols_batch_enabled:bool=False
     generation_customer_identity_enabled:bool=False
     generation_customer_identity_recovery_enabled:bool=False
@@ -80,7 +83,7 @@ class ValidatorSettings(BaseSettings):
     evm_chain_id: int = 11155111
     enrollment_activation: dict[str, Any] | None = None
     evm_min_confirmations: int = Field(12, ge=12, le=12)
-    proof_max_age_seconds: int = Field(7 * 24 * 60 * 60, ge=3600, le=7 * 24 * 60 * 60)
+    proof_max_age_seconds: int = Field(MAX_IDENTITY_PROOF_AGE_SECONDS, ge=3600, le=MAX_IDENTITY_PROOF_AGE_SECONDS)
     claim_clock_skew_seconds: int = Field(90, ge=10, le=300)
 
     bridge_policy_hash: str

@@ -143,6 +143,8 @@ def test_validator_requires_exact_purchase_artifact_metadata(
             "amount_received": evidence.amount_minor,
             "metadata": metadata,
             "latest_charge": {
+                "id":"ch_BankSettlement", "payment_intent":evidence.payment_intent_id, "status":"succeeded",
+                "paid":True, "currency":"usd", "amount":evidence.amount_minor, "livemode":False,
                 "payment_method_details": {"type": "us_bank_account"},
                 "refunded": False,
                 "amount_refunded": 0,
@@ -153,7 +155,7 @@ def test_validator_requires_exact_purchase_artifact_metadata(
             "id": evidence.event_id,
             "type": "payment_intent.succeeded",
             "livemode": False,
-            "data": {"object": {"id": evidence.payment_intent_id}},
+            "data": {"object": {"id": evidence.payment_intent_id, "latest_charge":"ch_BankSettlement"}},
         },
     }
     monkeypatch.setattr(
