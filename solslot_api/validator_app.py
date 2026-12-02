@@ -368,7 +368,7 @@ def create_validator_app(
         settings=current_settings()
         return dict(releaseId=proof.release,purchaseId=order.purchase_id,batchHash=order.batch_hash,
                     reservedCoinIds=list(order.reserved_coin_ids),network=order.network,signerIndex=settings.signer_index,
-                    validatorPubkey=settings.roster_pubkeys[settings.signer_index])
+                    validatorPubkey=settings.roster_pubkeys[settings.signer_index],**(getattr(proof,"bank_reader",None) or {}))
 
     @application.post('/v1/generation/vault-card/settlement',response_model=ValidatorSignatureResponse)
     async def sign_current_card_settlement(request: StripeSettlementSignRequest):

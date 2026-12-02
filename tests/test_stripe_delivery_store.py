@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import pytest
+from solslot_api.stripe_delivery_finality import DeliveryFinality
+from solslot_api.stripe_delivery_finality import required_confirmations
+from types import SimpleNamespace
 
 from solslot_api.governed_output_index import GovernedOutputRecord
 from solslot_api.stripe_deliveries import serialize_stripe_delivery
@@ -22,6 +25,30 @@ from solslot_api.stripe_delivery_store import (
 
 def _hex(seed: str) -> str:
     return "0x" + seed * 32
+
+
+def test_network_policy_is_explicit_and_pending_depth_cannot_drop(tmp_path):
+    policy = SimpleNamespace(network="mainnet", stripe_mainnet_delivery_confirmations=None,
+                             stripe_testnet_delivery_confirmations=3)
+    with pytest.raises(ValueError, match="unavailable"):
+        required_confirmations(policy)
+    policy.stripe_mainnet_delivery_confirmations = 8
+    assert required_confirmations(policy) == 8
+    policy.network = "testnet11"
+    assert required_confirmations(policy) == 3
+    db = StripeDeliveryStore(str(tmp_path / "policy.db"))
+    pid = _hex("07")
+    db.queue(purchase_id=pid, evidence={"paymentIntentId":"pi_local"}, receipt_hash=_hex("31"))
+    with db._connect() as conn:
+        conn.execute("UPDATE stripe_delivery_operations SET state=? WHERE purchase_id=?", (DELIVERY_SUBMITTED, pid))
+    previous = DeliveryFinality("mainnet", 1, _hex("11"), 1, _hex("11"), 8)
+    db.observe_delivery(pid, previous)
+    db.observe_delivery(pid, None)
+    for candidate in (DeliveryFinality("mainnet", 2, _hex("22"), 4, _hex("44"), 3),
+                      DeliveryFinality("testnet11", 2, _hex("22"), 9, _hex("99"), 8)):
+        with pytest.raises(StripeDeliveryConflict):
+            db.observe_delivery(pid, candidate)
+    assert StripeDeliveryStore(db.path).get(pid).finality_depth == 8
 
 
 def test_delivery_state_is_idempotent_and_chain_bound(tmp_path) -> None:
@@ -87,7 +114,11 @@ def test_delivery_state_is_idempotent_and_chain_bound(tmp_path) -> None:
         mempool_observed_at="2026-08-01T12:01:00Z",
     )
     assert submitted.state == DELIVERY_SUBMITTED
-    finalized = store.record_finalized(_hex("01"), confirmation_height=123)
+    with pytest.raises(StripeDeliveryConflict, match="mature canonical"):
+        store.record_finalized(_hex("01"), confirmation_height=123)
+    finality = DeliveryFinality("testnet11", 123, _hex("ab"), 125, _hex("bc"), 3)
+    store.observe_delivery(_hex("01"), finality)
+    finalized = store.record_finalized(_hex("01"), confirmation_height=123, finality=finality)
     assert finalized.state == FINALIZED
     assert finalized.confirmation_height == 123
     assert finalized.signer_indices == (0, 2)

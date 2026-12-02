@@ -17,11 +17,11 @@ from .credential_auth import verify_vault_session
 from .generation_customer_routes import Identity, _origin
 from .payment_purchase_store import get_payment_purchase_store
 from .vault_card_events import CardInbox, card_status, signing_key
+from .vault_card_funding_store import CardFundingJournal
 from .vault_card_native import Hash,VaultCardNative
 from .vault_card_provider import VaultCardProvider,checked_session,session_params
 from .vault_card_reservations import reserve
 from .vault_card_store import VaultCardStore
-from .vault_card_funding_store import CardFundingJournal
 from .vault_stripe_protection import allocate_current_card_coverage,bound,current_card_coverage
 
 router=APIRouter(prefix='/customer/purchases',tags=['vault-card-checkout'])
@@ -38,13 +38,19 @@ class CardClick(BaseModel):
 
 
 def dto(settings,vault,collection,state='UNAVAILABLE',order=None,requested=False,paid=False):
-    return dict(schema='solslot.vault-card-order.v1',state=state,network=settings.network,mode=settings.stripe_mode,
+    result = dict(schema='solslot.vault-card-order.v1',state=state,network=settings.network,mode=settings.stripe_mode,
         generationId=settings.deployment_generation_id,collectionId=collection,vaultLauncherId=vault,
         purchaseId=order.purchase_id if order else None,batchHash=order.batch_hash if order else None,
         destinationPuzzleHash=order.destination_puzzle_hash if order else None,
         deedLauncherIds=list(order.deed_launcher_ids) if order else [],quantity=len(order.deed_launcher_ids) if order else 0,
         amountMinor=order.amount_minor if order else 0,currency='usd',expiresAt=order.expires_at if order else None,
         reservationRequested=requested,paymentReceived=paid)
+    if order and order.bank_payment_configuration:
+        result["paymentMethods"] = ["us_bank_account"]
+        bank = CardInbox(settings.payment_purchase_db_path).bank_evidence(order)
+        if bank:
+            result["bankPayment"] = {"status": bank["status"], "updatedAt": bank["updatedAt"]}
+    return result
 
 
 def owner_context(request,settings,vault):
@@ -66,10 +72,28 @@ def same_original(first,second):
 
 
 def funding_journal(app):
-    worker=getattr(app.state,'stripe_delivery_worker',None)
-    submitter=getattr(worker,'submitter',None)
-    journal=getattr(getattr(submitter,'funding_store',None),'cards',None)
-    return journal if isinstance(journal,CardFundingJournal) else None
+    worker = getattr(app.state, 'stripe_delivery_worker', None)
+    funding = getattr(getattr(worker, 'submitter', None), 'funding_store', None)
+    journal = getattr(funding, 'cards', None)
+    return journal if isinstance(journal, CardFundingJournal) else None
+
+
+def checkout_deadline(expires_at, bank_configuration):
+    # Keep Stripe's minimum session lifetime and the original collection's settlement allowance.
+    deadline = expires_at - 1950
+    if bank_configuration:
+        from .vault_bank_policy import BANK_COVERAGE_SECONDS
+        deadline -= BANK_COVERAGE_SECONDS
+    return deadline
+
+
+def attach_closed_payment_window(document, store, order, now):
+    if (document['reservationRequested'] and not document['paymentReceived'] and document['state'] != 'REVIEW_REQUIRED'
+            and not order.session_id and not order.payment_intent_id
+            and now >= checkout_deadline(order.expires_at,order.bank_payment_configuration)
+            and not store.dispatch(order.purchase_id)):
+        document['paymentWindowClosed'] = True
+    return document
 
 
 class VaultCardCheckout:
@@ -90,8 +114,9 @@ class VaultCardCheckout:
         return cls(settings,native,VaultCardStore(settings.payment_purchase_db_path),purchases,VaultCardProvider(settings))
 
     def active_time(self):
-        now=int(self.clock())
-        return self.native.scope.validFrom<=now<self.native.scope.expiresAt-1950
+        scope = self.native.scope
+        return scope.validFrom <= int(self.clock()) < checkout_deadline(
+            scope.expiresAt,getattr(scope,'bankPaymentConfiguration',None))
 
     def integrations(self):
         s=self.settings
@@ -105,24 +130,33 @@ class VaultCardCheckout:
             return False
         return True
 
+    async def payment_ready(self, app, order, expiry=None):
+        now = int(self.clock())
+        if not order.bank_payment_configuration:
+            return await current_card_coverage(app,self.settings,order,now=now)
+        from .vault_stripe_protection import bank_admission
+        if expiry is None:
+            expiry = int(session_params(order,self.settings.generation_customer_public_origin,now)['expires_at'])
+        return await bank_admission(app,self.settings,order,now=now,session_expires_at=expiry)
+
     async def advance(self,app,customers,snapshot,previous):
         if not self.active_time() or not self.integrations() or previous.session_id:
             return
-        dispatch=self.store.dispatch(previous.purchase_id)
-        journal=funding_journal(app)
+        dispatch = self.store.dispatch(previous.purchase_id)
+        journal = funding_journal(app)
         if journal is not None and dispatch is None:
-            allocation=journal.get(previous.purchase_id)
-            if allocation and allocation['state']=='ALLOCATED' and allocation['binding']==bound(previous):
-                # The buyer's payment click verifies coverage again before opening Stripe.
+            allocated = journal.get(previous.purchase_id)
+            if allocated and allocated['state'] == 'ALLOCATED' and allocated['binding'] == bound(previous):
+                # Reservation work is complete. The buyer's Checkout request still proves all inputs fresh.
                 return
-        evidence=await self.native.reconstruct(customers,snapshot)
-        if not same_original(evidence.order,previous):
-            raise ValueError('Retained card purchase changed')
         if card_status(app,self.settings,previous):
             return
-        stage=await self.native.stage(evidence,customers.provider)
-        if dispatch:
-            if stage[0]=='CONFIRMED' and await current_card_coverage(app,self.settings,previous,now=int(self.clock())):
+        evidence = await self.native.reconstruct(customers,snapshot)
+        if not same_original(evidence.order,previous):
+            raise ValueError('Retained card purchase changed')
+        stage = await self.native.stage(evidence,customers.provider)
+        if dispatch is not None:
+            if stage[0]=='CONFIRMED' and await self.payment_ready(app,previous,dispatch['session_expires_at']):
                 await self.provider.recover_session(previous,self.store,now=int(self.clock()))
             return
         self.native.retain(self.purchases,evidence,int(self.clock()))
@@ -166,7 +200,10 @@ class VaultCardCheckout:
         def result(state,order=old,link=None):
             reauthenticate()
             paid=bool(order and CardInbox(s.payment_purchase_db_path).settlement(order.purchase_id))
-            return dto(s,vault,collection,state,order,old is not None,paid),link
+            document = dto(s,vault,collection,state,order,old is not None,paid)
+            if order is not None and old is not None and old.purchase_id == order.purchase_id:
+                attach_closed_payment_window(document,self.store,order,int(self.clock()))
+            return document,link
         if old:
             if click and (click.purchaseId,click.batchHash)!=(old.purchase_id,old.batch_hash):
                 raise HTTPException(409,'Order differs from the current vault')
@@ -213,11 +250,11 @@ class VaultCardCheckout:
             return result('AWAITING_RESERVATION',old)
         if not old or stage[0]!='CONFIRMED':
             return result('AWAITING_RESERVATION',order)
-        if not await current_card_coverage(request.app,s,old,now=int(self.clock())):
-            if old.session_id or self.store.dispatch(old.purchase_id):
-                return result('PROCESSING')
-            return result('AWAITING_RESERVATION',old)
+        dispatch = self.store.dispatch(old.purchase_id)
         if not click:
+            expiry = old.session_expires_at or (dispatch['session_expires_at'] if dispatch else None)
+            if not await self.payment_ready(request.app,old,expiry):
+                return result('PROCESSING' if old.session_id or dispatch else 'AWAITING_RESERVATION',old)
             if old.session_id or self.store.dispatch(old.purchase_id):
                 if not old.session_id:
                     return result('PROCESSING')
@@ -225,16 +262,28 @@ class VaultCardCheckout:
                 seen=checked_session(old,await self.provider.retrieve_session(old.session_id),expected_expiry=old.session_expires_at)
                 return result({'open':'CHECKOUT_OPEN','expired':'EXPIRED','complete':'PROCESSING'}[seen['status']])
             account=await self.provider.account()
+            if old.bank_payment_configuration:
+                await self.provider.check_bank_configuration(old)
             return result('READY' if account.get('charges_enabled') is True else 'UNAVAILABLE')
         reauthenticate()
         if old.session_id:
+            if not await self.payment_ready(request.app,old,old.session_expires_at):
+                return result('PROCESSING',old)
             await self.provider.account()
             session=await self.provider.retrieve_session(old.session_id)
         else:
             if not self.active_time():
                 return result('UNAVAILABLE')
             now=int(self.clock())
-            params=self.store.begin_dispatch(old,session_params(old,s.generation_customer_public_origin,now),now=now)
+            body = session_params(old,s.generation_customer_public_origin,now)
+            expiry = dispatch['session_expires_at'] if dispatch else int(body['expires_at'])
+            if not await self.payment_ready(request.app,old,expiry):
+                return result('PROCESSING' if dispatch else 'AWAITING_RESERVATION',old)
+            reauthenticate()
+            dispatch_now = int(self.clock())
+            if not self.active_time() or expiry < dispatch_now + 1830:
+                return result('UNAVAILABLE',old)
+            params=self.store.begin_dispatch(old,body,now=dispatch_now)
             if params is None:
                 old=self.store.get(old.purchase_id)
                 await self.provider.account()
@@ -255,12 +304,26 @@ class VaultCardCheckout:
 def receipt(app,settings,order,state,requested=True):
     paid=bool(CardInbox(settings.payment_purchase_db_path).settlement(order.purchase_id))
     doc=dto(settings,order.vault_launcher_id,order.collection_id,state,order,requested,paid)
-    if state=='DELIVERED':
-        from .stripe_delivery_store import get_stripe_delivery_store
-        op=get_stripe_delivery_store(settings.stripe_delivery_db_path).get(order.purchase_id)
+    include_old_delivery = state == 'REVIEW_REQUIRED' and doc.get("bankPayment",{}).get("status") == 'RETURNED'
+    if state=='DELIVERED' or include_old_delivery:
+        from .stripe_delivery_store import FINALIZED, StripeDeliveryNotFound, get_stripe_delivery_store
+        try:
+            op=get_stripe_delivery_store(settings.stripe_delivery_db_path).get(order.purchase_id)
+        except StripeDeliveryNotFound:
+            if include_old_delivery:
+                return doc
+            raise
+        if include_old_delivery and op.state != FINALIZED:
+            return doc
         outputs=op.expected_deed_output_coin_ids
-        if (not paid or not op.confirmation_height or len(set(outputs))!=len(outputs)
+        settlement = CardInbox(settings.payment_purchase_db_path).settlement(order.purchase_id)
+        if (not settlement or op.state != FINALIZED or op.evidence.get('paymentIntentId') != settlement['payment_id']
+                or not op.finality or not op.finality.mature
+                or op.finality.network != order.network or op.finality.height != op.confirmation_height
+                or not op.confirmation_height or len(set(outputs))!=len(outputs)
                 or len(outputs)!=len(order.deed_launcher_ids)):
+            if include_old_delivery:
+                return doc
             raise ValueError('Incomplete confirmed delivery')
         doc['delivery']=dict(confirmationHeight=op.confirmation_height,deedOutputCoinIds=list(outputs))
     return doc
@@ -282,7 +345,8 @@ def historical(request,settings,vault,collection,purchase,owner):
             state='PROCESSING'
         else:
             state='EXPIRED' if int(time.time())>=order.expires_at else 'UNAVAILABLE'
-    return receipt(request.app,settings,order,state)
+    document = receipt(request.app,settings,order,state)
+    return attach_closed_payment_window(document,store,order,int(time.time()))
 
 
 async def call(request,response,settings,vault,collection,click=None,purchase=None):
@@ -296,15 +360,16 @@ async def call(request,response,settings,vault,collection,click=None,purchase=No
         service=getattr(request.app.state,'vault_card_checkout',None)
         if purchase is not None:
             document=historical(request,settings,vault,collection,purchase,owner)
-            if document['paymentReceived'] or document['state'] in ('DELIVERED','REFUNDED','REVIEW_REQUIRED','EXPIRED'):
+            if document['paymentReceived'] or document.get('bankPayment') or document.get('paymentWindowClosed') or document['state'] in ('DELIVERED','REFUNDED','REVIEW_REQUIRED','EXPIRED'):
                 return document
             if (not service or not settings.vault_card_checkout_enabled
                     or not (stored:=service.store.by_release(service.native.release_id)) or stored.purchase_id!=purchase):
                 return document
             if not click and not service.store.dispatch(purchase) and service.active_time():
-                journal=funding_journal(request.app)
-                if journal is not None and not journal.get(purchase):
-                    document['state']='AWAITING_RESERVATION'
+                # Reading a saved, uncharged order must not compete with its reservation worker.
+                funds = funding_journal(request.app)
+                if funds is not None and not funds.get(purchase):
+                    document['state'] = 'AWAITING_RESERVATION'
                     return document
         if service is None or not settings.vault_card_checkout_enabled:
             document,link=dto(settings,vault,collection),None

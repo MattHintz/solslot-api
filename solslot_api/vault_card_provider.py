@@ -7,11 +7,23 @@ import httpx
 from .protocol_artifacts import _stripe_restricted_key
 
 VERSION="2026-02-25.clover"
+
+class EvidenceMismatch(ValueError):
+    """Verified provider objects conflict with the retained order."""
+
+def require(condition, message):
+    if not condition:
+        raise EvidenceMismatch(message)
+
 def metadata(order):
-    return dict(rail="solslot_vault_card",purchase_id=order.purchase_id,protocol_purchase_id=order.purchase_id,
+    values = dict(rail="solslot_vault_card",purchase_id=order.purchase_id,protocol_purchase_id=order.purchase_id,
         batch_hash=order.batch_hash,purchase_artifact_hash=order.batch_hash,generation_id=order.generation_id,
         collection_id=order.collection_id,vault_launcher_id=order.vault_launcher_id,destination_puzzle_hash=order.destination_puzzle_hash,
         deed_launcher_ids=",".join(order.deed_launcher_ids),network=order.network)
+    if getattr(order, "bank_checkout_method", None):
+        values["checkout_method"] = order.bank_checkout_method
+        values["bank_configuration"] = order.bank_payment_configuration
+    return values
 
 
 def session_params(order,origin,now):
@@ -20,9 +32,21 @@ def session_params(order,origin,now):
         raise ValueError("Invalid card checkout origin or order")
     ref=origin+"/checkout/card-return?"+urlencode(dict(vault=order.vault_launcher_id,collection=order.collection_id,purchase=order.purchase_id))
     expiry=min(now+86400,order.expires_at-120)
+    if order.bank_payment_configuration:
+        from .vault_bank_policy import BANK_COVERAGE_SECONDS
+        expiry=min(expiry, order.expires_at-BANK_COVERAGE_SECONDS)
     if expiry<now+1830:raise ValueError("Insufficient time for this original Checkout Session")
     body=dict(mode="payment",ui_mode="hosted",success_url=ref,cancel_url=ref,client_reference_id=order.purchase_id,expires_at=str(expiry))
-    body["payment_method_types[0]"]="card"
+    if order.bank_payment_configuration:
+        if getattr(order, "bank_checkout_method", None):
+            body["payment_method_types[0]"] = order.bank_checkout_method
+        else:
+            body["payment_method_configuration"] = order.bank_payment_configuration
+        # Checkout verifies the account and obtains the customer's debit mandate.
+        # Instant verification keeps the bank authorization within this hosted session.
+        body["payment_method_options[us_bank_account][verification_method]"] = "instant"
+    else:
+        body["payment_method_types[0]"]="card"
     for i,deed in enumerate(order.batch["artifacts"]):
         base=f"line_items[{i}]"
         body[base+"[price_data][currency]"]=order.currency
@@ -37,13 +61,18 @@ def session_params(order,origin,now):
 
 def checked_session(order,session,*,expected_expiry):
     sid=session.get("id")
+    bank = order.bank_payment_configuration
+    if bank:
+        from .vault_bank_policy import bank_configuration_matches
+        if not bank_configuration_matches(order, session):
+            raise ValueError("Stripe returned a different bank payment configuration")
     if (not isinstance(sid,str) or not re.fullmatch("cs_"+order.mode+"_[A-Za-z0-9]+",sid)
         or session.get("object")!="checkout.session" or session.get("mode")!="payment"
         or session.get("livemode") is not (order.mode=="live") or session.get("currency")!=order.currency
         or type(session.get("amount_total")) is not int or session["amount_total"]!=order.amount_minor
         or session.get("client_reference_id")!=order.purchase_id or session.get("metadata")!=metadata(order)
         or session.get("expires_at")!=expected_expiry or session.get("status") not in ("open","complete","expired")
-        or order.session_id not in (None,sid) or session.get("payment_method_types")!=["card"]):
+        or order.session_id not in (None,sid) or session.get("payment_method_types")!=(["us_bank_account"] if bank else ["card"])):
         raise ValueError("Stripe returned a different card order")
     pi=session.get("payment_intent")
     if pi is not None and (not isinstance(pi,str) or not re.fullmatch("pi_[A-Za-z0-9]+",pi) or order.payment_intent_id not in (None,pi)):
@@ -90,6 +119,17 @@ class VaultCardProvider:
         return await self._resource("payment_intents",payment_intent_id,"pi_[A-Za-z0-9]+",{"expand[]":"latest_charge"})
     async def retrieve_event(self,event_id):
         return await self._resource("events",event_id,"evt_[A-Za-z0-9]+")
+    async def retrieve_dispute(self,dispute_id):
+        return await self._resource("disputes",dispute_id,"dp_[A-Za-z0-9]+")
+    async def check_bank_configuration(self,order):
+        config = await self._resource("payment_method_configurations", order.bank_payment_configuration, "pmc_[A-Za-z0-9]+")
+        enabled = {name for name, value in config.items() if isinstance(value, dict) and value.get("available") is True}
+        if getattr(order, "bank_checkout_method", None):
+            usable = config.get("is_default") is True and "us_bank_account" in enabled
+        else:
+            usable = enabled == {"us_bank_account"}
+        if config.get("object") != "payment_method_configuration" or config.get("active") is not True or not usable:
+            raise ValueError("Original bank payment configuration is unavailable")
     async def retrieve_refund(self,refund_id):
         if not isinstance(refund_id,str) or not re.fullmatch("re_[A-Za-z0-9]+",refund_id):raise ValueError("Invalid Stripe refund")
         # Refund objects do not universally expose livemode. Verify their owned PaymentIntent separately.
@@ -103,14 +143,25 @@ class VaultCardProvider:
         if self.settings.stripe_account_id!=order.account_id or self.settings.stripe_mode!=order.mode:raise ValueError("Stripe account or mode changed")
         account=await self.account()
         if account.get("charges_enabled") is not True:raise ValueError("This Stripe account cannot receive card payments")
+        if order.bank_payment_configuration:
+            await self.check_bank_configuration(order)
         return await self._api("POST","/v1/checkout/sessions",data=params,key=self._key(order,"checkout"))
-    async def refund_payment(self,order,payment_intent_id):
+    async def refund_payment(self,order,payment_intent_id,*,bank_charge_id=None):
         if order.payment_intent_id!=payment_intent_id or self.settings.stripe_account_id!=order.account_id or self.settings.stripe_mode!=order.mode:
             raise ValueError("Refund does not match its original payment")
         await self.account()
         pi=await self.retrieve_payment_intent(payment_intent_id)
         if (pi.get("status")!="succeeded" or pi.get("amount")!=order.amount_minor or pi.get("amount_received")!=order.amount_minor
             or pi.get("currency")!=order.currency or pi.get("metadata")!=metadata(order)):raise ValueError("Original payment does not match the refund")
+        if order.bank_payment_configuration:
+            from .vault_bank_payment import checked_charge
+            session = await self.retrieve_session(order.session_id)
+            charge = checked_charge(order,pi,session)
+            require(bank_charge_id and charge and charge.get("id") == bank_charge_id
+                    and session.get("payment_status") == "paid" and charge.get("status") == "succeeded"
+                    and charge.get("paid") is True and charge.get("disputed") is False
+                    and charge.get("refunded") is False and type(charge.get("amount_refunded")) is int
+                    and charge["amount_refunded"] == 0, "Bank charge needs review before refund")
         data={"payment_intent":payment_intent_id,"amount":str(order.amount_minor),
               "metadata[rail]":"solslot_vault_card","metadata[purchase_id]":order.purchase_id}
         return await self._api("POST","/v1/refunds",data=data,key=self._key(order,"refund"))

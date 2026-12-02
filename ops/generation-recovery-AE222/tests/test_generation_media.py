@@ -6,7 +6,7 @@ import json
 import sqlite3
 import pytest
 
-from generation_snapshot import snapshot, canonical
+from generation_snapshot import snapshot, canonical, DATABASES
 from generation_media import capture, validate, replicate, validate_receipt, source_root, accepted_assets
 from generation_replication import STORAGE
 from test_generation_replication import package as journal_package, Azure as JournalAzure, KEY, SOURCE
@@ -61,7 +61,8 @@ class Azure(JournalAzure):
 def test_real_snapshot_media_and_journals_roundtrip_through_cloud_get(tmp_path,private,pinned):
     j,r,oid=setup(tmp_path,private,pinned);p=capture(j,r,GEN,ipfs=ipfs);m,_=validate(p,GEN)
     a=Azure();record,media=replicate(p,a,KEY,GEN,SOURCE,parent=tmp_path,clock=lambda:10000)
-    assert record['databaseCount']==21 and record['restoreMatches']
+    assert set(p['manifest']['journalManifest']['files']) == DATABASES
+    assert record['databaseCount'] == len(DATABASES) and record['restoreMatches']
     assert media['assetCount']==1 and media['assetBytes']==len(CONTENT) and media['carCount']==int(not private and pinned)
     assert media['restoreMatches'] and validate_receipt(media,GEN,SOURCE,now=10000)==media
     assert m['assets'][0]['public']==(not private and pinned)

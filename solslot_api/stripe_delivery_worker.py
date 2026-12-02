@@ -93,6 +93,7 @@ from .stripe_delivery_store import (
     StripeDeliveryNotFound,
     DELIVERY_PREPARED,
     DELIVERY_SUBMITTED,
+    DELIVERY_CONFIRMING,
     EXTERNAL_SETTLEMENT_PENDING,
     FINALIZED,
     PAYMENT_VERIFIED,
@@ -104,6 +105,8 @@ from .stripe_delivery_store import (
     StripeDeliveryOperation,
     StripeDeliveryStore,
 )
+from .inventory_recovery import release_peak
+from .stripe_delivery_finality import DeliveryFinality, block_for_delivery, canonical_header, required_confirmations
 from .vault_eligibility import require_current_approved_vault
 from .validator_quorum import (
     PrimaryPurchaseDeedItem,
@@ -203,18 +206,18 @@ class StripeDeliveryWorker:
         purchase_id: str | None = None,
     ) -> StripeDeliveryOperation | None:
         polling = purchase_id is None
-        if getattr(self.settings,'vault_card_delivery_enabled',False):
-            protected_order=self.current_card_order()
-            if protected_order is None or purchase_id not in (None,protected_order.purchase_id):
-                self._last_healthy_queue_pass=0.0
-                return None
-            purchase_id=protected_order.purchase_id
-            try:
-                self.store.get(purchase_id)
-            except StripeDeliveryNotFound:
-                if polling:
-                    self._last_healthy_queue_pass=time.monotonic()
-                return None
+        scoped_card = getattr(self.settings, "vault_card_delivery_enabled", False)
+        current_card_id = None
+        if scoped_card:
+            current = self.current_card_order()
+            current_card_id = current.purchase_id if current is not None else None
+            if purchase_id is not None and purchase_id != current_card_id:
+                try:
+                    retained = self.store.get(purchase_id)
+                except StripeDeliveryNotFound:
+                    return None
+                if not self._can_observe_retained_card(retained):
+                    return None
         elif not self._writes_are_open():
             self._last_healthy_queue_pass = 0.0
             return None
@@ -235,10 +238,11 @@ class StripeDeliveryWorker:
                 else self.store.claim_next(
                     owner=self._owner,
                     lease_seconds=self.config.lease_seconds,
+                    scoped_card=scoped_card, current_card_id=current_card_id,
                 )
             )
             if operation is None or operation.state == FINALIZED:
-                if polling:
+                if polling and (not scoped_card or current_card_id is not None):
                     self._last_healthy_queue_pass = time.monotonic()
                 return operation
             if not self._rail_is_enabled(operation):
@@ -246,7 +250,8 @@ class StripeDeliveryWorker:
             try:
                 async with asyncio.timeout(self.config.advance_timeout_seconds):
                     advanced = await self._advance(operation)
-                    if polling and advanced is not None and not advanced.last_error:
+                    if (polling and advanced is not None and not advanced.last_error
+                            and (not scoped_card or current_card_id is not None)):
                         self._last_healthy_queue_pass = time.monotonic()
                     return advanced
             except asyncio.CancelledError:
@@ -321,12 +326,28 @@ class StripeDeliveryWorker:
     def _rail_is_enabled(self, operation: StripeDeliveryOperation) -> bool:
         if getattr(self.settings,'vault_card_delivery_enabled',False):
             order=self.current_card_order()
-            return bool(order and order.purchase_id==operation.purchase_id and operation.payment_rail==PAYMENT_RAIL_STRIPE)
+            return (bool(order and order.purchase_id==operation.purchase_id and operation.payment_rail==PAYMENT_RAIL_STRIPE)
+                    or self._can_observe_retained_card(operation))
         if operation.payment_rail == PAYMENT_RAIL_STRIPE:
             return self.settings.stripe_settlement_enabled
         if operation.payment_rail == PAYMENT_RAIL_BASE_USDC:
             return self.settings.payment_omnichain_enabled
         return False
+
+    def _can_observe_retained_card(self, operation):
+        """Old paid orders in the same deployment may only advance the read-only chain observation."""
+        if not self.config.enabled or operation.state != DELIVERY_CONFIRMING or operation.payment_rail != PAYMENT_RAIL_STRIPE:
+            return False
+        from .vault_card_store import VaultCardStore
+        from . import vault_stripe_protection as cover
+        order = VaultCardStore(self.settings.payment_purchase_db_path).get(operation.purchase_id)
+        bound = cover.card(self, operation.purchase_id)
+        s = self.settings
+        return bool(order and bound and bound["binding"] == cover.bound(order)
+                    and bound["payment"] == operation.evidence.get("paymentIntentId")
+                    and bound["state"] in {"PAID", "RETURNING", "DELIVERED"}
+                    and (order.network, order.mode, order.account_id, order.generation_id, order.generation_anchor_hash)
+                    == (s.network, s.stripe_mode, s.stripe_account_id, s.deployment_generation_id, s.generation_chain_anchor_hash))
 
     async def _advance(
         self,
@@ -338,11 +359,8 @@ class StripeDeliveryWorker:
             from .vault_card_store import VaultCardStore
             if VaultCardStore(self.settings.payment_purchase_db_path).get(operation.purchase_id):
                 raise StripeDeliveryManualReview("Vault card funding journal is unavailable")
-        if protected and protected["state"]=="DELIVERED":
-            confirmation=await self._delivery_confirmation(operation)
-            if not confirmation:
-                raise StripeDeliveryManualReview("Previously observed card delivery needs chain reconciliation")
-            return await self._record_delivery_confirmation(operation,confirmation)
+        if operation.state == DELIVERY_CONFIRMING or (protected and protected["state"] == "DELIVERED"):
+            return await self._confirm_delivery(operation)
         if protected and protected["state"]=="RETURNING" and operation.state in (DELIVERY_PREPARED,DELIVERY_SUBMITTED):
             confirmation=await self._delivery_confirmation(operation)
             if confirmation:
@@ -1473,6 +1491,8 @@ class StripeDeliveryWorker:
     ) -> StripeDeliveryOperation:
         confirmation = await self._delivery_confirmation(operation)
         if confirmation is None:
+            if operation.state == DELIVERY_CONFIRMING:
+                return self.store.observe_delivery(operation.purchase_id, None)
             return self.store.release_lease(operation.purchase_id)
         return await self._record_delivery_confirmation(
             operation, confirmation
@@ -1481,34 +1501,16 @@ class StripeDeliveryWorker:
     async def _record_delivery_confirmation(
         self,
         operation: StripeDeliveryOperation,
-        confirmation_height: int,
+        confirmation_height: int | DeliveryFinality,
     ) -> StripeDeliveryOperation:
-        indexed = await reconcile_governed_delivery(
-            self.output_index,
-            self.provider,
-            operation.purchase_id,
-        )
-        if (
-            indexed.state != GOVERNED_CONFIRMED
-            or indexed.confirmation_height != confirmation_height
-        ):
-            raise StripeDeliveryManualReview(
-                "governed outputs are not fully confirmed with the delivery"
-            )
-        from . import vault_stripe_protection as cover
-        protected=cover.card(self,operation.purchase_id)
-        if protected:
-            exact_id=_hex32(_prepared_from_binding(operation.delivery_exact_bundle).bundle.name())
-            if operation.delivery_bundle_id not in (None,exact_id):
-                raise StripeDeliveryManualReview("Protected delivery bundle changed")
-            self.submitter.funding_store.cards.transition(operation.purchase_id,operation.evidence["paymentIntentId"],
-                {"PAID","RETURNING"},"DELIVERED",{"bundle":exact_id,"height":confirmation_height})
-        confirmed = self.store.record_delivery_confirmed(
-            operation.purchase_id,
-            confirmation_height=confirmation_height,
-        )
-        if confirmed.payment_rail != PAYMENT_RAIL_BASE_USDC:
-            return confirmed
+        if operation.payment_rail == PAYMENT_RAIL_STRIPE:
+            if not isinstance(confirmation_height, DeliveryFinality):
+                raise StripeDeliveryError("Stripe delivery lacks a canonical block observation")
+            return self._record_stripe_finality(operation, confirmation_height)
+        indexed = await reconcile_governed_delivery(self.output_index, self.provider, operation.purchase_id)
+        if indexed.state != GOVERNED_CONFIRMED or indexed.confirmation_height != confirmation_height:
+            raise StripeDeliveryManualReview("governed outputs are not fully confirmed with the delivery")
+        confirmed = self.store.record_delivery_confirmed(operation.purchase_id, confirmation_height=confirmation_height)
         purchase = self._stored_purchase_document(operation.purchase_id)
         authorization_id, authorization = build_direct_settlement_authorization(
             operation=confirmed,
@@ -1520,9 +1522,79 @@ class StripeDeliveryWorker:
             authorization=authorization,
         )
 
+    def _record_stripe_finality(self, operation: StripeDeliveryOperation, proof: DeliveryFinality) -> StripeDeliveryOperation:
+        from . import vault_stripe_protection as cover
+        protected = cover.card(self, operation.purchase_id)
+        if protected and (protected["state"] not in {"PAID", "RETURNING", "DELIVERED"}
+                          or protected["binding"]["network"] != proof.network
+                          or protected["payment"] != operation.evidence.get("paymentIntentId")):
+            raise StripeDeliveryManualReview("Protected card finality differs from its payment or network")
+        observed = self.store.observe_delivery(operation.purchase_id, proof)
+        if not proof.mature:
+            return observed
+        indexed = self.output_index.get(operation.purchase_id)
+        bundle = _delivery_bundle(operation)
+        bundle_id = _hex32(bundle.name())
+        protocol_id = _hex32(SpendBundle.from_json_dict(operation.delivery_bundle).name())
+        inputs = {_hex32(coin.name()) for coin in bundle.removals()}
+        additions = {_hex32(coin.name()): coin for coin in bundle.additions()}
+        expected, _ = _operation_output_ids(operation)
+        outputs = self.output_index.outputs(operation.purchase_id)
+        quantity = sum(o.amount for o in outputs) if operation.delivery_kind == "sgt" else len(outputs)
+        if (indexed.rail != PAYMENT_RAIL_STRIPE or indexed.delivery_kind != operation.delivery_kind
+                or indexed.quantity != quantity or indexed.protocol_bundle_id != protocol_id
+                or indexed.spend_bundle_id not in (None, bundle_id) or not set(indexed.input_coin_ids).issubset(inputs)
+                or {o.coin_id for o in outputs} != set(expected)):
+            raise StripeDeliveryManualReview("Governed card index differs from the canonical bundle")
+        for output in outputs:
+            coin = additions.get(output.coin_id)
+            if (coin is None or output.parent_coin_id != _hex32(coin.parent_coin_info)
+                    or output.puzzle_hash != _hex32(coin.puzzle_hash) or output.amount != coin.amount):
+                raise StripeDeliveryManualReview("Governed card output differs from the exact canonical coin")
+        if protected and (not operation.delivery_exact_bundle or operation.delivery_bundle_id not in (None, bundle_id)):
+            raise StripeDeliveryManualReview("Protected delivery bundle changed")
+        self.output_index.record_confirmed(operation.purchase_id, confirmation_height=proof.height, stripe_finality=proof)
+        if protected:
+            self.submitter.funding_store.cards.transition(
+                operation.purchase_id, protected["payment"], {"PAID", "RETURNING"}, "DELIVERED",
+                {"bundle": bundle_id, "height": proof.height, "finality": proof.document()},
+            )
+        return self.store.record_finalized(operation.purchase_id, confirmation_height=proof.height, finality=proof)
+
     async def _delivery_confirmation(
         self,
         operation: StripeDeliveryOperation,
+    ) -> int | DeliveryFinality | None:
+        if operation.payment_rail != PAYMENT_RAIL_STRIPE:
+            return await self._delivery_height(operation, self.provider)
+        node = getattr(self.provider, "primary", None)
+        if node is None:
+            raise StripeDeliveryError("Stripe delivery requires the configured Chia primary")
+        network = self.settings.network
+        if operation.finality_network is not None and operation.finality_network != network:
+            raise StripeDeliveryError("Stripe delivery belongs to a different Chia network")
+        depth = max(required_confirmations(self.settings), operation.finality_depth or 0)
+        peak = await release_peak(node, network)
+        height = await self._delivery_height(operation, node)
+        proof = None
+        if height is not None:
+            delivery, treasury = _operation_output_ids(operation)
+            if not delivery or not treasury or len(set((*delivery, *treasury))) != len(delivery) + len(treasury):
+                raise StripeDeliveryManualReview("Exact Stripe delivery output sets are incomplete or overlap")
+            proof = await block_for_delivery(node, height, peak, network, depth, (*delivery, *treasury),
+                                             tuple(_hex32(c.name()) for c in _delivery_bundle(operation).removals()))
+        elif operation.finality is not None:
+            former = operation.finality
+            if peak[0] < former.height or await canonical_header(node, former.height) == former.header_hash:
+                raise StripeDeliveryError("Delivery coins temporarily unavailable; retain the last canonical observation")
+        if await release_peak(node, network) != peak:
+            raise StripeDeliveryError("Chia tip changed during delivery observation; retry")
+        return proof
+
+    async def _delivery_height(
+        self,
+        operation: StripeDeliveryOperation,
+        node,
     ) -> int | None:
         delivery_output_ids, treasury_output_ids = _operation_output_ids(operation)
         output_ids = (*delivery_output_ids, *treasury_output_ids)
@@ -1530,11 +1602,7 @@ class StripeDeliveryWorker:
             operation.delivery_exact_bundle or operation.delivery_bundle
         ):
             return None
-        bundle = (
-            _prepared_from_binding(operation.delivery_exact_bundle).bundle
-            if operation.delivery_exact_bundle is not None
-            else SpendBundle.from_json_dict(operation.delivery_bundle)
-        )
+        bundle = _delivery_bundle(operation)
         bundle_outputs = {
             _hex32(coin.name()): coin for coin in bundle.additions()
         }
@@ -1543,7 +1611,7 @@ class StripeDeliveryWorker:
                 "stored delivery output manifest differs from the exact bundle"
             )
         output_records = [
-            await self.provider.get_coin_record_by_name(coin_id)
+            await node.get_coin_record_by_name(coin_id)
             for coin_id in output_ids
         ]
         if any(not _is_confirmed(record) for record in output_records):
@@ -1561,11 +1629,13 @@ class StripeDeliveryWorker:
             if isinstance(record, Mapping)
         }
         if len(heights) != 1:
+            if operation.payment_rail == PAYMENT_RAIL_STRIPE:
+                raise StripeDeliveryError("Delivery inclusion heights changed; retry canonical observation")
             raise StripeDeliveryManualReview(
                 "delivery assets and settlement outputs did not confirm atomically"
             )
         input_records = [
-            await self.provider.get_coin_record_by_name(_hex32(coin.name()))
+            await node.get_coin_record_by_name(_hex32(coin.name()))
             for coin in bundle.removals()
         ]
         if any(not _is_spent(record) for record in input_records):
@@ -1584,6 +1654,8 @@ class StripeDeliveryWorker:
             if isinstance(record, Mapping)
         }
         if spent_heights != heights:
+            if operation.payment_rail == PAYMENT_RAIL_STRIPE:
+                raise StripeDeliveryError("Delivery spend heights changed; retry canonical observation")
             raise StripeDeliveryManualReview(
                 "delivery inputs and outputs did not settle in one block"
             )
@@ -1733,6 +1805,12 @@ def _one_child_output(
             f"delivery bundle has {len(matches)} exact {label} outputs"
         )
     return matches[0]
+
+
+def _delivery_bundle(operation: StripeDeliveryOperation) -> SpendBundle:
+    if operation.delivery_exact_bundle is not None:
+        return _prepared_from_binding(operation.delivery_exact_bundle).bundle
+    return SpendBundle.from_json_dict(operation.delivery_bundle)
 
 
 def _operation_output_ids(

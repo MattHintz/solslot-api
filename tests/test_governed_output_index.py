@@ -119,7 +119,7 @@ async def test_partial_or_altered_output_fails_closed(tmp_path) -> None:
     index.prepare(
         purchase_id=_hex(1),
         artifact_hash=_hex(2),
-        rail="stripe",
+        rail="chia_xch",
         delivery_kind="smartdeed",
         quantity=2,
         input_coin_ids=("0x" + input_coin.name().hex(),),
@@ -168,7 +168,7 @@ async def test_altered_coin_record_is_terminally_blocked(tmp_path) -> None:
     index.prepare(
         purchase_id=_hex(1),
         artifact_hash=_hex(2),
-        rail="stripe",
+        rail="chia_xch",
         delivery_kind="smartdeed",
         quantity=1,
         input_coin_ids=("0x" + input_coin.name().hex(),),

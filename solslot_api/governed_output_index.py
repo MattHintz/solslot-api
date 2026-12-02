@@ -201,6 +201,25 @@ class GovernedOutputIndex:
                     WHERE deed_launcher_id IS NOT NULL;
                 """
             )
+            connection.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(governed_delivery_operations)")}
+            if "stripe_header_hash" not in columns:
+                connection.execute("ALTER TABLE governed_delivery_operations ADD COLUMN stripe_header_hash TEXT")
+                connection.execute(
+                    "UPDATE governed_delivery_outputs SET confirmation_height=NULL WHERE purchase_id IN "
+                    "(SELECT purchase_id FROM governed_delivery_operations WHERE rail='stripe' AND state='CONFIRMED')"
+                )
+                connection.execute(
+                    "UPDATE governed_delivery_operations SET state=CASE WHEN spend_bundle_id IS NULL "
+                    "THEN 'PREPARED' ELSE 'MEMPOOL' END,confirmation_height=NULL WHERE rail='stripe' AND state='CONFIRMED'"
+                )
+            connection.execute("""
+                CREATE TRIGGER IF NOT EXISTS governed_stripe_requires_canonical_finality
+                BEFORE UPDATE OF state ON governed_delivery_operations
+                WHEN NEW.rail='stripe' AND NEW.state='CONFIRMED' AND NEW.stripe_header_hash IS NULL
+                BEGIN SELECT RAISE(ABORT,'Stripe output index requires canonical finality'); END
+            """)
+            connection.execute("COMMIT")
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -401,6 +420,7 @@ class GovernedOutputIndex:
         *,
         confirmation_height: int,
         now: int | None = None,
+        stripe_finality=None,
     ) -> GovernedDeliveryRecord:
         if confirmation_height <= 0:
             raise ValueError("confirmation height must be positive")
@@ -410,6 +430,7 @@ class GovernedOutputIndex:
             confirmation_height=confirmation_height,
             error=None,
             now=now,
+            stripe_finality=stripe_finality,
         )
 
     def record_blocked(
@@ -437,6 +458,7 @@ class GovernedOutputIndex:
         confirmation_height: int | None,
         error: str | None,
         now: int | None,
+        stripe_finality=None,
     ) -> GovernedDeliveryRecord:
         purchase_id = _hex32(purchase_id, "purchase ID")
         timestamp = int(time.time()) if now is None else now
@@ -457,9 +479,14 @@ class GovernedOutputIndex:
                 raise GovernedOutputConflict(
                     "blocked governed delivery cannot be changed"
                 )
+            if stripe_finality is not None and (row["rail"] != "stripe" or state != CONFIRMED):
+                raise GovernedOutputConflict("Card finality belongs to a confirmed Stripe delivery")
+            if row["rail"] == "stripe" and state == CONFIRMED:
+                if not stripe_finality or not stripe_finality.mature or stripe_finality.height != confirmation_height:
+                    raise GovernedOutputConflict("Stripe delivery index requires mature canonical evidence")
             if row["state"] == CONFIRMED and (
                 state != CONFIRMED
-                or int(row["confirmation_height"] or 0) != confirmation_height
+                or (int(row["confirmation_height"] or 0) != confirmation_height and not stripe_finality)
             ):
                 connection.execute("ROLLBACK")
                 raise GovernedOutputConflict(
@@ -468,13 +495,14 @@ class GovernedOutputIndex:
             connection.execute(
                 """UPDATE governed_delivery_operations
                    SET state=?,confirmation_height=COALESCE(?,confirmation_height),
-                       last_error=?,updated_at=? WHERE purchase_id=?""",
-                (state, confirmation_height, error, timestamp, purchase_id),
+                       stripe_header_hash=COALESCE(?,stripe_header_hash),last_error=?,updated_at=? WHERE purchase_id=?""",
+                (state, confirmation_height, stripe_finality.header_hash if stripe_finality else None,
+                 error, timestamp, purchase_id),
             )
             if confirmation_height is not None:
                 connection.execute(
                     """UPDATE governed_delivery_outputs
-                       SET confirmation_height=COALESCE(confirmation_height,?)
+                       SET confirmation_height=?
                        WHERE purchase_id=?""",
                     (confirmation_height, purchase_id),
                 )
@@ -514,7 +542,8 @@ async def reconcile_governed_delivery(
     purchase_id: str,
 ) -> GovernedDeliveryRecord:
     operation = index.get(purchase_id)
-    if operation.state in {CONFIRMED, BLOCKED}:
+    # Paid card outputs are certified by the worker using the exact canonical block.
+    if operation.rail == "stripe" or operation.state in {CONFIRMED, BLOCKED}:
         return operation
     outputs = index.outputs(purchase_id)
     heights: list[int] = []

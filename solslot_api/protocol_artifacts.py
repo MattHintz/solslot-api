@@ -2603,6 +2603,10 @@ def _verify_stripe_provider_evidence(
         raise PaymentArtifactError(
             "Stripe PaymentIntent or event differs from the purchase artifact"
         )
+    if evidence.method_family == StripeMethodFamily.US_BANK_ACCOUNT:
+        from .vault_bank_policy import confirmed_bank_charge
+        if not confirmed_bank_charge(intent, event, charge, evidence):
+            raise PaymentArtifactError("Bank charge has not independently settled for this payment")
     if not isinstance(charge, Mapping):
         raise PaymentArtifactError("Stripe payment has no retrievable charge")
     method_details = charge.get("payment_method_details")
@@ -2618,7 +2622,7 @@ def _verify_stripe_provider_evidence(
     observed_funding = (
         str(card.get("funding") or "unknown")
         if isinstance(card, Mapping)
-        else "not_applicable"
+        else ("unknown" if expected_method == "card" else "not_applicable")
     )
     expected_funding = {
         StripeFundingType.CREDIT: "credit",

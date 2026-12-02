@@ -23,7 +23,7 @@ from solslot_api.vault_card_store import VaultCardStore,h
 from solslot_api.payment_purchase_store import PaymentPurchaseStore
 
 
-def setup(tmp_path,monkeypatch,source=None):
+def setup(tmp_path,monkeypatch,source=None,*,bank_scope=None):
     r=arrange(tmp_path,monkeypatch,source=source)
     now=int(time.time())
     scope=dict(schemaVersion='solslot.vault-card-release.v2',network='testnet11',mode='test',accountId='acct_card',
@@ -33,6 +33,8 @@ def setup(tmp_path,monkeypatch,source=None):
         vaultLauncherId=h(r.launcher),deedLauncherIds=list(map(h,r.scope.launchers)),originalCoinIds=list(map(h,r.scope.originals)),
         authorizationNonce=h(b(52)),batchNonce=h(b(53)),signerIndices=[0,1],validFrom=now-1,expiresAt=now+7200,
         credentialPolicyVersion=2,maximumFeePerStageMojos=400000000,maximumTotalFeeMojos=2000000000)
+    if bank_scope:
+        scope = bank_scope(scope)
     release_file=tmp_path/'release.json'
     release_file.write_text(json.dumps(scope))
     release_file.chmod(0o600)
@@ -42,6 +44,8 @@ def setup(tmp_path,monkeypatch,source=None):
     s=r.settings
     s.vault_card_release_file=str(release_file)
     s.vault_card_release_sha256=h(hashlib.sha256(release_file.read_bytes()).digest())
+    if bank_scope:
+        s.vault_bank_approved_scope_sha256 = s.vault_card_release_sha256
     s.stripe_account_id='acct_card'
     s.zkpassport_policy_version=2
     s.vault_card_webhook_key_file=str(webhook)

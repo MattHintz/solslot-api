@@ -42,11 +42,11 @@ from tests.test_vault_card_checkout import setup
 from tests.test_inventory_timeout_recovery import Node, record
 
 
-async def fixture(tmp_path, monkeypatch):
+async def fixture(tmp_path, monkeypatch, *, bank_scope=None):
     from solslot_api import vault_card_reservations
 
     original_submit = vault_card_reservations.submit_reservation
-    x = setup(tmp_path, monkeypatch)
+    x = setup(tmp_path, monkeypatch, bank_scope=bank_scope)
     anchor = SimpleNamespace(issuance=SimpleNamespace(generation=x.r.generation))
     x.r.customers.index.anchor = anchor
     from solslot_api import vault_card_native
@@ -62,6 +62,14 @@ async def fixture(tmp_path, monkeypatch):
     node = Node()
     node.height = 139
     node.records = x.r.records
+    x.s.stripe_testnet_delivery_confirmations = 3
+    node.get_block_record_by_height = AsyncMock(side_effect=lambda height: {
+        "success": True, "block_record": {"height": height, "header_hash": hx(b(80))},
+    })
+    node.get_additions_and_removals = AsyncMock(side_effect=lambda _hash: {
+        "success": True, "additions": [r for r in node.records.values() if r.get("confirmed_block_index") == 145],
+        "removals": [r for r in node.records.values() if r.get("spent_block_index") == 145],
+    })
     node.get_puzzle_and_solution = AsyncMock(
         side_effect=lambda cid, hgt: x.r.spends.get(cid)
     )
@@ -130,7 +138,7 @@ async def fixture(tmp_path, monkeypatch):
         "read_generation_preparation",
         lambda _: SimpleNamespace(
             generation_id=o.generation_id,
-            source_commits={"keyOfSolomon": "01" * 20, "api": "02" * 20},
+            source_commits={"keyOfSolomon": vault_card_native.R3_PREPARATION_SENDER if bank_scope else "01" * 20, "api": "02" * 20},
         ),
     )
     roster = x.s.zkpassport_validator_pubkeys
@@ -224,7 +232,10 @@ async def test_precharge_validators_exact_inputs_and_pool_exclusion(
     async def ready():
         return await cover.current_card_coverage(f.x.app, f.x.s, f.o, now=f.x.now)
 
-    assert not await ready()
+    from unittest.mock import patch
+    with patch.object(cover, "precharge_services", new_callable=AsyncMock) as signers:
+        assert not await ready()
+        signers.assert_not_awaited()
     f.valid[1] = False
     with pytest.raises(ValueError, match="independent validators"):
         await allocate(f)
@@ -575,11 +586,42 @@ async def test_scoped_worker_paid_delivery_and_terminal_refund_exclusion(
     )
     assert f.worker.exact_executor.dispatch.await_count == 2
     mined(saved, 145)
+    f.node.height = 145
+    op = await advance("DELIVERY_CONFIRMING")
+    assert f.fondos.cards.get(f.o.purchase_id)["state"] == "PAID"
+    f.node.height = 147
     op = await advance(FINALIZED)
     assert (
         op.confirmation_height == 145
         and f.fondos.cards.get(f.o.purchase_id)["state"] == "DELIVERED"
     )
+    # Open a pre-upgrade terminal row through the normal worker after the active order changed.
+    import sqlite3
+    from solslot_api.stripe_delivery_store import StripeDeliveryStore
+    from solslot_api.governed_output_index import GovernedOutputIndex
+    with sqlite3.connect(f.worker.store.path) as db:
+        db.execute("DROP TRIGGER stripe_requires_canonical_finality")
+        db.execute("ALTER TABLE stripe_delivery_operations DROP COLUMN chia_finality_json")
+        db.execute("ALTER TABLE stripe_delivery_operations DROP COLUMN chia_finality_depth")
+        db.execute("ALTER TABLE stripe_delivery_operations DROP COLUMN chia_finality_network")
+    with sqlite3.connect(f.worker.output_index.path) as db:
+        db.execute("DROP TRIGGER governed_stripe_requires_canonical_finality")
+        db.execute("ALTER TABLE governed_delivery_operations DROP COLUMN stripe_header_hash")
+    original_outcome = json.loads(f.fondos.cards.get(f.o.purchase_id)["outcome"])
+    with f.fondos.cards.writing():
+        f.fondos.cards.db.execute("UPDATE vault_card_funding SET outcome=? WHERE purchase=?",
+                                  (json.dumps({"bundle": original_outcome["bundle"], "height": 144}), f.o.purchase_id))
+    f.worker.store = StripeDeliveryStore(f.worker.store.path)
+    f.worker.output_index = GovernedOutputIndex(f.worker.output_index.path)
+    historical = f.worker.store.get(f.o.purchase_id)
+    assert historical.state == "DELIVERY_CONFIRMING" and historical.confirmation_height is None
+    assert historical.delivery_exact_bundle == op.delivery_exact_bundle and historical.evidence == op.evidence
+    assert not any(o.confirmation_height for o in f.worker.output_index.outputs(f.o.purchase_id))
+    monkeypatch.setattr(f.worker, "current_card_order", lambda: None)
+    op = await advance(FINALIZED)
+    assert op.finality.mature and op.finality.height == 145
+    assert json.loads(f.fondos.cards.get(f.o.purchase_id)["outcome"]) == original_outcome
+    assert f.worker.exact_executor.dispatch.await_count == 2 and signed == [0, 1]
     assert not await cover.prepare_card_refund(
         f.x.app, f.x.s, f.o, pid, now=f.o.expires_at + 1
     )

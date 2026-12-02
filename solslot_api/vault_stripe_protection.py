@@ -29,6 +29,10 @@ def bound(order):
     doc = asdict(order)
     for key in ("session_id", "payment_intent_id", "session_expires_at", "batch"):
         doc.pop(key, None)
+    if doc.get("bank_payment_configuration") is None:
+        doc.pop("bank_payment_configuration", None)
+    if doc.get("bank_checkout_method") is None:
+        doc.pop("bank_checkout_method", None)
     for key in ("deed_launcher_ids", "reserved_coin_ids", "original_coin_ids"):
         doc[key] = list(doc[key])
     check(
@@ -209,7 +213,7 @@ def executor_source(settings,order):
     return native.scope.executor_source(historic)
 
 
-async def precharge_services(settings, worker, order):
+async def precharge_services(settings, worker, order, *, receipt_parent=None):
     from .vault_card_settlement import validator_coverage
 
     check(
@@ -218,7 +222,10 @@ async def precharge_services(settings, worker, order):
         ),
         "Pinned exact executor is unavailable",
     )
-    await validator_coverage(settings, order)
+    if receipt_parent is None:
+        await validator_coverage(settings, order)
+    else:
+        await validator_coverage(settings, order, receipt_parent=receipt_parent)
 
 
 async def allocate_current_card_coverage(app, settings, order, *, now):
@@ -298,12 +305,38 @@ async def current_card_coverage(app, settings, order, *, now):
                 and old["till"] == worker.faucet.address_hex,
                 "Card funding differs",
             )
-            await precharge_services(settings, worker, order)
+            if getattr(order, "bank_payment_configuration", None):
+                parent = hx(old["coins"]["receipt_parent"].name())
+                await precharge_services(settings, worker, order, receipt_parent=parent)
+            else:
+                await precharge_services(settings, worker, order)
             check(worker.recent_stripe_queue_pass(), "Worker observation is stale")
             await reservations(worker, order, now)
             for role in ROLES:
                 await unspent(worker, old["coins"][role])
             return checkout_readiness_seconds(order, now) > 0 and card(worker, order.purchase_id) == old
+    except Exception:
+        return False
+
+
+async def bank_admission(app, settings, order, *, now, session_expires_at):
+    """Require the approved original pair, fees and full bank window before Checkout creation."""
+    from .vault_bank_policy import bank_window
+    from .vault_bank_continuity import bank_continuity
+    from .vault_card_settlement import check_release
+
+    try:
+        scope = check_release(app, order)
+        if not bank_window(scope, order, now=now, session_expires_at=session_expires_at) or not bank_continuity(settings,scope,order,now=now):
+            return False
+        if not await current_card_coverage(app, settings, order, now=now):
+            return False
+        worker = work(app, order)
+        node = worker.provider.primary
+        peak = await release_peak(node, order.network)
+        if not bank_window(scope, order, now=max(now, await canonical_time(node, peak)), session_expires_at=session_expires_at):
+            return False
+        return await release_peak(node, order.network) == peak and bank_continuity(settings,scope,order,now=now)
     except Exception:
         return False
 
@@ -319,7 +352,15 @@ def journal_for(app):
 
 def bind_card_payment(app, order, payment_id):
     # Called after original Stripe evidence passes the owner/order/account checks.
-    journal_for(app).payment(bound(order), payment_id)
+    if getattr(order, "bank_payment_configuration", None):
+        from .vault_bank_policy import require_bank_evidence
+        from .vault_card_events import CardInbox
+        proof = require_bank_evidence(order, CardInbox(app.state.stripe_delivery_worker.settings.payment_purchase_db_path).bank_evidence(order),
+                                      {"SETTLED"}, now=int(time.time()))
+        check(proof["paymentIntentId"] == payment_id, "Bank payment identity changed")
+        journal_for(app).payment(bound(order), payment_id, bank_charge=proof["chargeId"])
+    else:
+        journal_for(app).payment(bound(order), payment_id)
 
 
 def paid(worker, operation):
@@ -375,6 +416,24 @@ async def verify_paid_dispatch(worker, operation, prepared=None):
         and int(time.time()) < order.expires_at,
         "Card delivery release has expired or changed",
     )
+    bank = getattr(order, "bank_payment_configuration", None)
+    if bank:
+        from .vault_bank_policy import require_bank_evidence, require_stored_settlement
+        from .vault_card_events import CardInbox
+        from .vault_card_store import VaultCardStore
+        database = worker.settings.payment_purchase_db_path
+        # Reload the original provider references persisted after checkout.
+        live_order = VaultCardStore(database).get(order.purchase_id)
+        check(live_order and bound(live_order) == row["binding"], "Bank order changed before dispatch")
+        def bank_settled():
+            inbox = CardInbox(database)
+            require_stored_settlement(row["payment"], operation, inbox.settlement(order.purchase_id))
+            evidence = require_bank_evidence(live_order, inbox.bank_evidence(live_order),
+                                            {"SETTLED"}, now=int(time.time()))
+            check(evidence["paymentIntentId"] == row["payment"]
+                  and evidence["chargeId"] == row.get("bankCharge"),
+                  "Bank settlement changed before dispatch")
+        bank_settled()
     if prepared is not None:
         executor_sha = executor_source(worker.settings,order)
         check(
@@ -396,6 +455,8 @@ async def verify_paid_dispatch(worker, operation, prepared=None):
         bound(evidence.order) == row["binding"] and paid(worker, operation) == row,
         "Current card release or inventory changed",
     )
+    if bank:
+        bank_settled()
 
 
 async def card_receipt(worker, operation):
@@ -420,6 +481,8 @@ async def card_receipt(worker, operation):
             [51, worker.faucet.address_puzzle_hash, int(parent.amount) - 2]
         )
     program = Program.to(conditions)
+    if row["binding"].get("bank_payment_configuration"):
+        worker.submitter.funding_store.cards.begin_bank_delivery(row["purchase"],row["payment"],row["bankCharge"])
     spend = make_spend(
         parent, worker.faucet.key.puzzle, Program.to([0, Program.to((1, program)), 0])
     )
@@ -458,7 +521,7 @@ def planned_bundle(worker, row, role):
         return protocol
     check(
         role in ("return_0", "return_1")
-        and row["state"] in ("RETURNING", "UNPAID_RETURNING"),
+        and row["state"] in ("RETURNING", "UNPAID_RETURNING", "BANK_RETURNING"),
         "Inventory return is unavailable",
     )
     items = timeout_items(records(worker), purchase)
@@ -615,7 +678,33 @@ async def prepare_unpaid_release(app, settings, order, *, now, session_evidence)
     return await _return_inventory(app, settings, order, None, now=now, unpaid=True)
 
 
-async def _return_inventory(app, settings, order, payment_id, *, now, unpaid):
+async def prepare_bank_return(app, settings, order, *, now, read_bank_evidence):
+    """Fence the exact bank order immediately. Return only its unspent original reservations at canonical expiry."""
+    from .vault_bank_policy import bank_delivery_started, require_bank_evidence, require_stored_settlement
+    from .vault_card_events import CardInbox
+    from .stripe_delivery_store import StripeDeliveryNotFound
+
+    def verified():
+        return require_bank_evidence(order, read_bank_evidence(), {"FAILED", "RETURNED"}, now=now)
+
+    proof = verified()
+    worker = work(app, order, recovery=True)
+    journal = worker.submitter.funding_store.cards
+    try:
+        op = worker.store.get(order.purchase_id)
+    except StripeDeliveryNotFound:
+        op = None
+    if op is not None:
+        require_stored_settlement(proof["paymentIntentId"], op, CardInbox(settings.payment_purchase_db_path).settlement(order.purchase_id))
+        check(not bank_delivery_started(op) and op.evidence.get("paymentIntentId") == proof["paymentIntentId"],
+              "Bank order already entered delivery; reconcile its original spends")
+    # The transaction shares the same write lock as the payment/fee journals. A previously signed stage must reconcile.
+    journal.begin_bank_return(bound(order), proof)
+    return await _return_inventory(app, settings, order, proof["paymentIntentId"], now=now, unpaid=False,
+                                   verify_bank=verified)
+
+
+async def _return_inventory(app, settings, order, payment_id, *, now, unpaid, verify_bank=None):
     from .vault_card_settlement import current_card_artifact, card_return_binding
 
     worker = work(app, order, recovery=True)
@@ -625,11 +714,16 @@ async def _return_inventory(app, settings, order, payment_id, *, now, unpaid):
         row and row["binding"] == bound(order) and row["payment"] == payment_id,
         "Card refund binding changed",
     )
+    if verify_bank:
+        verified = verify_bank()
+        if row["state"] == "BANK_RETURNED":
+            import json
+            return bool(row["outcome"] and json.loads(row["outcome"]).get("bankEvidence") == verified)
     if row["state"] == "ABANDONED":
         return unpaid
     if row["state"] in ("DELIVERED", "REFUNDED"):
         return False
-    returning = "UNPAID_RETURNING" if unpaid else "RETURNING"
+    returning = "BANK_RETURNING" if verify_bank else ("UNPAID_RETURNING" if unpaid else "RETURNING")
     initial = "ALLOCATED" if unpaid else "PAID"
     check(
         row["state"] in (initial, returning, "RETURNED"), "Card recovery state differs"
@@ -643,7 +737,9 @@ async def _return_inventory(app, settings, order, payment_id, *, now, unpaid):
     check(
         len(items) == 2
         and tuple(hx(i.release_spend.coin.name()) for i in items)
-        == tuple(order.reserved_coin_ids),
+        == tuple(order.reserved_coin_ids)
+        and tuple(hx(i.reservation_spend.coin.name()) for i in items) == tuple(order.original_coin_ids)
+        and tuple(i.launcher for i in items) == tuple(order.deed_launcher_ids),
         "Protected return pair differs",
     )
     # Inspect the two actual parent spends even when a previous process marked the journal RELEASED.
@@ -672,6 +768,8 @@ async def _return_inventory(app, settings, order, payment_id, *, now, unpaid):
     )
 
     def authorize():
+        if verify_bank:
+            check(verify_bank() == verified, "Bank return evidence changed")
         check(
             work(app, order, recovery=True) is worker
             and card(worker, order.purchase_id)["state"] == returning
@@ -696,12 +794,14 @@ async def _return_inventory(app, settings, order, payment_id, *, now, unpaid):
         == list(order.reserved_coin_ids),
         "Return receipt changed",
     )
+    if verify_bank:
+        authorize()
     journal.transition(
         order.purchase_id,
         payment_id,
         {returning},
-        "ABANDONED" if unpaid else "RETURNED",
-        evidence,
+        "BANK_RETURNED" if verify_bank else ("ABANDONED" if unpaid else "RETURNED"),
+        {"bankEvidence": verified, "inventory": evidence} if verify_bank else evidence,
     )
     return True
 

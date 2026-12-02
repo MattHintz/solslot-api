@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .generation_storage import connect_generation_sqlite
+from .stripe_delivery_finality import DeliveryFinality
 
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ RECEIPT_FUNDING_SUBMITTED = "RECEIPT_FUNDING_SUBMITTED"
 RECEIPT_CONFIRMED = "RECEIPT_CONFIRMED"
 DELIVERY_PREPARED = "DELIVERY_PREPARED"
 DELIVERY_SUBMITTED = "DELIVERY_SUBMITTED"
+DELIVERY_CONFIRMING = "DELIVERY_CONFIRMING"
 FINALIZED = "FINALIZED"
 EXTERNAL_SETTLEMENT_PENDING = "EXTERNAL_SETTLEMENT_PENDING"
 MANUAL_REVIEW = "MANUAL_REVIEW"
@@ -72,6 +74,9 @@ class StripeDeliveryOperation:
     last_error: str | None
     created_at: int
     updated_at: int
+    finality: DeliveryFinality | None = None
+    finality_network: str | None = None
+    finality_depth: int | None = None
 
     @property
     def expected_deed_output_coin_id(self) -> str | None:
@@ -257,6 +262,32 @@ class StripeDeliveryStore:
                         "WHERE purchase_id=?",
                         (json.dumps([row[1]]), row[0]),
                     )
+            connection.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(stripe_delivery_operations)")}
+            if "chia_finality_json" not in columns:
+                connection.execute("ALTER TABLE stripe_delivery_operations ADD COLUMN chia_finality_json TEXT")
+                # Existing paid deliveries retain every immutable execution and payment binding.
+                connection.execute(
+                    "UPDATE stripe_delivery_operations SET state=?,confirmation_height=NULL,"
+                    "lease_owner=NULL,lease_expires_at=NULL WHERE payment_rail=? AND state=?",
+                    (DELIVERY_CONFIRMING, PAYMENT_RAIL_STRIPE, FINALIZED),
+                )
+            if "chia_finality_network" not in columns:
+                connection.execute("ALTER TABLE stripe_delivery_operations ADD COLUMN chia_finality_network TEXT")
+            if "chia_finality_depth" not in columns:
+                connection.execute("ALTER TABLE stripe_delivery_operations ADD COLUMN chia_finality_depth INTEGER")
+            connection.execute("""
+                CREATE TRIGGER IF NOT EXISTS stripe_requires_canonical_finality
+                BEFORE UPDATE OF state ON stripe_delivery_operations
+                WHEN NEW.payment_rail='stripe' AND NEW.state='FINALIZED' AND (
+                    json_type(NEW.chia_finality_json,'$.required_confirmations') IS NOT 'integer'
+                    OR json_extract(NEW.chia_finality_json,'$.required_confirmations') < 3
+                    OR NEW.confirmation_height IS NOT json_extract(NEW.chia_finality_json,'$.height')
+                    OR json_extract(NEW.chia_finality_json,'$.peak_height') - NEW.confirmation_height + 1
+                       < json_extract(NEW.chia_finality_json,'$.required_confirmations'))
+                BEGIN SELECT RAISE(ABORT,'Stripe delivery requires canonical finality'); END
+            """)
+            connection.execute("COMMIT")
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -447,6 +478,8 @@ class StripeDeliveryStore:
         owner: str,
         lease_seconds: int,
         now: int | None = None,
+        scoped_card: bool = False,
+        current_card_id: str | None = None,
     ) -> StripeDeliveryOperation | None:
         timestamp = int(time.time()) if now is None else now
         with self._connect() as connection:
@@ -454,8 +487,9 @@ class StripeDeliveryStore:
             row = connection.execute(
                 """
                 SELECT * FROM stripe_delivery_operations
-                WHERE state IN (?,?,?,?,?,?,?)
+                WHERE state IN (?,?,?,?,?,?,?,?)
                   AND (lease_expires_at IS NULL OR lease_expires_at < ?)
+                  AND (?=0 OR purchase_id=? OR (payment_rail=? AND state=?))
                 ORDER BY updated_at, purchase_id
                 LIMIT 1
                 """,
@@ -466,8 +500,10 @@ class StripeDeliveryStore:
                     RECEIPT_CONFIRMED,
                     DELIVERY_PREPARED,
                     DELIVERY_SUBMITTED,
+                    DELIVERY_CONFIRMING,
                     EXTERNAL_SETTLEMENT_PENDING,
                     timestamp,
+                    int(scoped_card), current_card_id, PAYMENT_RAIL_STRIPE, DELIVERY_CONFIRMING,
                 ),
             ).fetchone()
             if row is None:
@@ -722,29 +758,57 @@ class StripeDeliveryStore:
         purchase_id: str,
         *,
         confirmation_height: int,
+        finality: DeliveryFinality | None = None,
     ) -> StripeDeliveryOperation:
         if self.get(purchase_id).payment_rail != PAYMENT_RAIL_STRIPE:
             raise StripeDeliveryConflict(
                 "Base delivery requires confirmed external settlement"
             )
+        if finality is None or not finality.mature or finality.height != confirmation_height:
+            raise StripeDeliveryConflict("Stripe delivery requires mature canonical Chia evidence")
         return self._transition(
             purchase_id,
-            allowed={DELIVERY_PREPARED, DELIVERY_SUBMITTED, FINALIZED},
+            allowed={DELIVERY_CONFIRMING, FINALIZED},
             state=FINALIZED,
-            values={"confirmation_height": confirmation_height},
+            values={"confirmation_height": confirmation_height,
+                    "chia_finality_json": _canonical_json(finality.document())},
         )
+
+    def observe_delivery(self, purchase_id: str, proof: DeliveryFinality | None) -> StripeDeliveryOperation:
+        """A provisional inclusion can change without changing the underlying purchase or bundle."""
+        encoded = _canonical_json(proof.document()) if proof else None
+        depth = proof.required_confirmations if proof else None
+        network = proof.network if proof else None
+        with self._connect() as connection:
+            updated = connection.execute(
+                "UPDATE stripe_delivery_operations SET state=?,chia_finality_json=?,last_error=NULL,"
+                "chia_finality_network=COALESCE(chia_finality_network,?),chia_finality_depth=COALESCE(?,chia_finality_depth),"
+                "updated_at=?,lease_owner=CASE WHEN ? THEN lease_owner END,"
+                "lease_expires_at=CASE WHEN ? THEN lease_expires_at END "
+                "WHERE purchase_id=? AND payment_rail=? AND state IN (?,?,?) "
+                "AND (? IS NULL OR chia_finality_network IS NULL OR chia_finality_network=?) "
+                "AND (? IS NULL OR chia_finality_depth IS NULL OR chia_finality_depth<=?)",
+                (DELIVERY_CONFIRMING, encoded, network, depth, int(time.time()), bool(proof and proof.mature),
+                 bool(proof and proof.mature), purchase_id, PAYMENT_RAIL_STRIPE,
+                 DELIVERY_PREPARED, DELIVERY_SUBMITTED, DELIVERY_CONFIRMING, network, network, depth, depth),
+            )
+            if updated.rowcount != 1:
+                raise StripeDeliveryConflict("Stripe delivery is outside its confirmation phase")
+        return self.get(purchase_id)
 
     def record_delivery_confirmed(
         self,
         purchase_id: str,
         *,
         confirmation_height: int,
+        finality: DeliveryFinality | None = None,
     ) -> StripeDeliveryOperation:
         operation = self.get(purchase_id)
         if operation.payment_rail == PAYMENT_RAIL_STRIPE:
             return self.record_finalized(
                 purchase_id,
                 confirmation_height=confirmation_height,
+                finality=finality,
             )
         return self._transition(
             purchase_id,
@@ -806,6 +870,7 @@ class StripeDeliveryStore:
                 DELIVERY_SUBMITTED,
                 EXTERNAL_SETTLEMENT_PENDING,
                 MANUAL_REVIEW,
+                DELIVERY_CONFIRMING,
             },
             state=MANUAL_REVIEW,
             values={"last_error": error[:1000]},
@@ -973,6 +1038,9 @@ def _record(row: sqlite3.Row) -> StripeDeliveryOperation:
             if row["confirmation_height"] is not None
             else None
         ),
+        finality=(DeliveryFinality(**json.loads(row["chia_finality_json"])) if row["chia_finality_json"] else None),
+        finality_network=row["chia_finality_network"],
+        finality_depth=row["chia_finality_depth"],
         external_settlement_evidence=(
             json.loads(str(row["external_settlement_evidence_json"]))
             if row["external_settlement_evidence_json"] is not None
