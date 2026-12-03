@@ -1,6 +1,7 @@
 """Validation and chain proof for immutable, funded Sols swap executions."""
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Mapping
 
 from chia.types.blockchain_format.program import Program
@@ -77,7 +78,9 @@ async def execution_confirmed(node: Any, bundle: SpendBundle, pool_output_id: st
     return await execution_confirmation_height(node, bundle, pool_output_id) is not None
 
 
-async def execution_confirmation_height(node: Any, bundle: SpendBundle, pool_output_id: str) -> int | None:
+async def execution_confirmation_height(
+    node: Any, bundle: SpendBundle, pool_output_id: str, *, concurrent_inputs: bool = False,
+) -> int | None:
     """Prove every retained spend at the pool successor's height on the primary.
 
     An output alone does not prove that the retained funding was consumed.
@@ -93,19 +96,36 @@ async def execution_confirmation_height(node: Any, bundle: SpendBundle, pool_out
         height, _ = _record_height(raw, output)
         if height > peak[0]:
             raise ValueError("output is ahead of the primary chain anchor")
-        for expected in bundle.coin_spends:
+        async def input_matches(expected: CoinSpend) -> bool:
             coin_id = hx(expected.coin.name())
             record = await node.get_coin_record_by_name_primary(coin_id)
             if record is None:
-                return None
+                return False
             _, spent = _record_height(record, expected.coin)
             if not spent:
-                return None
+                return False
             actual = await node.get_puzzle_and_solution_primary(coin_id, spent)
             if actual is None:
-                return None
+                return False
             if spent != height or CoinSpend.from_json_dict(actual) != expected:
                 raise ValueError("reserved input was spent by a different transaction")
+            return True
+
+        if concurrent_inputs:
+            # Read at most three inputs at a time. Status checks never submit a spend.
+            spends = bundle.coin_spends
+            for index in range(0, len(spends), 3):
+                group = await asyncio.gather(*(input_matches(s) for s in spends[index:index+3]),
+                                             return_exceptions=True)
+                for result in group:
+                    if isinstance(result, BaseException):
+                        raise result
+                if not all(group):
+                    return None
+        else:
+            for expected in bundle.coin_spends:
+                if not await input_matches(expected):
+                    return None
         # Both a changed output and a different branch retaining the same
         # output/height invalidate the multi-read proof.
         anchor = await node.get_coin_record_by_name_primary(pool_output_id)
