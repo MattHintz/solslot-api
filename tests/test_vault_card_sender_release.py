@@ -117,3 +117,21 @@ async def test_card_sponsor_requires_native_success_for_the_allocated_coin(monke
         await protection.unspent(worker,coin)
         rpc.assert_awaited_with('/get_mempool_items_by_coin_name',{'coin_name':'0x'+coin.name().hex()})
     finally:await direct.close()
+
+
+def test_evening_card_is_bound_to_its_complete_independent_scope(scope_doc, monkeypatch):
+    row = dict(scope_doc, schemaVersion="solslot.vault-card-release.v3",
+               paymentExpiresAt=8200, expiresAt=22600)
+    canonical = json.dumps(row, sort_keys=True, separators=(",", ":")).encode()
+    monkeypatch.setattr(native, "EASTMORELAND_INDEPENDENT_CARD_RELEASE",
+                        "0x" + hashlib.sha256(canonical).hexdigest())
+    assert VaultCardRelease.model_validate(row).paymentExpiresAt == 8200
+    for change in (
+        {"accountId": "acct_other"}, {"maximumTotalFeeMojos": row["maximumTotalFeeMojos"] + 1},
+        {"vaultLauncherId": row["editionId"]}, {"originalCoinIds": list(reversed(row["originalCoinIds"]))},
+        {"validFrom": 1001, "paymentExpiresAt": 8201, "expiresAt": 22601},
+        {"signerIndices": [0, 2]}, {"senderSourceCommit": "a" * 40},
+        {"network": "mainnet", "mode": "live"}, {"schemaVersion": "solslot.vault-bank-release.v2"},
+    ):
+        with pytest.raises(ValueError):
+            VaultCardRelease.model_validate({**row, **change})

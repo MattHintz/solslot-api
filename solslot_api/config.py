@@ -111,11 +111,18 @@ def validate_server_hardening_at_startup(settings: "Settings") -> None:
             "SOLSLOT_PROTOCOL_ARTIFACT_API_TOKEN must contain at least 32 "
             "characters in staging/production."
         )
+    from .vault_card_window import INDEPENDENT_EVENING_RELEASE
+    field_fee_service = (
+        settings.vault_card_release_sha256 == INDEPENDENT_EVENING_RELEASE
+        and not settings.vault_card_fee_seed_file
+        and all((settings.vault_card_field_fee_socket, settings.vault_card_field_fee_public_key,
+                 settings.vault_card_field_client_key_file, settings.vault_card_field_intake_db))
+    )
     if settings.vault_card_delivery_enabled and (
             settings.network!='testnet11' or settings.stripe_mode!='test' or settings.stripe_settlement_enabled
             or not settings.generation_customer_enabled or settings.alpha_writes_enabled or settings.minting_enabled
             or settings.stripe_delivery_worker_enabled or settings.voucher_issuance_worker_enabled or settings.protocol_fee_funding_enabled
-            or not all((settings.vault_card_release_file,settings.vault_card_release_sha256,settings.vault_card_fee_seed_file,
+            or not all((settings.vault_card_release_file,settings.vault_card_release_sha256,(field_fee_service or settings.vault_card_fee_seed_file),
                         settings.vault_card_fee_puzzle_hash,settings.chia_primary_url))):
         raise RuntimeError("Current card worker requires an isolated Testnet sponsor and current release")
     if settings.stripe_settlement_enabled or settings.vault_card_delivery_enabled:
@@ -1296,6 +1303,10 @@ class Settings(BaseSettings):
     stripe_restricted_key_file: Optional[str] = None
     vault_card_checkout_enabled: bool = False
     vault_card_delivery_enabled: bool = False
+    vault_card_field_fee_socket: Optional[str] = None
+    vault_card_field_fee_public_key: Optional[str] = None
+    vault_card_field_client_key_file: Optional[str] = None
+    vault_card_field_intake_db: Optional[str] = None
     vault_card_fee_seed_file: Optional[str] = None
     vault_card_fee_key_kind: Literal["seed", "master"] = "seed"
     vault_card_fee_puzzle_hash: Optional[str] = Field(default=None,pattern=r"^0x[0-9a-f]{64}$")
