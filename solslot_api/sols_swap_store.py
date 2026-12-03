@@ -211,6 +211,29 @@ class SolsSwapStore:
             raise ValueError("The stored wallet review no longer matches its identity")
         return row["review_digest"], review
 
+    def expired_unsealed_buyer_review(self, operation_hash: str):
+        """Read only the owner binding of an expired native review whose execution never started."""
+        from .sols_swap_funding import digest
+
+        cutoff = int(time())
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                """SELECT w.review_digest,w.review_json FROM sols_swap_buyer_wallet_reviews AS w
+                   WHERE w.operation_hash=?
+                   AND NOT EXISTS (SELECT 1 FROM sols_swap_operations WHERE operation_hash=w.operation_hash)
+                   AND NOT EXISTS (SELECT 1 FROM sols_swap_executions WHERE operation_hash=w.operation_hash)
+                   AND NOT EXISTS (SELECT 1 FROM sols_swap_funding_reviews WHERE operation_hash=w.operation_hash)""",
+                (operation_hash,),
+            ).fetchone()
+        if row is None:
+            return None
+        review = json.loads(row["review_json"])
+        if (digest(review) != row["review_digest"] or review["operationHash"] != operation_hash
+                or review.get("authType") != "chia_bls" or review.get("fundingMode") is not None
+                or type(review.get("expiresAt")) is not int or not 0 < review["expiresAt"] <= cutoff):
+            return None
+        return review
+
     @staticmethod
     def _expire_funding(connection) -> None:
         # Only private, unsealed fee signatures may expire. An execution has
@@ -292,7 +315,7 @@ class SolsSwapStore:
                 raise ValueError("prepared Sols swap operation does not exist")
             record = self._record(row)
             review = connection.execute(
-                "SELECT review_digest, session_fingerprint FROM sols_swap_buyer_wallet_reviews WHERE operation_hash=?",
+                "SELECT review_digest, session_fingerprint, review_json FROM sols_swap_buyer_wallet_reviews WHERE operation_hash=?",
                 (operation_hash,),
             ).fetchone()
             if execution.get("sponsorFunding") is not None:
@@ -317,6 +340,9 @@ class SolsSwapStore:
                 if existing["execution_json"] != encoded or existing["execution_sha256"] != digest:
                     raise ValueError("Sols swap already has a different exact execution")
                 return
+            if ("buyerFunding" in execution and review is not None and time() >= record.quote_expires_at
+                    and json.loads(review["review_json"]).get("authType") == "chia_bls"):
+                raise ValueError("The buyer review expired before its first signature was saved")
             if record.status != "PREPARED" or record.transaction_id is not None:
                 raise ValueError("Sols swap can no longer reserve a new execution")
             hold = connection.execute("SELECT * FROM sols_swap_funding_reviews WHERE operation_hash=?", (operation_hash,)).fetchone()
