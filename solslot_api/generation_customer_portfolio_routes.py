@@ -11,7 +11,10 @@ from .config import Settings, get_settings
 from .credential_auth import verify_vault_session, vault_session_fingerprint
 from .generation_customer_routes import Identity, _runtime
 from .generation_deed_swap_scope import require_exchange_scope
-from .generation_deed_swap_wallet import BuyerDepositFeeTooLow, BuyerReviewExpiredUnsigned, BuyerSelection, WalletReturn, wallet_review
+from .generation_deed_swap_wallet import (
+    BuyerDepositFeeTooLow, BuyerReviewExpiredUnsigned, BuyerSelection, BuyerWalletReturnError, WalletReturn,
+    same_swap_owner_observation, wallet_review,
+)
 from .generation_sponsored_deed_swap import SponsorReviewRequest, SponsorReturn, sponsor_policy, sponsored_wallet_review
 from .generation_customer_portfolio import read_current_portfolio, h
 from .generation_public_catalog import confirmed_catalog_entry
@@ -239,6 +242,9 @@ async def _buyer_wallet(launcher, deed, operation, request, response, context, s
     except BuyerDepositFeeTooLow as exc:
         raise HTTPException(409, detail={"code": "BUYER_SWAP_FEE_TOO_LOW", "message": str(exc)},
                             headers={"Cache-Control": "no-store"}) from exc
+    except BuyerWalletReturnError as exc:
+        raise HTTPException(409, detail={"code": exc.code, "message": str(exc)},
+                            headers={"Cache-Control": "no-store"}) from exc
     except (ValueError, TypeError, KeyError, OverflowError) as exc:
         raise HTTPException(409, detail={"code": "BUYER_SWAP_WALLET_REVIEW_CHANGED"},
                             headers={"Cache-Control": "no-store"}) from exc
@@ -376,7 +382,8 @@ async def current_deposit_fee_coins(
                     break
             if len(coins) >= 32:
                 break
-        if owner != _current_swap_owner(launcher, deed, request, runtime, settings, writing=True):
+        current = _current_swap_owner(launcher, deed, request, runtime, settings, writing=True)
+        if not same_swap_owner_observation(owner, current):
             raise ValueError("Fee wallet changed")
         return dict(coins=coins, suggestedFeeMojos=str(max(1, choices.standard_mojos)))
     except (ValueError, RuntimeError, OSError, TimeoutError) as exc:
