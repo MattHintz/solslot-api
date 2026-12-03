@@ -31,6 +31,14 @@ class BuyerReviewExpiredUnsigned(ValueError):
     """Only the authenticated holder may obtain this terminal disposition."""
 
 
+class BuyerWalletReturnError(ValueError):
+    """A signed return failed a specific check, before submission to Chia."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
 class BuyerDepositFeeTooLow(ValueError):
     def __init__(self, minimum):
         whole, remainder = divmod(minimum, 10**12)
@@ -116,6 +124,16 @@ def _binding(snapshot):
                 owner=snapshot["owner"], authType=snapshot["authType"])
 
 
+def same_swap_owner_observation(previous, current):
+    """Each snapshot is independently authenticated. Only its check time may advance."""
+    if "checkedAt" not in previous and "checkedAt" not in current:
+        return previous == current
+    before = previous.get("checkedAt")
+    after = current.get("checkedAt")
+    return (type(before) is int and type(after) is int and after >= before
+            and current == {**previous, "checkedAt": after})
+
+
 def _assert_scope(review, snapshot, deed):
     if (review["deedLauncherId"] != deed or review["network"] != "testnet11" or
         any(review[k] != v for k, v in _binding(snapshot).items() if k != "vaultCoinId")):
@@ -197,7 +215,7 @@ async def wallet_review(*, store, runtime, authorize, deed, operation, selection
     fingerprint = snapshot["vaultSessionFingerprint"]
     if selection is not None:
         payload, _, _, _ = await _build(runtime, snapshot, deed, operation, selection)
-        if authorize() != snapshot or time() >= selection.expires:
+        if not same_swap_owner_observation(snapshot, authorize()) or time() >= selection.expires:
             raise ValueError("Wallet session or quoted inputs changed during preparation")
         identity = store.save_buyer_wallet_review(operation, fingerprint, payload)
         return _response(payload, identity, store.execution(operation))
@@ -205,7 +223,7 @@ async def wallet_review(*, store, runtime, authorize, deed, operation, selection
         retired = store.expired_unsealed_buyer_review(operation)
         if retired is not None:
             _assert_scope(retired, snapshot, deed)
-            if authorize() != snapshot:
+            if not same_swap_owner_observation(snapshot, authorize()):
                 raise ValueError("The current wallet changed while checking the saved swap")
             raise BuyerReviewExpiredUnsigned("The saved review expired without a retained signature")
     identity, saved = store.buyer_wallet_review(operation, fingerprint)
@@ -227,11 +245,19 @@ async def wallet_review(*, store, runtime, authorize, deed, operation, selection
         return _response(saved, identity, execution)
     selection = BuyerSelection.model_validate({f.alias: saved[f.alias] for f in BuyerSelection.model_fields.values()})
     payload, receipt, candidate, verification = await _build(runtime, snapshot, deed, operation, selection)
-    if digest(payload) != identity or authorize() != snapshot or time() >= selection.expires:
-        raise ValueError("The independently reconstructed wallet review changed")
+    if digest(payload) != identity:
+        raise BuyerWalletReturnError("BUYER_SWAP_INPUTS_CHANGED",
+            "The current swap differs from the one you signed. Check the saved review before choosing a new quote.")
+    if not same_swap_owner_observation(snapshot, authorize()):
+        raise BuyerWalletReturnError("BUYER_SWAP_VAULT_CHANGED",
+            "Your vault or sign-in changed during verification. Reopen the saved review with the same wallet.")
+    if time() >= selection.expires:
+        raise BuyerWalletReturnError("BUYER_SWAP_RETURN_EXPIRED",
+            "Your quote expired during verification. Check the saved review for its final status.")
     try:
         retain_signed_deposit(store, snapshot, receipt, candidate, signed, **verification,
                               expected_operation=operation, wallet_review_hash=identity)
     except ProtocolSubmissionError as exc:
-        raise ValueError("The wallet signature or signed transaction does not satisfy this review") from exc
+        raise BuyerWalletReturnError("BUYER_SWAP_TRANSACTION_INVALID",
+            "Chia validation failed for the signed swap. Open the saved review to check its status.") from exc
     return _response(saved, identity, store.execution(operation))
