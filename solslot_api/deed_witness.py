@@ -1,10 +1,21 @@
 """Recover primary-purchase deed terms only under their chain commitment."""
+from dataclasses import dataclass
+
 from chia.types.blockchain_format.program import Program
 from chia.wallet.puzzles.singleton_top_layer_v1_1 import SINGLETON_LAUNCHER_HASH
 from chia_rs.sized_bytes import bytes32
 from solslot_puzzles.mint_publish_driver import make_smart_deed_inner
 from solslot_puzzles.property_registry_driver import canonicalise_property_id
 from solslot_puzzles.real_estate_profiles import ASSET_CLASS_CODES
+
+
+@dataclass(frozen=True)
+class DeedCustodyConfig:
+    """The signed launcher identities and pinned modules needed to verify a held deed."""
+    deed_launcher_puzzle_hash: bytes32
+    pool_launcher_id: bytes32
+    p2_pool_v2_mod_hash: bytes32
+    p2_vault_mod_hash: bytes32
 
 
 def primary_deed_inner(*, record, deed_id: bytes32, deed_struct: Program,
@@ -18,8 +29,10 @@ def primary_deed_inner(*, record, deed_id: bytes32, deed_struct: Program,
     asset_class = ASSET_CLASS_CODES.get(record.asset_class.upper())
     if asset_class is None:
         raise ValueError('mint witness has unsupported asset class')
+    plan = artifact.get('genesisPlan', artifact)
+    puzzles = plan.get('puzzleHashes', artifact.get('puzzleHashes'))
     inner = make_smart_deed_inner(deed_singleton_struct_program=deed_struct,
-        protocol_did_puzhash=bytes32.from_hexstr(artifact['puzzleHashes']['didFullPuzzleHash']),
+        protocol_did_puzhash=bytes32.from_hexstr(puzzles['didFullPuzzleHash']),
         par_value_mojos=record.par_value, asset_class=int(asset_class),
         property_id_canon=canonicalise_property_id(record.property_id),
         collection_id_canon=canonicalise_property_id(record.collection_id),share_ppm=record.share_ppm,

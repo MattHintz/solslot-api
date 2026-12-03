@@ -28,6 +28,7 @@ from chia_rs import G2Element, SpendBundle
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint64
 
+from solslot_puzzles import load_puzzle
 from solslot_puzzles.funded_redemption_v1 import (
     DirectRedemptionAcceptance,
     FundedRedemptionAllocation,
@@ -57,6 +58,7 @@ from solslot_puzzles.vault_v2_driver import (
     eip712_typed_data_for_redemption_accept,
 )
 
+from .deed_witness import DeedCustodyConfig
 from .admin_auth import AdminClaims, require_admin_jwt
 from .chia_provider import ChiaProviderError, _mempool_item_matches_bundle
 from .collection_store import CollectionStore, get_collection_store
@@ -845,9 +847,18 @@ async def _redemption_context(
         bytes32(treasury_inner.get_tree_hash()),
         uint64(treasury_coin.amount),
     )
+    genesis = artifact.get("genesisPlan", artifact)
+    pool_id = _b32(genesis.get("launcherIds", artifact.get("launcherIds", {})).get("pool"), "pool launcher ID")
     deed = await _load_vault_held_deed(
         provider=request.app.state.coinset,
-        config=type("RedemptionDeedConfig", (), {"deed_launcher_puzzle_hash": deed_launcher_hash})(),
+        config=DeedCustodyConfig(
+            deed_launcher_puzzle_hash=deed_launcher_hash,
+            pool_launcher_id=pool_id,
+            p2_pool_v2_mod_hash=load_puzzle("p2_pool_v2.clsp").get_tree_hash(),
+            p2_vault_mod_hash=load_puzzle("p2_vault.clsp").get_tree_hash(),
+        ),
+        settings=settings,
+        artifact=artifact,
         vault_launcher_id=_b32(vault_launcher_id, "vault launcher ID"),
         deed_launcher_id=_hex32(allocation.deed_launcher_id),
     )
@@ -877,10 +888,7 @@ async def _redemption_context(
         vault_owner_pubkey=owner_key,
         vault_auth_type=session.vault_record.auth_type,
         vault_members_merkle_root=one_leaf_merkle_root(owner_key),
-        pool_launcher_id=_b32(
-            artifact.get("genesisPlan", artifact).get("launcherIds", artifact.get("launcherIds", {})).get("pool"),
-            "pool launcher ID",
-        ),
+        pool_launcher_id=pool_id,
         identity_attest_root=_b32(approved.identity_attest_root, "identity root"),
         zkpassport_bridge_policy_hash=policy_hash,
         deed_coin=deed.coin,
@@ -917,10 +925,7 @@ async def _redemption_context(
                 "vault_owner_pubkey": owner_key,
                 "vault_auth_type": session.vault_record.auth_type,
                 "vault_members_merkle_root": one_leaf_merkle_root(owner_key),
-                "pool_launcher_id": _b32(
-                    artifact.get("genesisPlan", artifact).get("launcherIds", artifact.get("launcherIds", {})).get("pool"),
-                    "pool launcher ID",
-                ),
+                "pool_launcher_id": pool_id,
                 "identity_attest_root": _b32(approved.identity_attest_root, "identity root"),
                 "zkpassport_bridge_policy_hash": policy_hash,
                 "deed_coin": deed.coin,
