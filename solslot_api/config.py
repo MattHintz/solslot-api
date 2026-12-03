@@ -1046,6 +1046,16 @@ class Settings(BaseSettings):
     # allocations so a release can prepare and review proposals while the
     # customer acceptance path stays closed.
     funded_redemptions_enabled: bool = False
+    reserve_sales_enabled: bool = False
+    holder_cash_asset_id: str = ""
+    holder_cash_enabled: bool = False
+    vault_token_sends_enabled: bool = False
+    vault_token_cats: dict[str, str] = Field(default_factory=dict)
+    reserve_deed_exchange_enabled: bool = False
+    owner_funded_claims_enabled: bool = False
+    reserve_payouts_enabled: bool = False
+    holder_evm_orders_file: str = ""
+    holder_evm_orders_sha256: str = ""
     # Exact Warp wUSDC.b CAT used by governed SGT sale offers. Administrators
     # select the named rail; browsers never supply a CAT asset ID.
     sgt_wusdc_b_asset_id: Optional[str] = None
@@ -1331,6 +1341,9 @@ class Settings(BaseSettings):
     payment_omnichain_enabled: bool = False
     payment_omnichain_ingest_token: Optional[str] = None
     payment_omnichain_rpc_url: Optional[str] = None
+    ethereum_sepolia_receipt_rpc_url: Optional[str] = None
+    ethereum_sepolia_receipt_profile_path: Optional[str] = None
+    ethereum_sepolia_receipt_profile_sha256: Optional[str] = None
     payment_omnichain_preflight_evidence_path: Optional[str] = None
     payment_omnichain_evidence_path: Optional[str] = None
     payment_omnichain_test_asset_evidence_path: Optional[str] = None
@@ -1494,6 +1507,11 @@ class Settings(BaseSettings):
     # Filesystem path to the admin desk SQLite database (mint proposals,
     # property metadata).  Distinct from the vault registry path so the
     # operator can back them up independently.
+    verified_holder_gifts_enabled: bool = False
+    # Both gifts and paid resales require this full list, including the configured
+    # current purchase ledger and every separate card/ACH recovery ledger.
+    verified_holder_gift_purchase_journals: list[str] = Field(default_factory=list)
+    secondary_resale_enabled: bool = False
     admin_db_path: str = "./state/admin_desk_v2.db"
 
     # ── Chain-verifiable collection minting ──────────────────────────────
@@ -1513,6 +1531,8 @@ class Settings(BaseSettings):
     generation_launch_db_path: str = "./state/generation-launch.sqlite3"
     generation_launch_enabled: bool = False
     generation_chain_anchor_path: Optional[str] = None
+    generation_companion_pair_path: Optional[str] = None
+    generation_companion_pair_sha256: Optional[str] = None
     generation_chain_anchor_hash: Optional[str] = Field(default=None,pattern=r"^0x[0-9a-f]{64}$")
     # Public recovery-policy preimages, pinned separately and always checked
     # against the current confirmed identity custody before granting access.

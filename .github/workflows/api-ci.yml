@@ -17,7 +17,7 @@ env:
   PROTOCOL_REPOSITORY: MattHintz/solslot-protocol
   # Exact coordinated Testnet11 checkout protocol source.
   # Deployment environment pins remain separately governed.
-  PROTOCOL_REF: 9ea37807ecedf7271779051b67b0d72871bacf8b
+  PROTOCOL_REF: 0784e07ca6ad58af54bc58ef146a476d8c8cee1b
 
 jobs:
   test-plan:
@@ -117,6 +117,15 @@ jobs:
 
       - name: Test shard accounting and fail-closed workflow contract
         run: python -m unittest discover -s ci -p 'test_shards.py' -v
+
+      - name: Verify peer payments and holder Offers across the two pinned checkouts
+        env:
+          SOLSLOT_PROTOCOL_CHECKOUT: ${{ github.workspace }}/solslot-protocol
+        run: |
+          bash scripts/test_vault_tokens.sh
+          # These tests import fixtures from the protocol's tests package.
+          cd "$SOLSLOT_PROTOCOL_CHECKOUT"
+          PYTHONPATH="$PWD:$GITHUB_WORKSPACE:$PWD/integration/customer_offers" python -m pytest -q integration/customer_offers
 
       - name: Collect every API test and write four deterministic shards
         run: python ci/shards.py plan --kind pytest --count 4

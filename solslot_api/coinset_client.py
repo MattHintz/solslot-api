@@ -108,7 +108,11 @@ class CoinsetClient:
         if end_height is not None:
             body["end_height"] = end_height
         r = await self._post("/get_coin_records_by_puzzle_hash", body)
-        records = r.get("coin_records") or []
+        records = r.get("coin_records")
+        if not isinstance(records, list) or r.get("success") is False:
+            raise ValueError("Missing or invalid coin records; holdings cannot be determined")
+        if self.provider_label in ("local-full-node", "private-native-primary-reader") and r.get("success") is not True:
+            raise ValueError("The primary did not acknowledge the coin record query")
         # POP-CANON-010 defensive log: warn (don't fail) when the response is
         # large enough to suggest the caller should be using a height cursor.
         # 1000 records is well below coinset's likely server-side cap but high
@@ -176,6 +180,13 @@ class CoinsetClient:
         body = {"coin_id": _hex0x(coin_id), "height": height}
         r = await self._post("/get_puzzle_and_solution", body)
         return r.get("coin_solution")
+
+    async def has_pending_spends(self, coin_id: str) -> bool:
+        """A missing RPC field cannot establish that a reserve input is available."""
+        reply=await self._post("/get_mempool_items_by_coin_name",{"coin_name":_hex0x(coin_id)})
+        if not isinstance(reply,dict) or reply.get("success") is not True or not isinstance(reply.get("mempool_items"),list):
+            raise ValueError("Primary pending spend evidence is unavailable")
+        return bool(reply["mempool_items"])
 
     async def get_mempool_items_by_coin_name(
         self, coin_id: str

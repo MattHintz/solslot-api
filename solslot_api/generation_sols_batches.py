@@ -362,34 +362,6 @@ class GenerationSolsOrderBook:
 
 
 def parse_signed_order(encoded):
-    """Reuse legacy bounded compression before any submitted puzzle executes."""
-    import zlib
-    from chia.util.bech32m import bech32_decode,convertbits
-    from chia.wallet.util.puzzle_compression import LATEST_VERSION,zdict_for_version
-    from chia.wallet.wallet_spend_bundle import WalletSpendBundle
-    from chia.wallet.trading.offer import Offer
-    from solslot_puzzles.generation_batch_orders import MAX_ORDER_BYTES
-    if not isinstance(encoded,str) or not 16<=len(encoded)<=2_000_000:raise ValueError('SOLS_OFFER_SIZE_INVALID')
-    prefix,data=bech32_decode(encoded,max_length=2_000_000)
-    if prefix!='offer' or data is None:raise ValueError('SOLS_OFFER_ENCODING_INVALID')
-    converted=convertbits(data,5,8,False)
-    if converted is None:raise ValueError('SOLS_OFFER_PADDING_INVALID')
-    wire=bytes(converted)
-    if len(wire)<4:raise ValueError('SOLS_OFFER_ENCODING_INVALID')
-    version=int.from_bytes(wire[:2],'big');count=int.from_bytes(wire[:4],'big')
-    if version==0 and 1<count<=65:raw=wire
-    else:
-        if version>LATEST_VERSION:raise ValueError('SOLS_OFFER_COMPRESSION_UNSUPPORTED')
-        try:
-            decoder=zlib.decompressobj(zdict=zdict_for_version(version))
-            raw=decoder.decompress(wire[2:],MAX_ORDER_BYTES+1)
-        except zlib.error as exc:raise ValueError('SOLS_OFFER_COMPRESSION_INVALID') from exc
-        if len(raw)>MAX_ORDER_BYTES or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
-            raise ValueError('SOLS_OFFER_COMPRESSION_LIMIT')
-    if not 4<=len(raw)<=MAX_ORDER_BYTES or not 1<int.from_bytes(raw[:4],'big')<=65:
-        raise ValueError('SOLS_OFFER_SPEND_LIMIT')
-    bundle=WalletSpendBundle.from_bytes(raw)
-    if bytes(bundle)!=raw:raise ValueError('SOLS_OFFER_SERIALIZATION_CHANGED')
-    dummy=[spend for spend in bundle.coin_spends if spend.coin.parent_coin_info==bytes32.zeros]
-    if len(dummy)!=1 or dummy[0].coin.amount!=0:raise ValueError('SOLS_OFFER_REQUEST_CARRIER_INVALID')
-    return Offer.from_bytes(raw)
+    from solslot_puzzles.native_offer_file import read_native_offer
+    return read_native_offer(encoded)
+

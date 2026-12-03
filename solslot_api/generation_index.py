@@ -78,7 +78,10 @@ def load_generation_read_anchor(settings) -> GenerationChainAnchor:
     registry=decode_registry_inner(_program(document.registry_inner),generation=issuance.generation,
         launcher_id=coordinate('registry'),governance_id=coordinate('governance'),administrator_id=coordinate('authority'))
     governance=Governance(issuance.bindings(),coordinate('registry'),coordinate('authority'),coordinate('mint'),
-        b(document.governance_component_id),load_puzzle('generation_extension_v1.clsp').get_tree_hash())
+        b(document.governance_component_id),load_puzzle('generation_extension_v1.clsp').get_tree_hash(),
+        reserve_status=any(c.component_id==b(document.governance_component_id)
+            and c.kernel_hash==load_puzzle('generation_governance_reserve_status_v1.clsp').get_tree_hash()
+            for c in registry.components))
     states=[]
     for name,raw_inner in document.economic_inners.items():
         if name not in ('parameters','mint','pool'):raise ValueError('unsupported economic authority in frozen anchor')
@@ -108,7 +111,8 @@ def load_generation_read_anchor(settings) -> GenerationChainAnchor:
         states.append(state)
     # Every supported registered economic authority needs its original state;
     # omitting it must not make upgrades rely on a cached/coordinator state.
-    kernels={load_puzzle(n).get_tree_hash() for n in ('generation_parameters_v1.clsp','generation_statutes_v1.clsp','generation_mint_v1.clsp','generation_pool_v1.clsp','generation_pool_v2.clsp')}
+    kernels={load_puzzle(n).get_tree_hash() for n in ('generation_parameters_v1.clsp','generation_statutes_v1.clsp','generation_mint_v1.clsp','generation_pool_v1.clsp','generation_pool_v2.clsp',
+        'generation_pool_available_cash_v4.clsp','generation_pool_reserve_sale_v5.clsp')}
     if {c.component_id for c in registry.components if c.kernel_hash in kernels}!={s.component_id for s in states}:
         raise ValueError('frozen economic component evidence is incomplete')
     administrator=None

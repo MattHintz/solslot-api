@@ -14,7 +14,7 @@ from .generation_coin_evidence import read_confirmed_coin
 from .generation_customer_context import current_customer_launch_bindings
 from .generation_customer_portfolio import PrimarySingletonReader, _unspent, h
 from .generation_customer_vault import resolve_native_identity_vault
-from .generation_deed_swap import current_collections, prepare_native_deposit
+from .generation_deed_swap import current_collections, prepare_native_deposit, reserve_kernel_version
 from .generation_registry_evidence import _spend
 from .sols_market import _singleton_tip
 
@@ -27,7 +27,7 @@ async def _parent(provider, record):
     return _spend(await provider.get_puzzle_and_solution_primary(h(parent_id),parent.spent_height),parent.coin)
 
 
-async def read_native_deposit(runtime, snapshot, deed_id, *, clock=time.time, quote_expires_at=None):
+async def read_native_deposit(runtime, snapshot, deed_id, *, clock=time.time, quote_expires_at=None, payout_mode=None):
     now = int(clock())
     if snapshot['network'] != 'testnet11' or not snapshot['vault']['identityVerified']:
         raise ValueError('A verified Testnet11 vault is required for a swap')
@@ -41,6 +41,8 @@ async def read_native_deposit(runtime, snapshot, deed_id, *, clock=time.time, qu
     mint, = (c for c in evidence.economic_components.values() if isinstance(c.state,GenerationMint))
     statutes, = (c for c in evidence.economic_components.values() if isinstance(c.state,GenerationStatutes))
     pool, = (c.state for c in evidence.economic_components.values() if isinstance(c.state,GenerationPool))
+    if payout_mode is not None and pool.config().pool_puzzle_version != 7:
+        raise ValueError('The customer wallet cannot yet review this pool version for transferable payouts')
     active = {r.collection_id:r for r in current_collections(statutes) if r.status==1 and r.valid_after<=now<r.valid_until}
     selections = []
     for t in mint.transitions:
@@ -62,7 +64,7 @@ async def read_native_deposit(runtime, snapshot, deed_id, *, clock=time.time, qu
                          current.coin,await _parent(provider,current)).validate()
     config=pool.config()
     reserve=reserve_inner(generation=pool.generation,registry_id=pool.registry_id,pool_id=pool.launcher_id,
-        component_id=pool.component_id,pool_kernel_version=2 if config.pool_puzzle_version==7 else 1)
+        component_id=pool.component_id,pool_kernel_version=reserve_kernel_version(config.pool_puzzle_version))
     reserve_ph=construct_cat_puzzle(CAT_MOD,config.permanent_rules.sols_tail_hash,reserve).get_tree_hash()
     # Only lineage-authenticated CAT children can be real reserves. Third parties
     # can send unrelated XCH dust to this puzzle hash on the public network.
@@ -80,6 +82,7 @@ async def read_native_deposit(runtime, snapshot, deed_id, *, clock=time.time, qu
     rc,parent=matched[0]
     receipt,candidate=prepare_native_deposit(evidence=evidence,vault=vault,held=held,mint_history=mint,
         edition=edition,mint_row=idx,reserve_coin=rc.coin,reserve_parent=parent,now=now,
+        **({"payout_mode":payout_mode} if payout_mode is not None else {}),
         expires=quote_expires_at if quote_expires_at is not None else min(now+600,active[edition.collection].valid_until))
     for checked in (current,rc):
         identity=checked.coin.name()

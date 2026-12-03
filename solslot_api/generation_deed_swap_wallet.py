@@ -7,7 +7,7 @@ from chia.types.blockchain_format.program import Program
 from chia.types.coin_spend import make_spend
 from chia_rs import CoinSpend, G1Element, G2Element, SpendBundle, get_conditions_from_spendbundle
 from chia_rs.sized_bytes import bytes32
-from pydantic import Field, StrictInt, model_validator
+from pydantic import field_validator, Field, StrictInt, model_validator
 from solslot_puzzles.generation_transactions import MAX_NATIVE_COST
 from solslot_puzzles.vault_driver import compact_signature_from_evm
 from solslot_puzzles.vault_v2_driver import eip712_typed_data_for_sols_swap
@@ -47,12 +47,20 @@ class BuyerDepositFeeTooLow(ValueError):
 
 
 class BuyerSelection(Model):
+    payout_mode: Literal["transferable_v1"] | None = Field(default=None, alias="payoutMode")
     fee_coin_id: Hash = Field(alias="feeCoinId")
     fee_public_key: str = Field(alias="feePublicKey", pattern=r"^0x[0-9a-f]{96}$")
     key_kind: Literal["raw", "synthetic"] = Field(alias="publicKeyKind")
     fee: str = Field(alias="feeMojos", pattern=r"^[1-9][0-9]{0,19}$")
     cap: str = Field(alias="feeCapMojos", pattern=r"^[1-9][0-9]{0,19}$")
     expires: StrictInt = Field(alias="expiresAt", gt=0, lt=2**63)
+
+    @field_validator("payout_mode", mode="before")
+    @classmethod
+    def explicit_payout_mode(cls, value):
+        if value is None:
+            raise ValueError("Omit payoutMode for the original custody, or select transferable_v1")
+        return value
 
 
 class WalletReturn(Model):
@@ -154,8 +162,11 @@ async def _build(runtime, snapshot, deed, operation, selection):
     height, _, _, peak_time = primary_admission_state(quote)
     if peak_time >= selection.expires:
         raise ValueError("The primary has reached the exchange deadline")
+    mode = selection.payout_mode
+    if mode is not None and (snapshot.get('allowTransferablePayout') is not True or snapshot['authType']!='chia_bls'):
+        raise ValueError('This vault does not support the selected payout')
     receipt, candidate = await read_native_deposit(runtime, snapshot, bytes32.from_hexstr(deed),
-                                                  quote_expires_at=selection.expires)
+        quote_expires_at=selection.expires, **({'payout_mode':mode} if mode is not None else {}))
     held = candidate.coin_spends[candidate.spend_roles.index("held_deed")].coin
     if (hx(held.name()) != snapshot["authorizedDeedCoin"] or selection.expires > snapshot["exchangeEnds"]
             or hx(receipt.operation_hash) != operation or selection.expires != receipt.quote_expires_at):
@@ -188,12 +199,14 @@ async def _build(runtime, snapshot, deed, operation, selection):
     change = int(record.coin.amount) - int(selection.fee) - candidate.required_backing_mojos
     if change < 0:
         raise ValueError("The payer coin cannot cover the fee and issuance backing")
-    payload = dict(_binding(snapshot), **selection.model_dump(by_alias=True), operationHash=operation,
+    payload = dict(_binding(snapshot), **selection.model_dump(by_alias=True,exclude_none=True), operationHash=operation,
                    deedLauncherId=deed, feeCoinPuzzleHash=hx(record.coin.puzzle_hash),
                    feeCoinAmountMojos=str(record.coin.amount), changeMojos=str(change),
                    changePuzzleHash=hx(record.coin.puzzle_hash), backingMojos=str(candidate.required_backing_mojos),
                    payoutSolsMojos=str(receipt.deed_to_sols_quote.seller_sols_mojos),
                    evidence=_unsigned_protocol_evidence_json(candidate, "testnet11"), feeSpend=public_spend(funding))
+    if mode is not None:
+        payload.update(transferable_payout_fields(receipt,candidate))
     if snapshot["authType"] == "evm":
         vault = candidate.coin_spends[candidate.spend_roles.index("vault")]
         payload["vaultTypedData"] = _evm_typed_data(receipt, vault)
@@ -203,6 +216,12 @@ async def _build(runtime, snapshot, deed, operation, selection):
     verification = dict(registry=proof, payer_coin=record.coin, public_key=key, key_kind=selection.key_kind,
                         fee_mojos=int(selection.fee), fee_cap_mojos=int(selection.cap), height=height, peak_time=peak_time)
     return payload, receipt, candidate, verification
+
+
+def transferable_payout_fields(receipt,candidate):
+    from solslot_puzzles.vault_token_swap_payout_v1 import MODE,payout_from_settlement
+    asset,_=payout_from_settlement(receipt,candidate)
+    return dict(payoutMode=MODE,payoutInnerPuzzleHash=hx(receipt.counterparty_puzzle_hash),payoutAssetId=hx(asset))
 
 
 def _response(review, identity, execution):
@@ -243,7 +262,7 @@ async def wallet_review(*, store, runtime, authorize, deed, operation, selection
                 sorted(map(bytes, signed.coin_spends)) != sorted(map(bytes, stored.coin_spends))):
             raise ValueError("Wallet returned a different signed transaction")
         return _response(saved, identity, execution)
-    selection = BuyerSelection.model_validate({f.alias: saved[f.alias] for f in BuyerSelection.model_fields.values()})
+    selection = BuyerSelection.model_validate({f.alias: saved[f.alias] for f in BuyerSelection.model_fields.values() if f.alias in saved})
     payload, receipt, candidate, verification = await _build(runtime, snapshot, deed, operation, selection)
     if digest(payload) != identity:
         raise BuyerWalletReturnError("BUYER_SWAP_INPUTS_CHANGED",

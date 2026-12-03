@@ -2,21 +2,22 @@
 import asyncio
 import sqlite3
 import time
-from typing import Literal
-from pydantic import Field
+from typing import Annotated, Literal
+from pydantic import Field, field_validator
 from .generation_execution import Hash, Model
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from .config import Settings, get_settings
 from .credential_auth import verify_vault_session, vault_session_fingerprint
-from .generation_customer_routes import Identity, _runtime
+from .generation_customer_routes import CurrentGeneration, Identity, _origin, _runtime
 from .generation_deed_swap_scope import require_exchange_scope
 from .generation_deed_swap_wallet import (
     BuyerDepositFeeTooLow, BuyerReviewExpiredUnsigned, BuyerSelection, BuyerWalletReturnError, WalletReturn,
-    same_swap_owner_observation, wallet_review,
+    same_swap_owner_observation, wallet_review, transferable_payout_fields,
 )
 from .generation_sponsored_deed_swap import SponsorReviewRequest, SponsorReturn, sponsor_policy, sponsored_wallet_review
 from .generation_customer_portfolio import read_current_portfolio, h
+from .generation_companion_pair import read_companion_pair
 from .generation_public_catalog import confirmed_catalog_entry
 from .collection_endpoints import get_collection_store
 from .collection_store import CollectionStoreError
@@ -39,13 +40,131 @@ async def _owner_context(launcher: Identity, request: Request, settings: Setting
             'message': 'Your vault is saved. Current holdings could not be checked.'}) from exc
 
 
+async def _account_owner_context(launcher: Identity, request: Request, settings: Settings = Depends(get_settings)):
+    # Only account reads / owner-funded fungible sends may read alternate programs.
+    from .chia_provider import ChiaProviderError
+    from .vault_token_custody import account_snapshot
+    owner=verify_vault_session(settings,request,launcher)
+    rt=_runtime(request,settings)
+    try:
+        return rt, await account_snapshot(rt, launcher, owner)
+    except PermissionError as exc:
+        raise HTTPException(403,detail={"code":"CURRENT_PORTFOLIO_OWNER_CHANGED"},headers={"Cache-Control":"private, no-store"}) from exc
+    except (TimeoutError,ValueError,KeyError,OSError,sqlite3.Error,ChiaProviderError) as exc:
+        raise HTTPException(503,detail={"code":"CURRENT_PORTFOLIO_UNAVAILABLE","message":"Your vault is saved. Current holdings could not be checked."},headers={"Cache-Control":"private, no-store"}) from exc
+
+
 async def _portfolio_settings(context=Depends(_owner_context), settings: Settings = Depends(get_settings)):
     return settings
 
 
+class BeginBasePair(CurrentGeneration):
+    review_hash: Hash = Field(alias="reviewHash")
+
+
+def base_pair_service(request, settings):
+    from .generation_base_pair_reservation import BasePairReservation
+
+    svc = getattr(request.app.state, "generation_base_pair_reservation", None)
+    if not isinstance(svc, BasePairReservation) or svc.settings is not settings:
+        raise HTTPException(
+            503,
+            detail={"code": "BASE_SEPOLIA_CHECKOUT_CLOSED"},
+            headers={"Cache-Control": "private, no-store"},
+        )
+    return svc
+
+
+@router.get("/{launcher}/base-sepolia/eastmoreland/edition")
+async def read_private_base_edition(
+    launcher: Identity,
+    request: Request,
+    response: Response,
+    context=Depends(_owner_context),
+    settings: Settings = Depends(_portfolio_settings),
+):
+    _, snapshot = context
+    response.headers["Cache-Control"] = "private, no-store"
+    service = base_pair_service(request, settings)
+    try:
+        return await service.edition(snapshot)
+    except (KeyError, ValueError, TypeError, OSError, sqlite3.Error):
+        raise HTTPException(
+            409,
+            "The private companion edition could not be verified.",
+            headers={"Cache-Control": "private, no-store"},
+        ) from None
+
+
+@router.get("/{launcher}/base-sepolia/eastmoreland/reservation")
+async def read_base_pair_reservation(
+    launcher: Identity,
+    request: Request,
+    response: Response,
+    context=Depends(_owner_context),
+    settings: Settings = Depends(_portfolio_settings),
+):
+    _, snapshot = context
+    response.headers["Cache-Control"] = "private, no-store"
+    service = base_pair_service(request, settings)
+    try:
+        return await service.status(snapshot)
+    except (KeyError, ValueError, TypeError, OSError, sqlite3.Error):
+        raise HTTPException(
+            409,
+            "The original Base reservation could not be verified.",
+            headers={"Cache-Control": "private, no-store"},
+        ) from None
+
+
+@router.post("/{launcher}/base-sepolia/eastmoreland/reservation")
+async def begin_base_pair_reservation(
+    launcher: Identity,
+    body: BeginBasePair,
+    request: Request,
+    response: Response,
+    context=Depends(_owner_context),
+    settings: Settings = Depends(_portfolio_settings),
+):
+    _origin(request, settings)
+    if body.generation_id != settings.deployment_generation_id:
+        raise HTTPException(409, "Checkout generation changed.")
+    _, snapshot = context
+    response.headers["Cache-Control"] = "private, no-store"
+    service = base_pair_service(request, settings)
+    try:
+        return await service.begin(snapshot, body.review_hash)
+    except (KeyError, ValueError, TypeError, OSError, sqlite3.Error):
+        raise HTTPException(
+            409,
+            "Recover the saved Base reservation before retrying.",
+            headers={"Cache-Control": "private, no-store"},
+        ) from None
+
+
+@router.get('/{launcher}/base-sepolia/eastmoreland/inventory-review')
+async def base_pair_inventory(launcher: Identity, response: Response,
+        context=Depends(_owner_context), settings: Settings = Depends(_portfolio_settings)):
+    from .generation_companion_base_inventory import PairUnavailable, check_base_pair
+    runtime, snapshot = context
+    private = {'Cache-Control': 'private, no-store'}
+    response.headers.update(private)
+    try:
+        result = await check_base_pair(settings, snapshot, runtime.provider)
+        current = runtime.current_vault_snapshot(launcher)
+        if (current['owner'].lower() != snapshot['owner'].lower() or current['authType'] != snapshot['authType']
+                or current['vault'] != snapshot['vault']):
+            raise ValueError('The receiving vault changed while checking inventory.')
+        return result
+    except PairUnavailable:
+        raise HTTPException(404, 'This Base Sepolia pair is unavailable for this vault.', headers=private) from None
+    except (ValueError, KeyError, TypeError, OSError):
+        raise HTTPException(503, 'The Base Sepolia inventory could not be verified.', headers=private) from None
+
+
 @router.get('/{launcher}/journey')
 async def current_portfolio(launcher: Identity, request: Request, response: Response,
-        context=Depends(_owner_context), settings: Settings = Depends(_portfolio_settings),
+        context=Depends(_account_owner_context), settings: Settings = Depends(get_settings),
         collections=Depends(get_collection_store)):
     response.headers['Cache-Control'] = 'no-store'
     runtime, snapshot = context
@@ -70,15 +189,30 @@ async def current_portfolio(launcher: Identity, request: Request, response: Resp
 
     try:
         async with asyncio.timeout(15):
+            companion = await read_companion_pair(settings, snapshot, runtime.provider)
             result = await read_current_portfolio(snapshot=snapshot, evidence=evidence,
                 sgt_bindings=index.anchor.issuance.bindings(), provider=runtime.provider,
-                metadata_for_edition=metadata)
+                metadata_for_edition=metadata, companion=companion)
         # Long reads cannot outlive native authority freshness or a wallet's
         # observed custody. This getter never refreshes a session or signs.
-        latest = runtime.current_vault_snapshot(launcher)
+        _,latest=await _account_owner_context(launcher,request,settings)
         if (latest['vault'] != snapshot['vault'] or latest['owner'] != snapshot['owner']
                 or latest['generationId'] != snapshot['generationId']):
             raise ValueError('portfolio owner or native custody changed during read')
+        if getattr(settings,'reserve_deed_exchange_enabled',False) and settings.alpha_writes_enabled and snapshot['authType']=='chia_bls':
+            from .reserve_exchange_routes import get_exchange
+            from .launch_gates import require_operation_gate
+            from .chia_provider import ChiaProviderError
+            try:
+                require_operation_gate(settings,'purchases')
+                async with asyncio.timeout(8):
+                    desk=get_exchange(request,settings,runtime)
+                    status=await desk.status(snapshot) if desk else None
+                if status and status['available']:
+                    result['capabilities']['solsToDeed']={'available':True,'state':'AVAILABLE',
+                        'reason':'A reserve deed is available for a verified SOLS exchange.','path':'/my-solslot#reserve-exchange'}
+            except (HTTPException,ValueError,KeyError,TypeError,OSError,RuntimeError,TimeoutError,sqlite3.Error,ChiaProviderError):
+                pass
         return result
     except (ValueError, KeyError, TypeError, OSError, RuntimeError, TimeoutError,
             sqlite3.Error, CollectionStoreError) as exc:
@@ -87,10 +221,26 @@ async def current_portfolio(launcher: Identity, request: Request, response: Resp
             headers={'Cache-Control': 'no-store', 'Retry-After': '30'}) from exc
 
 
+def _transferable_payout_available(runtime, snapshot, permit):
+    # Advertise the opt-in only for the actual pool understood by this browser.
+    # Native reconstruction checks the registered pool, exact tail, stamp,
+    # singleton tip and wallet's membership again before any signing payload.
+    if not permit.allow_transferable_payout or snapshot['authType'] != 'chia_bls':
+        return False
+    from solslot_puzzles.generation_pool import GenerationPool
+    try:
+        pool, = (c.state for c in runtime.index.evidence.economic_components.values()
+                 if isinstance(c.state, GenerationPool))
+        return pool.config().pool_puzzle_version == 7
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
 @router.get('/{launcher}/deed-swaps/{deed}/preview')
 async def preview_deed_swap(launcher: Identity, deed: Identity, response: Response, request: Request,
                             context=Depends(_owner_context), settings: Settings=Depends(get_settings),
-                            expires: int | None = Query(default=None, alias="expiresAt", gt=0)):
+                            expires: int | None = Query(default=None, alias="expiresAt", gt=0),
+                            payout_mode: Annotated[Literal["transferable_v1"] | None, Query(alias="payoutMode")] = None):
     from chia_rs.sized_bytes import bytes32
     from .generation_deed_swap_reader import read_native_deposit
     from .sols_swaps import _unsigned_protocol_evidence_json
@@ -102,6 +252,10 @@ async def preview_deed_swap(launcher: Identity, deed: Identity, response: Respon
     try:
         async with asyncio.timeout(25):
             options = {} if expires is None else {"quote_expires_at": expires}
+            if payout_mode is not None:
+                if not _transferable_payout_available(runtime, snapshot, permit):
+                    raise ValueError('Transferable payout unavailable on this vault')
+                options['payout_mode']=payout_mode
             # Keep a new owner review within the host's window as well as the on-chain valuation.
             if permit.ends - int(time.time()) < 600 and expires is None:
                 options["quote_expires_at"] = permit.ends
@@ -129,7 +283,10 @@ async def preview_deed_swap(launcher: Identity, deed: Identity, response: Respon
                 sponsor = dict(sponsoredWalletReady=True,sponsorPolicy=result)
             except (ValueError, RuntimeError):
                 sponsor = dict(sponsoredWalletReady=False)
-        return {**sponsor, 'buyerWalletReady': ready, 'network': 'testnet11', 'generationId': snapshot['generationId'], 'vaultLauncherId': launcher,
+        extra = transferable_payout_fields(receipt,candidate) if payout_mode is not None else {}
+        if _transferable_payout_available(runtime, snapshot, permit):
+            extra['transferablePayoutAvailable']=True
+        return {**extra, **sponsor, 'buyerWalletReady': ready, 'network': 'testnet11', 'generationId': snapshot['generationId'], 'vaultLauncherId': launcher,
                 'deedLauncherId': deed, 'operationHash': h(receipt.operation_hash), 'expiresAt': receipt.quote_expires_at,
                 'payoutSolsMojos': str(receipt.deed_to_sols_quote.seller_sols_mojos),
                 'backingMojos': str(candidate.required_backing_mojos), 'state': 'PREVIEW',
@@ -156,7 +313,7 @@ def _current_swap_owner(launcher, deed, request, runtime, settings, *, writing):
         raise HTTPException(403, detail={"code": "CURRENT_PORTFOLIO_OWNER_CHANGED"})
     return dict(snapshot, vaultSessionFingerprint=vault_session_fingerprint(session.session_id),
                 authorizedDeedCoin=permit.custody_coin, exchangeEnds=permit.ends,
-                sponsorGrantHash=_sponsor_grant_hash(permit))
+                sponsorGrantHash=_sponsor_grant_hash(permit),**({"allowTransferablePayout":True} if permit.allow_transferable_payout else {}))
 
 
 async def _buyer_operation(launcher, deed, operation, request, context, settings, *, submit):
@@ -277,10 +434,18 @@ async def seal_returned_buyer_wallet_review(
     return await _buyer_wallet(launcher, deed, operation, request, response, context, settings, returned=body)
 
 class DepositFeeKeys(Model):
+    payout_mode: Literal["transferable_v1"] | None = Field(default=None, alias="payoutMode")
     operation: Hash = Field(alias="operationHash")
     expires_at: int = Field(alias="expiresAt", strict=True, gt=0)
     public_keys: list[str] = Field(alias="publicKeys", min_length=1, max_length=32)
     key_kind: Literal["raw", "synthetic"] = Field(alias="publicKeyKind")
+
+    @field_validator("payout_mode", mode="before")
+    @classmethod
+    def explicit_payout_mode(cls, value):
+        if value is None:
+            raise ValueError("Omit payoutMode for the original custody, or select transferable_v1")
+        return value
 
 
 async def _sponsor_review(launcher, deed, operation, request, response, context, settings, *, review=None, returned=None):
@@ -355,7 +520,10 @@ async def current_deposit_fee_coins(
     try:
         if (await provider.get_network_info_primary()).get("network_name") != "testnet11":
             raise ValueError("Wrong fee network")
-        receipt, candidate = await read_native_deposit(runtime, owner, bytes32.from_hexstr(deed), quote_expires_at=body.expires_at)
+        if body.payout_mode is not None and owner.get('allowTransferablePayout') is not True:
+            raise ValueError('Unsupported selected payout')
+        receipt, candidate = await read_native_deposit(runtime, owner, bytes32.from_hexstr(deed),
+            quote_expires_at=body.expires_at,**({'payout_mode':body.payout_mode} if body.payout_mode is not None else {}))
         permit = require_exchange_scope(settings, request, launcher, deed, new=True)
         permit.check_candidate(candidate)
         if body.expires_at > permit.ends:

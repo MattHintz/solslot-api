@@ -54,6 +54,10 @@ class CustomerLaunchConsent:
     expires_at: int
 
     def validate(self):
+        # Holder reads and peer actions can recognize additional native programs.
+        # A read capability cannot authorize original-generation registration.
+        if type(self.bindings) is not CustomerLaunchBindings:
+            raise ValueError('fresh registration requires original creation bindings')
         self.bindings.validate()
         if (any(not isinstance(v, bytes32) or v == bytes32.zeros for v in
                 (self.nonce, self.funding_coin_id, self.vault_launcher_id))

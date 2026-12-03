@@ -22,8 +22,12 @@ from .chia_snapshot import PrimaryReadSnapshot
 
 
 def native_messages(claim,transition,terms,roster):
+    return reservation_messages(claim,transition,terms,roster,inventory_version=4)
+
+
+def reservation_messages(claim,transition,terms,roster,*,inventory_version):
     if (tuple(terms.validator_pubkeys)!=tuple(roster) or len(roster)!=3 or len(set(roster))!=3
-            or terms.inventory_version!=4 or terms.network!='testnet11'
+            or terms.inventory_version!=inventory_version or terms.network!='testnet11'
             or transition.spend.coin.name()!=bytes32.from_hexstr(claim.available_coin_id)):
         raise ValueError('CURRENT_RESERVATION_MINTED_ROSTER_CHANGED')
     reveal=Program.from_bytes(bytes(transition.spend.puzzle_reveal))
