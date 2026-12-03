@@ -120,6 +120,17 @@ async def _require_admission(provider, execution, bundle, expires_at):
         raise ValueError("The signed fee does not satisfy current primary admission")
 
 
+async def _deposit_confirmation(provider, bundle, output, observed_height, *, buyer_funded, read_only):
+    height = await execution_confirmation_height(provider, bundle, output, concurrent_inputs=buyer_funded)
+    if height is None and read_only and buyer_funded:
+        # A moving peak or incomplete observation can be checked again without resubmission.
+        # RuntimeError is mapped to a temporary status response by the owner-bound GET.
+        raise RuntimeError("The primary node is still verifying this signed swap")
+    if height is None or observed_height != height:
+        raise ValueError("The pool successor and all nine inputs require stable confirmation")
+    return height
+
+
 async def recover_buyer_deposit(*, store, provider, authorize, launcher, deed, operation, send):
     """Observe before retry. Only the exact durable bytes may be sent by this owner."""
     record = store.get(operation)
@@ -178,9 +189,10 @@ async def recover_buyer_deposit(*, store, provider, authorize, launcher, deed, o
             required_spend_bundle_id=txid, timeout_seconds=10, poll_seconds=1,
         )
     if seen["status"] == "CONFIRMED":
-        height = await execution_confirmation_height(provider, bundle, record.expected_pool_output_coin_id)
-        if height is None or seen.get("confirmed_height") != height:
-            raise ValueError("The pool successor and all nine inputs require stable confirmation")
+        await _deposit_confirmation(
+            provider, bundle, record.expected_pool_output_coin_id, seen.get("confirmed_height"),
+            buyer_funded=funding_fields == ["buyerFunding"], read_only=not send,
+        )
         check_owner()
         store.mark_confirmed(operation)
     elif seen["status"] == "MEMPOOL":
