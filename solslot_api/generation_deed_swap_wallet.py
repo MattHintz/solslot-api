@@ -27,6 +27,10 @@ from .sols_swap_funding import digest, public_spend
 from .sols_swaps import _unsigned_protocol_evidence_json
 
 
+class BuyerReviewExpiredUnsigned(ValueError):
+    """Only the authenticated holder may obtain this terminal disposition."""
+
+
 class BuyerDepositFeeTooLow(ValueError):
     def __init__(self, minimum):
         whole, remainder = divmod(minimum, 10**12)
@@ -197,6 +201,13 @@ async def wallet_review(*, store, runtime, authorize, deed, operation, selection
             raise ValueError("Wallet session or quoted inputs changed during preparation")
         identity = store.save_buyer_wallet_review(operation, fingerprint, payload)
         return _response(payload, identity, store.execution(operation))
+    if returned is None:
+        retired = store.expired_unsealed_buyer_review(operation)
+        if retired is not None:
+            _assert_scope(retired, snapshot, deed)
+            if authorize() != snapshot:
+                raise ValueError("The current wallet changed while checking the saved swap")
+            raise BuyerReviewExpiredUnsigned("The saved review expired without a retained signature")
     identity, saved = store.buyer_wallet_review(operation, fingerprint)
     _assert_scope(saved, snapshot, deed)
     execution = store.execution(operation)

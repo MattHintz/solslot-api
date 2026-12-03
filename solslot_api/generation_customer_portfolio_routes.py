@@ -11,7 +11,7 @@ from .config import Settings, get_settings
 from .credential_auth import verify_vault_session, vault_session_fingerprint
 from .generation_customer_routes import Identity, _runtime
 from .generation_deed_swap_scope import require_exchange_scope
-from .generation_deed_swap_wallet import BuyerDepositFeeTooLow, BuyerSelection, WalletReturn, wallet_review
+from .generation_deed_swap_wallet import BuyerDepositFeeTooLow, BuyerReviewExpiredUnsigned, BuyerSelection, WalletReturn, wallet_review
 from .generation_sponsored_deed_swap import SponsorReviewRequest, SponsorReturn, sponsor_policy, sponsored_wallet_review
 from .generation_customer_portfolio import read_current_portfolio, h
 from .generation_public_catalog import confirmed_catalog_entry
@@ -233,6 +233,9 @@ async def _buyer_wallet(launcher, deed, operation, request, response, context, s
     try:
         return await wallet_review(store=store, runtime=runtime, authorize=authorize, deed=deed,
                                    operation=operation, selection=selection, returned=returned)
+    except BuyerReviewExpiredUnsigned as exc:
+        raise HTTPException(409, detail={"code": "BUYER_SWAP_EXPIRED_UNSIGNED"},
+                            headers={"Cache-Control": "no-store"}) from exc
     except BuyerDepositFeeTooLow as exc:
         raise HTTPException(409, detail={"code": "BUYER_SWAP_FEE_TOO_LOW", "message": str(exc)},
                             headers={"Cache-Control": "no-store"}) from exc
