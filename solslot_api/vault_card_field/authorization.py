@@ -1,0 +1,83 @@
+"""Immutable public terms for the separately funded December 2 Testnet checkout."""
+import hashlib
+import json
+import os
+import stat
+from pathlib import Path
+
+from chia_rs import Coin
+from chia_rs.sized_bytes import bytes32
+
+from ..vault_card_native import EASTMORELAND_INDEPENDENT_CARD_RELEASE as RELEASE
+from .intake_window import IntakeWindow
+
+PURCHASE = '0x143af06c9c93cd6ee6d049e58d396755a1ae3f718d6e2280ef0191080feac168'
+BATCH = '0x429de886e26fa079bde6a1e7f26397568549a45a3215d6bb9643e3307b224820'
+VAULT = '0xee7fc9daeb6b72a140439557ca1bf3cdfa4d946bad3f7afe050ede41a9e26eca'
+COLLECTION = '0x2186273445db018251c1d046f09f48f9a1d978aa373bac4bea126ebe5fd98653'
+GENERATION = '0x2219d1e2dba64ceb4df84e70ce14b6b2d8d94b0e99350664dd3371c2f3234d57'
+COMPANY_CHANGE = '0xcaddd30473dcfd4dc709cf8f10658bd09d7ce282c5c374c674adf4e603a0cae2'
+TREASURY = '0x985f94630074ea217d92a3bbe39813e9d7a1757405773a345b449b699150d8e0'
+FEE_PER_STAGE = 343089406
+MAX_NATIVE = 5 * FEE_PER_STAGE + 2
+ACCESS_FROM = 1796252400
+INTAKE_FROM = 1796259600
+LATEST_START = 1796263200
+LAST_ADMISSION = 1796264100
+PAYMENT_END = 1796266800
+NATIVE_END = 1796281200
+ACCESS_END = 1796288400
+ROLES = ('reservation', 'receipt_parent', 'receipt_fee', 'delivery_fee', 'return_0', 'return_1')
+
+
+def funding_coins():
+    parent, puzzle = (bytes32.from_hexstr(value) for value in (COMPANY_CHANGE, TREASURY))
+    return {role: Coin(parent, puzzle, FEE_PER_STAGE + 3 + index)
+            for index, role in enumerate(ROLES)}
+
+
+def build_primary(provider, fee_cap, settings, limit):
+    from .isolated_funding import IsolatedPrimary
+    from ..vault_card_runtime import EASTMORELAND_DECEMBER_2_FEE_INPUTS
+    if (settings.network != 'testnet11' or settings.stripe_mode != 'test'
+            or settings.vault_card_fee_puzzle_hash != TREASURY or fee_cap != FEE_PER_STAGE):
+        raise ValueError('Unexpected fee wallet or policy for this private field order')
+    document = {'network': 'testnet11', 'purchase': PURCHASE, 'release': RELEASE, 'puzzle': TREASURY,
+                'stageCap': FEE_PER_STAGE, 'totalCap': MAX_NATIVE,
+                'coins': [coin.to_json_dict() for coin in funding_coins().values()]}
+    raw = json.dumps(document, separators=(',', ':'), sort_keys=True).encode()
+    return IsolatedPrimary(provider, raw, reviewed_digest=hashlib.sha256(raw).hexdigest(),
+                           purchase=PURCHASE, release=RELEASE,
+                           bank_roots={bytes32.fromhex(value) for value in EASTMORELAND_DECEMBER_2_FEE_INPUTS},
+                           fee_limit=FEE_PER_STAGE, external_advice_limit=limit)
+
+
+def read_private(path, max_bytes):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as handle:
+        info = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.geteuid())
+                or info.st_mode & 0o077 or not 0 < info.st_size <= max_bytes):
+            raise ValueError('Private field service identity is unavailable')
+        return handle.read(max_bytes + 1)
+
+
+def field_intake(settings):
+    path = settings.vault_card_field_intake_db
+    if not path or not Path(path).is_absolute():
+        raise ValueError('Isolated buyer window journal unavailable')
+    return IntakeWindow(path, PURCHASE, INTAKE_FROM, LATEST_START, LAST_ADMISSION)
+
+
+def buyer_deadline(settings, purchase):
+    from .journal_read import connection
+    from contextlib import closing
+    if purchase != PURCHASE:
+        raise ValueError('Unexpected field purchase')
+    with closing(connection(settings.vault_card_field_intake_db)) as db:
+        row = db.execute('SELECT started FROM buyer_window WHERE purchase=?', (purchase,)).fetchone()
+    if row is None:
+        return None
+    started, = row
+    if type(started) is not int or not INTAKE_FROM <= started <= LATEST_START:
+        raise ValueError('Invalid original buyer window')
+    return min(started + 900, LAST_ADMISSION)

@@ -34,7 +34,9 @@ def session_params(order,origin,now):
     u=urlsplit(origin)
     if (u.scheme!="https" or not u.hostname or u.username or u.password or origin!="https://"+u.netloc or len(",".join(order.deed_launcher_ids))>500):
         raise ValueError("Invalid card checkout origin or order")
-    ref=origin+"/checkout/card-return?"+urlencode(dict(vault=order.vault_launcher_id,collection=order.collection_id,purchase=order.purchase_id))
+    from .vault_card_field import authorization as field
+    page = "/checkout/eastmoreland-test-card" if getattr(order, "release_id", None) == field.RELEASE else "/checkout/card-return"
+    ref=origin+page+"?"+urlencode(dict(vault=order.vault_launcher_id,collection=order.collection_id,purchase=order.purchase_id))
     if getattr(order, 'payment_expires_at', None) is not None and now >= card_intake_deadline(order.expires_at, order.payment_expires_at):
         raise ValueError("Card intake is closed")
     expiry=min(now+86400,getattr(order,'payment_expires_at',None) or order.expires_at-120)
@@ -156,6 +158,11 @@ class VaultCardProvider:
         end = getattr(order, "payment_expires_at", None)
         if end is not None and (time.time() >= card_intake_deadline(order.expires_at, end) or params.get("expires_at") != str(end)):
             raise ValueError("Original card Session cannot be created after intake closes")
+        from .vault_card_field import authorization as field
+        if getattr(order, 'release_id', None) == field.RELEASE:
+            deadline = field.buyer_deadline(self.settings, order.purchase_id)
+            if deadline is None or not field.INTAKE_FROM <= time.time() < deadline:
+                raise ValueError("The original buyer window is closed")
         return await self._api("POST","/v1/checkout/sessions",data=params,key=self._key(order,"checkout"))
     async def refund_payment(self,order,payment_intent_id,*,bank_charge_id=None):
         if order.payment_intent_id!=payment_intent_id or self.settings.stripe_account_id!=order.account_id or self.settings.stripe_mode!=order.mode:
@@ -216,7 +223,11 @@ class VaultCardProvider:
         dispatch=store.dispatch(order.purchase_id)
         if not dispatch or not dispatch['first_dispatch']<=now<dispatch['first_dispatch']+23*3600:
             raise ValueError("Previous dispatch requires manual reconciliation")
-        if getattr(order,"payment_expires_at",None) is not None and not order.session_id and now >= card_intake_deadline(order.expires_at, order.payment_expires_at):
+        from .vault_card_field import authorization as field
+        deadline = card_intake_deadline(order.expires_at, getattr(order, "payment_expires_at", None))
+        if getattr(order, 'release_id', None) == field.RELEASE:
+            deadline = min(deadline, field.buyer_deadline(self.settings, order.purchase_id) or 0)
+        if getattr(order,"payment_expires_at",None) is not None and not order.session_id and now >= deadline:
             original = await self.find_dispatched_session(order, dispatch, now=now)
             if original is None:
                 raise ValueError("Original card Session requires read-only reconciliation")

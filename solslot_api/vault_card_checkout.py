@@ -120,6 +120,13 @@ class VaultCardCheckout:
 
     def active_time(self):
         scope = self.native.scope
+        from .vault_card_field import authorization as field
+        if self.native.release_id == field.RELEASE:
+            now = int(self.clock())
+            deadline = field.buyer_deadline(self.settings, field.PURCHASE)
+            if deadline is None:
+                return field.INTAKE_FROM <= now <= field.LATEST_START
+            return field.INTAKE_FROM <= now < deadline
         return scope.validFrom <= int(self.clock()) < checkout_deadline(
             scope.expiresAt,getattr(scope,'bankPaymentConfiguration',None),getattr(scope,'paymentExpiresAt',None))
 
@@ -208,6 +215,16 @@ class VaultCardCheckout:
             document = dto(s,vault,collection,state,order,old is not None,paid)
             if order is not None and old is not None and old.purchase_id == order.purchase_id:
                 attach_closed_payment_window(document,self.store,order,int(self.clock()))
+            from .vault_card_field import authorization as field
+            if order is not None and order.release_id == field.RELEASE:
+                document["checkoutCreationEndsAt"] = field.LAST_ADMISSION
+                deadline = field.buyer_deadline(s, order.purchase_id)
+                if deadline is not None:
+                    document["buyerWindowEndsAt"] = deadline
+                    if (int(self.clock()) >= deadline and old and not old.session_id
+                            and not self.store.dispatch(old.purchase_id) and not paid):
+                        document["state"] = "UNAVAILABLE"
+                        document["paymentWindowClosed"] = True
             return document,link
         if old:
             if click and (click.purchaseId,click.batchHash)!=(old.purchase_id,old.batch_hash):
@@ -248,6 +265,11 @@ class VaultCardCheckout:
             if not old and stage!=('AVAILABLE',None):
                 return result('UNAVAILABLE',order)
             if not old:
+                from .vault_card_field import authorization as field
+                if order.release_id == field.RELEASE:
+                    deadline = field.buyer_deadline(s, order.purchase_id)
+                    if deadline is None or not field.INTAKE_FROM <= int(self.clock()) < deadline:
+                        return result('UNAVAILABLE', order)
                 old=self.store.save(order)
                 # The journal is durable before the buyer sees an acknowledgement.
                 # The existing worker rechecks ownership and both inputs before submitting.

@@ -11,7 +11,8 @@ from .faucet import Faucet
 from .protocol_submission import ProtocolBundleSubmitter, ProtocolFeePolicy
 from .stripe_delivery_store import get_stripe_delivery_store
 from .stripe_delivery_worker import StripeDeliveryWorker, StripeDeliveryWorkerConfig
-from .vault_card_native import EASTMORELAND_DECEMBER_2_RELEASE, EASTMORELAND_SEPARATE_CARD_RELEASE, VaultCardNative
+from .vault_card_native import (EASTMORELAND_DECEMBER_2_RELEASE, EASTMORELAND_SEPARATE_CARD_RELEASE,
+                                EASTMORELAND_INDEPENDENT_CARD_RELEASE, VaultCardNative)
 
 logger = logging.getLogger(__name__)
 
@@ -45,15 +46,18 @@ class CardPrimary:
 
     @classmethod
     def for_release(cls, provider, release_id, fee_cap, settings, *, separated_card=False):
-        if separated_card and release_id != EASTMORELAND_SEPARATE_CARD_RELEASE:
+        if separated_card and release_id not in (EASTMORELAND_SEPARATE_CARD_RELEASE, EASTMORELAND_INDEPENDENT_CARD_RELEASE):
             raise ValueError("Separated card scope must match the exact reviewed bytes")
-        if release_id not in (EASTMORELAND_CARD_RELEASE, EASTMORELAND_DECEMBER_2_RELEASE, EASTMORELAND_BANK_RELEASE, EASTMORELAND_SEPARATE_CARD_RELEASE):
+        if release_id not in (EASTMORELAND_CARD_RELEASE, EASTMORELAND_DECEMBER_2_RELEASE, EASTMORELAND_BANK_RELEASE, EASTMORELAND_SEPARATE_CARD_RELEASE, EASTMORELAND_INDEPENDENT_CARD_RELEASE):
             return cls(provider)
         if not settings.protocol_fee_native_admission_enabled:
             raise ValueError("The approved card fee requires primary native admission")
         # Compare unbuffered advice with the remaining budget before rounding.
         # Native admission and the sponsor-inclusive reprice use the ordinary submitter.
         limit = fee_cap * 10_000 // settings.protocol_fee_estimate_buffer_bps
+        if release_id == EASTMORELAND_INDEPENDENT_CARD_RELEASE:
+            from .vault_card_field.authorization import build_primary
+            return build_primary(provider, fee_cap, settings, limit)
         if release_id == EASTMORELAND_SEPARATE_CARD_RELEASE:
             ids = getattr(settings, "vault_card_retest_fee_input_ids", ())
             if (settings.vault_card_fee_puzzle_hash != EASTMORELAND_FEE_PUZZLE
@@ -122,26 +126,7 @@ class CardPrimary:
         raise AttributeError(name)
 
 
-def build_worker(app, settings, executor):
-    from .payment_purchase_store import get_payment_purchase_store
-
-    native = VaultCardNative.configured(settings)
-    if (
-        settings.network != "testnet11"
-        or settings.stripe_mode != "test"
-        or not settings.generation_customer_enabled
-        or settings.stripe_settlement_enabled
-        or not settings.chia_primary_url
-        or settings.alpha_writes_enabled
-        or settings.minting_enabled
-        or settings.protocol_fee_funding_enabled
-        or settings.stripe_delivery_worker_enabled
-        or settings.voucher_issuance_worker_enabled
-        or not settings.vault_card_fee_seed_file
-    ):
-        raise ValueError(
-            "A separate current-generation Testnet card configuration is required"
-        )
+def _local_fee_wallet(settings):
     with os.fdopen(
         os.open(
             settings.vault_card_fee_seed_file,
@@ -165,6 +150,34 @@ def build_worker(app, settings, executor):
             till = Faucet.from_seed_hex(encoded_key, settings.network)
         else:
             raise ValueError("Unrecognized card funding credential format")
+    return till
+
+
+def build_worker(app, settings, executor):
+    from .payment_purchase_store import get_payment_purchase_store
+
+    native = VaultCardNative.configured(settings)
+    if (
+        settings.network != "testnet11"
+        or settings.stripe_mode != "test"
+        or not settings.generation_customer_enabled
+        or settings.stripe_settlement_enabled
+        or not settings.chia_primary_url
+        or settings.alpha_writes_enabled
+        or settings.minting_enabled
+        or settings.protocol_fee_funding_enabled
+        or settings.stripe_delivery_worker_enabled
+        or settings.voucher_issuance_worker_enabled
+        or (native.release_id != EASTMORELAND_INDEPENDENT_CARD_RELEASE and not settings.vault_card_fee_seed_file)
+    ):
+        raise ValueError(
+            "A separate current-generation Testnet card configuration is required"
+        )
+    if native.release_id == EASTMORELAND_INDEPENDENT_CARD_RELEASE:
+        from .vault_card_field.remote_wallet import FieldFeeWallet
+        till = FieldFeeWallet.configured(settings)
+    else:
+        till = _local_fee_wallet(settings)
     if till.address_hex != settings.vault_card_fee_puzzle_hash:
         raise ValueError("Current card funding address differs")
     ordinary = getattr(app.state, "faucet", None)
@@ -228,6 +241,15 @@ def build_worker(app, settings, executor):
             advance_timeout_seconds=180,
             lease_seconds=max(210, config.lease_seconds),
         )
+    if native.release_id == EASTMORELAND_INDEPENDENT_CARD_RELEASE:
+        from .vault_card_field import authorization as field
+        from .vault_card_field.scoped_sender import ScopedSender
+        from .vault_card_store import VaultCardStore
+        import time
+        executor = ScopedSender(executor, receipt_store=deliveries,
+                                order_store=VaultCardStore(settings.payment_purchase_db_path),
+                                release=field.RELEASE, purchase=field.PURCHASE, batch=field.BATCH,
+                                max_fee=cap, allow_until=field.NATIVE_END, clock=time.time)
     return StripeDeliveryWorker(
         settings=settings,
         faucet=till,

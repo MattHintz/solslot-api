@@ -134,6 +134,11 @@ async def submit_reservation(app,order,purchases,saved):
             or not 0 < submitter.policy.maximum_mojos <= order.maximum_fee_per_stage_mojos):
         raise ValueError('Original reservation fee ceiling or durable funding unavailable')
     def check(prepared):
+        from .vault_card_field import authorization as field
+        if order.release_id == field.RELEASE:
+            deadline = field.buyer_deadline(app.state.stripe_delivery_worker.settings, order.purchase_id)
+            if deadline is None or not field.INTAKE_FROM <= time.time() < deadline:
+                raise ValueError('The original buyer reservation window ended')
         if (not 0 <= prepared.fee_mojos <= order.maximum_fee_per_stage_mojos or prepared.backing_mojos!=0
                 or not prepared.fee_coin_id or int(time.time())>=card_intake_deadline(order.expires_at, order.payment_expires_at)):
             raise ValueError('Original reservation fee, backing or deadline differs')
@@ -220,7 +225,12 @@ async def recover_unallocated(app,settings,order,*,now):
         return False
     orders=VaultCardStore(settings.payment_purchase_db_path)
     inbox=CardInbox(settings.payment_purchase_db_path)
-    submitter=card_submitter(app,order)
+    from .vault_card_field import authorization as field
+    if order.release_id == field.RELEASE:
+        from .vault_stripe_protection import work
+        submitter = work(app, order, recovery=True).submitter
+    else:
+        submitter = card_submitter(app, order)
     if submitter.funding_store is None:
         return False
     journal=submitter.funding_store.cards
@@ -257,6 +267,9 @@ async def recover_unallocated(app,settings,order,*,now):
     if (tuple(row.available_coin_id for row in items)!=order.original_coin_ids
             or tuple(row.reserved_coin_id for row in items)!=order.reserved_coin_ids):
         return False
+    if order.release_id == field.RELEASE:
+        from .vault_card_field.unpaid_return import recover_original_holds
+        return await recover_original_holds(app, settings, order, records, fenced, now=now)
     binding=card_return_binding(order,artifact,env)
     def authorize():
         fenced()
