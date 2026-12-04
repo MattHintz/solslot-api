@@ -36,6 +36,7 @@ async def export(destination):
         bytes32.from_hexstr(data['purchaseId']), bytes32.from_hexstr(data['artifactHash']), bytes32(bytes([50])*32),
         tuple(ExactExecutionOutput(c.name(), c.puzzle_hash, c.amount) for c in outputs))
     executor = KeyOfSolomonExactExecutor.__new__(KeyOfSolomonExactExecutor)
+    executor.generation = None  # Historical Testnet11 envelope.
     executor.url = 'https://synthetic-executor.invalid'
     executor.private_key = AugSchemeMPL.key_gen(b'public-synthetic-refund-handoff!!')
     executor.verify, executor.cert, executor.timeout_seconds = True, None, 1

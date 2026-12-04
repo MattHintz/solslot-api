@@ -544,6 +544,8 @@ async def lifespan(app: FastAPI):
         or settings.voucher_issuance_worker_enabled
     ):
         app.state.kos_exact_executor = KeyOfSolomonExactExecutor(
+            network=settings.network,
+            generation_id=settings.deployment_generation_id if settings.network == "mainnet" else None,
             url=str(settings.payment_kos_executor_url),
             private_key_file=str(
                 settings.payment_kos_executor_private_key_file
