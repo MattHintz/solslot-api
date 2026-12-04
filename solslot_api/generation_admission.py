@@ -44,7 +44,7 @@ def require_handoff_configuration(settings):
     """Admit generation operations; retain every legacy/customer write gate."""
     from .disposable_genesis import CLOSED_FLAGS
     from .generation_index import load_generation_read_anchor
-    preparation = read_generation_preparation(settings)
+    preparation = read_generation_preparation(settings, include_mainnet=True)
     if (settings.alpha_writes_enabled or settings.ceremony_mode_enabled or settings.generation_launch_enabled
             or any(getattr(settings, field) for field in CLOSED_FLAGS)
             or any(Path(path).exists() or Path(path).is_symlink()
@@ -52,7 +52,7 @@ def require_handoff_configuration(settings):
         raise ValueError('generation handoff requires closed legacy writes and no legacy authority')
     if not settings.admin_jwt_secret:
         raise ValueError('confirmed generation requires a stable administrator JWT secret')
-    anchor = load_generation_read_anchor(settings)
+    anchor = load_generation_read_anchor(settings, include_mainnet=True)
     from solslot_puzzles.generation_statutes import GenerationStatutes
     from solslot_puzzles.generation_mint import GenerationMint
     from solslot_puzzles.generation_pool import GenerationPool
@@ -68,6 +68,10 @@ class PublicIdentity(PreparationModel):
     recovery_public_key: str = Field(alias='recoveryPublicKey', pattern=r'^0x[0-9a-f]{96}$')
 
 
+class MainnetPublicIdentity(PublicIdentity):
+    daily_public_key: str = Field(alias='dailyPublicKey', pattern=r'^0x(?:[0-9a-f]{66}|[0-9a-f]{96})$')
+
+
 class IdentityWitnesses(PreparationModel):
     schema_version: int = Field(alias='schemaVersion', strict=True, ge=1, le=1)
     generation_id: str = Field(alias='generationId', pattern=r'^0x[0-9a-f]{64}$')
@@ -79,6 +83,10 @@ class IdentityWitnesses(PreparationModel):
         if len({row.slot for row in self.identities}) != len(self.identities):
             raise ValueError('identity witnesses contain duplicate slots')
         return self
+
+
+class MainnetIdentityWitnesses(IdentityWitnesses):
+    identities: tuple[MainnetPublicIdentity, ...] = Field(min_length=1, max_length=3)
 
 
 def identity_policies(settings, initial):
@@ -94,18 +102,24 @@ def identity_policies(settings, initial):
         raw = _bounded_file(path, 16384)
         if '0x' + sha256(raw).hexdigest() != digest:
             raise ValueError('public identity witnesses differ from their reviewed hash')
-        document = IdentityWitnesses.model_validate_json(raw)
+        document = (MainnetIdentityWitnesses if settings.network == "mainnet" else IdentityWitnesses).model_validate_json(raw)
         if (document.generation_id != settings.deployment_generation_id
                 or document.preparation_manifest != settings.generation_preparation_hash):
             raise ValueError('public identity witnesses belong to another preparation')
         for row in document.identities:
             daily, recovery = bytes.fromhex(row.daily_public_key[2:]), bytes.fromhex(row.recovery_public_key[2:])
-            keys.PublicKey.from_compressed_bytes(daily)
+            if settings.network == 'mainnet' and len(daily) == 48:
+                from .native_admin_identity import native_key, PREFIX
+                native_key(PREFIX + row.daily_public_key)
+                if daily == recovery:
+                    raise ValueError('Daily and recovery public keys are the same')
+            else:
+                keys.PublicKey.from_compressed_bytes(daily)
             if G1Element.from_bytes(recovery) == G1Element():
                 raise ValueError('recovery public key cannot be infinity')
             policies[row.slot] = build_admin_identity_vault(slot=row.slot,
                 launcher_id=initial.identity_vaults[row.slot].launcher_id,
-                authority_launcher_id=initial.authority_launcher_id, network='testnet11',
+                authority_launcher_id=initial.authority_launcher_id, network=settings.network,
                 daily_compressed_pubkey=daily, recovery_bls_pubkey=recovery)
     return tuple(policies)
 
@@ -143,8 +157,8 @@ class GenerationAdmission:
             if evidence is not None:
                 from .generation_coin_evidence import read_confirmed_coin
                 async with asyncio.timeout(10):
-                    if (await self.provider.get_network_info_primary()).get('network_name') != 'testnet11':
-                        raise ValueError('administrator observation requires the primary Testnet11 node')
+                    from .native_admin_identity import check_primary_network
+                    await check_primary_network(self.provider,self.settings.network)
                     async def unchanged(record):
                         raw = await self.provider.get_coin_record_by_name_primary('0x' + record.coin.name().hex())
                         return read_confirmed_coin(raw, record.coin.name()) == record
@@ -152,6 +166,8 @@ class GenerationAdmission:
                         evidence = None
             if evidence is None:
                 evidence = await resolve_generation_administrators(self.anchor.administrator, provider=self.provider)
+            if any(p.network != self.settings.network for p in self.anchor.administrator.identity_vaults):
+                raise ValueError('Authority belongs to another network')
             policies = identity_policies(self.settings, self.anchor.administrator)
             state = parse_inner_puzzle(evidence.authority.state).state
             slots = []
@@ -164,7 +180,13 @@ class GenerationAdmission:
                     continue
                 confirmed.verified_tip(policy, self.anchor.administrator.authority_launcher_id)
                 key = '0x' + policy.daily_compressed_pubkey.hex()
-                slots.append((slot, address_from_compressed_pubkey(key).lower(), key))
+                if self.settings.network == 'mainnet' and len(policy.daily_compressed_pubkey)==48:
+                    from .native_admin_identity import native_key, PREFIX
+                    identity = PREFIX + key
+                    native_key(identity)
+                else:
+                    identity = address_from_compressed_pubkey(key).lower()
+                slots.append((slot, identity, key))
             if len({row[1] for row in slots}) != len(slots):
                 raise ValueError('current administrator identities are not distinct')
             self.evidence = evidence

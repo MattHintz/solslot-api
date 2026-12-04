@@ -386,6 +386,7 @@ async def assemble_holder_ballot(identity,*,anchor,provider,store,consents,journ
             consentdoc=consents.document(request.consent_package_id);await consent_inputs_unchanged(consentdoc,provider)
             consent=restore_consent(consentdoc,anchor.administrator)
             publication=complete_administrator_action(consent,{r['slot']:bytes.fromhex(r['signature'][2:]) for r in consents.signatures(request.consent_package_id)})
+            aggregate=AugSchemeMPL.aggregate([aggregate,publication.aggregated_signature])
             built=open_proposal(gov,govtip,reg,regtip,holdings,_publication_bill(consentdoc,chain,now=int(clock())),consent.administrator,
                 publication.spends,consentdoc['review']['issuedAt'],auths,
                 voting_seconds=consentdoc['request'].get('votingSeconds'))

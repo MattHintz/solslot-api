@@ -54,12 +54,13 @@ def _bounded_file(path, limit):
     return raw
 
 
-def load_generation_read_anchor(settings) -> GenerationChainAnchor:
-    if (settings.network!='testnet11' or not settings.deployment_generation_id
+def load_generation_read_anchor(settings, *, include_mainnet=False) -> GenerationChainAnchor:
+    if (settings.network not in (('testnet11', 'mainnet') if include_mainnet else ('testnet11',)) or not settings.deployment_generation_id
             or not settings.generation_preparation_path or not settings.generation_preparation_hash
             or not settings.generation_chain_anchor_path or not settings.generation_chain_anchor_hash):
         raise ValueError('reviewed generation read anchor is not configured')
-    preparation=GenerationPreparation.model_validate_json(_bounded_file(settings.generation_preparation_path,131072))
+    from .generation_preparation import read_generation_preparation
+    preparation=read_generation_preparation(settings, include_mainnet=include_mainnet)
     raw=_bounded_file(settings.generation_chain_anchor_path,2_200_000)
     if '0x'+sha256(raw).hexdigest()!=settings.generation_chain_anchor_hash:
         raise ValueError('generation read anchor differs from its reviewed file hash')
@@ -114,20 +115,44 @@ def load_generation_read_anchor(settings) -> GenerationChainAnchor:
     # Every supported registered economic authority needs its original state;
     # omitting it must not make upgrades rely on a cached/coordinator state.
     kernels={load_puzzle(n).get_tree_hash() for n in ('generation_parameters_v1.clsp','generation_statutes_v1.clsp','generation_mint_v1.clsp','generation_pool_v1.clsp','generation_pool_v2.clsp')}
-    if {c.component_id for c in registry.components if c.kernel_hash in kernels}!={s.component_id for s in states}:
+    if preparation.network == 'mainnet':
+        from .mainnet_reserve_identity import CHIA_CAT
+        from solslot_puzzles.generation_pool import verify_cash_generation_authorities
+        by_name = dict(zip(document.economic_inners, states, strict=True))
+        if (set(by_name) != {'parameters','mint','pool'} or document.administrator is None
+                or governance.proposal_duration() != 259200
+                or any(state.component() not in registry.components for state in states)
+                or {s.component_id for s in states} | {governance.component_id} != {c.component_id for c in registry.components}):
+            raise ValueError('The complete selected mainnet economic and administrator anchors are required')
+        verify_cash_generation_authorities(by_name['pool'],registry=registry,statutes=by_name['parameters'],
+            sgt=issuance.bindings(),admitted_asset=b(CHIA_CAT))
+    elif {c.component_id for c in registry.components if c.kernel_hash in kernels}!={s.component_id for s in states}:
         raise ValueError('frozen economic component evidence is incomplete')
     administrator=None
     if document.administrator is not None:
         from solslot_puzzles.admin_authority_v3_driver import build_genesis_admin_authority_v3
         a=document.administrator
-        if a.daily_public_keys!=tuple(row.custody_owner_public_key for row in preparation.administrators):
+        if preparation.network == 'mainnet':
+            from . import native_admin_identity as native
+            from .admin_roster import address_from_compressed_pubkey
+            if set(a.daily_public_keys) & set(a.recovery_public_keys):
+                raise ValueError('Daily and recovery keys cannot be shared')
+            for admin, key in zip(preparation.administrators, a.daily_public_keys, strict=True):
+                if native.is_native(admin.wallet):
+                    if native.PREFIX + key != admin.wallet:
+                        raise ValueError('Chia daily key differs from enrolled founder')
+                    native.native_key(admin.wallet)
+                elif address_from_compressed_pubkey(key).lower() != admin.wallet:
+                    raise ValueError('Base daily key differs from enrolled founder')
+        elif a.daily_public_keys!=tuple(row.custody_owner_public_key for row in preparation.administrators):
             raise ValueError('administrator signing keys differ from the acknowledged initial roster')
         import re
-        if (any(not re.fullmatch(r'0x[0-9a-f]{66}',v) for v in a.daily_public_keys)
+        daily_pattern = r'0x(?:[0-9a-f]{66}|[0-9a-f]{96})' if preparation.network == 'mainnet' else r'0x[0-9a-f]{66}'
+        if (any(not re.fullmatch(daily_pattern,v) for v in a.daily_public_keys)
                 or any(not re.fullmatch(r'0x[0-9a-f]{96}',v) for v in a.recovery_public_keys)):
             raise ValueError('administrator anchor requires exact canonical public keys')
         administrator=build_genesis_admin_authority_v3(
-            parent_coin_id=b(preparation.coordinates['authority'].funding_coin_id),network='testnet11',
+            parent_coin_id=b(preparation.coordinates['authority'].funding_coin_id),network=preparation.network,
             daily_compressed_pubkeys=tuple(bytes.fromhex(v[2:]) for v in a.daily_public_keys),
             recovery_bls_pubkeys=tuple(bytes.fromhex(v[2:]) for v in a.recovery_public_keys),
             source_manifest_hash=b(a.source_manifest_hash),authority_puzzle_version=4)

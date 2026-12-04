@@ -912,7 +912,8 @@ def _invitation_typed_data(
     from solslot_puzzles.genesis_signing import genesis_admin_enrollment_typed_data
 
     try:
-        normalized_wallet = normalize_evm_address(wallet, "wallet")
+        from .native_admin_identity import normalize
+        normalized_wallet = normalize(wallet,store.network)
         invitation = store.invitation_for_token(_token_hash(token))
         if invitation["consumed_at"] is not None:
             raise GenesisConflict("invitation was already consumed")
@@ -959,8 +960,15 @@ async def accept_invitation(
     store: Annotated[GenesisStore, Depends(get_genesis_store)],
 ) -> dict[str, Any]:
     invitation, typed = _invitation_typed_data(store, body.token, body.wallet)
-    recovered = _recover_expected(typed, body.signature)
-    expected = normalize_evm_address(body.wallet, "wallet")
+    from .native_admin_identity import is_native, normalize, verified
+    if is_native(body.wallet) and store.network=="mainnet":
+        try:
+            recovered = verified(typed, body.signature)
+        except (ValueError,TypeError) as exc:
+            raise HTTPException(403, detail="This Chia signature did not match the founder invitation.") from exc
+    else:
+        recovered = _recover_expected(typed, body.signature)
+    expected = normalize(body.wallet, store.network)
     if recovered.address.lower() != expected.lower():
         raise HTTPException(status_code=403, detail="Signature wallet does not match invitation.")
     try:

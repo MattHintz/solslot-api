@@ -45,7 +45,7 @@ def selected_mainnet_founder_release(settings,store):
             not all(isinstance(v,str) and GIT.fullmatch(v) and int(v,16) for v in shas.values()) or
             manifest["manifestHash"]!=_source_manifest_hash(manifest) or manifest["manifestHash"]!=e["manifestHash"]):
             fail()
-        if (type(settings.eip712_chain_id) is not int or settings.eip712_chain_id not in (1,8453)
+        if (type(settings.eip712_chain_id) is not int or settings.eip712_chain_id != 8453
             or manifest.get("generationId") != store.generation_id
             or type(manifest.get("evmChainId")) is not int
             or manifest["evmChainId"] != settings.eip712_chain_id):
@@ -67,6 +67,11 @@ def mainnet_invitation(settings,store,invitation,wallet):
         if (stored["ceremony_id"] != invitation["ceremony_id"] or
             any(stored["draft"].get(k) != v for k,v in selection.items())):
             raise GenesisConflict("Stored founder review differs from the selected mainnet release.")
+        from .native_admin_identity import is_native, message
+        if is_native(wallet):
+            return message("enroll", wallet=wallet, generation=store.generation_id, slot=invitation["slot"],
+                commitment=release_hash, fields={"ceremony":stored["ceremony_id"],"nonce":invitation["nonce"],
+                "expiresAt":invitation["expires_at"],"release":selection["releaseTag"]})
         return mainnet_genesis_admin_enrollment_typed_data(
             ceremony_id=stored["ceremony_id"],slot=invitation["slot"],wallet=wallet,
             nonce=invitation["nonce"],expires_at=invitation["expires_at"],
@@ -88,7 +93,7 @@ FOUNDER_ROUTES = {
 def validate_founder_profile(settings):
     if (settings.network != "mainnet" or not settings.launch_control_enabled
             or not _valid(settings.deployment_generation_id)
-            or settings.eip712_chain_id not in (1, 8453)
+            or settings.eip712_chain_id != 8453
             or not settings.launch_release_tag or not settings.launch_source_evidence_path
             or not Path(settings.launch_source_evidence_path).is_absolute()
             or not _valid("0x" + (settings.launch_source_evidence_sha256 or "").removeprefix("0x"))

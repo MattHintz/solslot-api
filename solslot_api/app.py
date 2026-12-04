@@ -308,7 +308,7 @@ async def lifespan(app: FastAPI):
         app.state.settings = settings
         yield
         return
-    genesis_store = _load_genesis_store_for_runtime(settings)
+    genesis_store = None if settings.mainnet_confirmed_admin_only else _load_genesis_store_for_runtime(settings)
 
     # POP-CANON-016: fail fast at boot if the admin desk is enabled but
     # SOLSLOT_ADMIN_JWT_SECRET is unset.  This complements the runtime
@@ -337,6 +337,16 @@ async def lifespan(app: FastAPI):
     await app.state.coinset.start()
     from .generation_admission import handoff_selected, initialize_handoff
     app.state.generation_admission = None
+    if settings.mainnet_confirmed_admin_only:
+        from .mainnet_confirmed_admin import activate
+        try:
+            if not _server_settings.mainnet_confirmed_admin_only:
+                raise RuntimeError("The confirmed desk profile changed after application setup")
+            async with activate(app,settings,app.state.coinset):
+                yield
+        finally:
+            await app.state.coinset.close()
+        return
     from .identity_deployment import (
         IdentityDeploymentError,
         load_effective_identity_deployment,
@@ -928,6 +938,9 @@ async def faucet_selection_restricted_handler(
 # production accept exact HTTPS origins from SOLSLOT_CORS_ORIGINS.
 from .generation_admission import GenerationAdmissionMiddleware
 app.add_middleware(GenerationAdmissionMiddleware)
+if _server_settings.mainnet_confirmed_admin_only:
+    from .mainnet_confirmed_admin import ConfirmedRoutes
+    app.add_middleware(ConfirmedRoutes)
 if _server_settings.mainnet_founder_enrollment_only:
     from .mainnet_founder_enrollment import FounderRoutes
     app.add_middleware(FounderRoutes)

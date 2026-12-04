@@ -46,6 +46,7 @@ from .authority_v3_review import (
 from .config import Settings, get_settings
 from .disposable_genesis import is_disposable, require_scope, require_allowed_gate
 from .evm_auth import normalize_evm_address, recover_evm_signer
+from . import native_admin_identity as native_admin
 from .genesis import (
     INDEPENDENT_REVIEW_CLASS,
     INTERNAL_ENGINEERING_TESTNET_REVIEW_CLASS,
@@ -1903,7 +1904,7 @@ async def prepare_launch_invitation(
             "ceremonyId": invitation["ceremony_id"],
             "slot": invitation["slot"],
             "expiresAt": invitation["expires_at"],
-            "typedData": typed,
+            **native_admin.response_fields(typed),
             "ceremonyBinding": _ceremony_binding(store.get(str(invitation["ceremony_id"]))),
         }
     except GenesisStoreError as exc:
@@ -1952,6 +1953,16 @@ async def accept_launch_invitation(
     )
 
 
+def _native_resume(settings,store,record,slot,wallet,nonce,expires_at):
+    from .mainnet_founder_enrollment import selected_mainnet_founder_release
+    selected,release=selected_mainnet_founder_release(settings,store)
+    if (record["ceremony_id"] != selected["generationId"] or
+            any(record["draft"].get(k)!=v for k,v in selected.items())):
+        raise GenesisConflict("The selected Chia founder release changed.")
+    return native_admin.message("founder-sign-in",wallet=wallet,slot=slot,generation=store.generation_id,
+        commitment=release,fields={"ceremony":record["ceremony_id"],"nonce":nonce,"expiresAt":expires_at})
+
+
 @router.post("/auth/challenge")
 async def resume_challenge(
     body: ResumeChallengeRequest,
@@ -1961,7 +1972,7 @@ async def resume_challenge(
     if not settings.launch_control_enabled:
         raise HTTPException(status_code=503, detail="Alpha launch control is disabled.")
     try:
-        wallet = normalize_evm_address(body.wallet, "wallet").lower()
+        wallet = native_admin.normalize(body.wallet, store.network)
         record = store.active()
         if record is None:
             history = store.list_ceremonies(limit=1)
@@ -1983,10 +1994,11 @@ async def resume_challenge(
             nonce_hash=_token_hash(nonce),
             expires_at=expires_at,
         )
+        binding_fields = {"expiresAt": expires_at, "nonce":nonce, "ceremonyBinding":_ceremony_binding(record)}
+        if native_admin.is_native(wallet):
+            return {**binding_fields, **_native_resume(settings,store,record,slot,wallet,nonce,expires_at)}
         return {
-            "expiresAt": expires_at,
-            "nonce": nonce,
-            "ceremonyBinding": _ceremony_binding(record),
+            **binding_fields,
             "typedData": _resume_typed_data(
                 generation_id=settings.deployment_generation_id,
                 ceremony_id=str(record["ceremony_id"]),
@@ -2009,13 +2021,17 @@ async def resume_login(
     store: Annotated[GenesisStore, Depends(get_genesis_store)],
 ) -> dict[str, Any]:
     try:
-        wallet = normalize_evm_address(body.wallet, "wallet").lower()
+        wallet = native_admin.normalize(body.wallet, store.network)
         challenge = store.auth_challenge(_token_hash(body.nonce))
         if challenge["consumed_at"] is not None or int(challenge["expires_at"]) < int(
             time.time()
         ):
             raise GenesisExpired("administrator challenge expired or was already used")
-        typed = _resume_typed_data(
+        record=store.get(str(challenge["ceremony_id"]))
+        if native_admin.is_native(wallet) and challenge["wallet_address"].lower() != wallet:
+            raise GenesisConflict("The saved challenge belongs to a different founder.")
+        typed = _native_resume(settings,store,record,int(challenge["slot"]),wallet,
+            body.nonce,int(challenge["expires_at"])) if native_admin.is_native(wallet) else _resume_typed_data(
             generation_id=settings.deployment_generation_id,
             ceremony_id=str(challenge["ceremony_id"]),
             chain_id=_ceremony_chain(store.get(str(challenge["ceremony_id"]))),
@@ -2024,7 +2040,7 @@ async def resume_login(
             nonce=body.nonce,
             expires_at=int(challenge["expires_at"]),
         )
-        recovered = recover_evm_signer(typed, body.signature)
+        recovered = native_admin.verified(typed,body.signature) if native_admin.is_native(wallet) else recover_evm_signer(typed, body.signature)
         if recovered.address.lower() != wallet:
             raise GenesisConflict("signature wallet changed")
         from .admin_roster import current_launch_authority

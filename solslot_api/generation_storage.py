@@ -26,7 +26,7 @@ def admit_retained_bytes(connection, retained: int, additional: int, limit: int)
         raise GenerationRetentionFull('retained generation evidence needs an explicit archive review')
 
 
-def connect_generation_sqlite(database, *args, generation_id=None, generation_network='testnet11', founder_enrollment=False, **kwargs) -> sqlite3.Connection:
+def connect_generation_sqlite(database, *args, generation_id=None, generation_network='testnet11', founder_enrollment=False, governance_consent=False, **kwargs) -> sqlite3.Connection:
     """Admit a generation-scoped writable database before any migration.
 
     Legacy paths and read-only evidence connections keep their existing
@@ -42,7 +42,7 @@ def connect_generation_sqlite(database, *args, generation_id=None, generation_ne
             if generation_id is not None and generation_bytes(generation_id)!=generation_bytes(generation):
                 raise GenerationStorageError('state path belongs to another deployment generation')
             generation_id=generation
-        bind_generation(con,generation_id,generation_network,founder_enrollment=founder_enrollment)
+        bind_generation(con,generation_id,generation_network,founder_enrollment=founder_enrollment, governance_consent=governance_consent)
         return con
     except Exception:
         con.close()
@@ -61,18 +61,22 @@ def generation_path(path: str, generation_id: str | None) -> str:
     return str(original.parent / 'generations' / generation / original.name)
 
 
-def bind_generation(connection: sqlite3.Connection, generation_id: str | None, network: str = 'testnet11', *, founder_enrollment: bool = False) -> None:
+def bind_generation(connection: sqlite3.Connection, generation_id: str | None, network: str = 'testnet11', *, founder_enrollment: bool = False, governance_consent: bool = False) -> None:
     """Call before any store migration. Recheck admission under a write lock."""
-    if founder_enrollment and (network != "mainnet" or generation_id is None):
+    if founder_enrollment and governance_consent:
+        raise GenerationStorageError("Mainnet journals have separate roles")
+    if (founder_enrollment or governance_consent) and (network != "mainnet" or generation_id is None):
         raise GenerationStorageError("mainnet founder enrollment requires a distinct generation")
     if generation_id is not None:
         generation_id = '0x' + generation_bytes(generation_id).hex()
-        if network != 'testnet11' and not founder_enrollment:
+        if network != 'testnet11' and not (founder_enrollment or governance_consent):
             raise GenerationStorageError('replacement generation is restricted to Testnet11')
 
     def check():
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if 'deployment_generation_binding' in tables:
+            if ('mainnet_consent_journal_role' in tables) != bool(governance_consent):
+                raise GenerationStorageError('database was created for a different service')
             rows = connection.execute('SELECT generation_id,network FROM deployment_generation_binding').fetchall()
             if len(rows) != 1 or tuple(rows[0]) != (generation_id, network):
                 raise GenerationStorageError('database belongs to another deployment generation')
@@ -90,6 +94,9 @@ def bind_generation(connection: sqlite3.Connection, generation_id: str | None, n
             connection.execute('CREATE TABLE deployment_generation_binding '
                 '(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation_id TEXT NOT NULL, network TEXT NOT NULL)')
             connection.execute('INSERT INTO deployment_generation_binding VALUES (1,?,?)', (generation_id, network))
+            if governance_consent:
+                connection.execute('CREATE TABLE mainnet_consent_journal_role (singleton INTEGER PRIMARY KEY CHECK(singleton=1))')
+                connection.execute('INSERT INTO mainnet_consent_journal_role VALUES (1)')
         connection.execute('COMMIT')
     except Exception:
         connection.execute('ROLLBACK')

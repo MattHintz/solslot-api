@@ -5,6 +5,9 @@ import time
 from typing import Annotated
 
 from eth_keys.exceptions import BadSignature
+from pydantic import Field
+
+from .native_admin_identity import response_fields
 from fastapi import APIRouter, Depends, HTTPException, Response
 
 from .config import Settings, get_settings
@@ -116,11 +119,15 @@ def prepare(response: Response, settings: SettingsDep, store: StoreDep, session:
         return {**status, "typedData": None}
     if not fresh:
         raise HTTPException(409, detail="Your receiving vault is waiting for a fresh mainnet confirmation.")
-    return {**status, "typedData": journal.preparation.acknowledgement(session.slot)}
+    return {**status, **response_fields(journal.preparation.acknowledgement(session.slot))}
+
+
+class MainnetRecipientAcknowledgement(RecipientAcknowledgement):
+    signature: str = Field(pattern=r"^0x(?:[0-9a-fA-F]{130}|[0-9a-fA-F]{192})$")
 
 
 @router.post("/acknowledge")
-def acknowledge(body: RecipientAcknowledgement, response: Response, settings: SettingsDep, store: StoreDep, session: SessionDep):
+def acknowledge(body: MainnetRecipientAcknowledgement, response: Response, settings: SettingsDep, store: StoreDep, session: SessionDep):
     response.headers["Cache-Control"] = "private, no-store"
     journal = consent_journal(settings, store, session)
     if body.preparation_manifest != journal.preparation.manifest_hash:
