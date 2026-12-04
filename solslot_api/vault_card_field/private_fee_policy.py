@@ -211,7 +211,12 @@ class FixedTreasurySplit:
         with sqlite3.connect(journal) as db:
             db.execute('CREATE TABLE IF NOT EXISTS split_coin (coin TEXT PRIMARY KEY, conditions TEXT NOT NULL)')
 
-    def sign(self, request):
+    def _qualified_source(self, observation, now):
+        return (type(observation) is SplitObservation and observation.base_complete is True
+                and observation.base_signer_retired is True and observation.other_grants_excluded is True)
+
+    def prepare(self, request):
+        """Validate one proposed split without reading signing material or changing the signer journal."""
         now=int(self.clock())
         if (set(request) != {'release','coin','fee','conditionsHash'} or request['release'] != self.release
                 or request['coin'] != '0x'+self.coin.name().hex() or not self.earliest <= now < self.latest):
@@ -220,7 +225,7 @@ class FixedTreasurySplit:
         fee=request['fee']
         if (not obs or obs.network != self.key.network or obs.coin != self.coin or obs.confirmed_height <= 0
                 or obs.spent is not False or obs.pending is not False or not 0 <= now-obs.observed_at <= 60
-                or not (obs.base_complete and obs.base_signer_retired and obs.other_grants_excluded)
+                or not self._qualified_source(obs,now)
                 or type(fee) is not int or not 0 < fee == obs.fee_quote <= self.fee_cap):
             raise ValueError('Independent source and current split price are required')
         change=int(self.coin.amount)-sum(self.child_amounts)-fee
@@ -230,6 +235,11 @@ class FixedTreasurySplit:
         digest=conditions.get_tree_hash().hex()
         if request['conditionsHash'] != digest:
             raise ValueError('Changed split outputs')
+        return conditions
+
+    def sign(self, request):
+        conditions=self.prepare(request)
+        digest=conditions.get_tree_hash().hex()
         with sqlite3.connect(self.journal,isolation_level=None) as db:
             db.execute('BEGIN IMMEDIATE')
             previous=db.execute('SELECT conditions FROM split_coin WHERE coin=?',(request['coin'],)).fetchone()
