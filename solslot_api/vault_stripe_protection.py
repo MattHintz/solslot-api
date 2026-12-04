@@ -9,7 +9,7 @@ from chia.types.coin_spend import make_spend
 from chia_rs import Coin, G2Element, SpendBundle
 from .vault_card_window import card_intake_deadline
 from .protocol_submission import PreparedProtocolBundle
-from .vault_card_funding_store import CardFundingJournal, hx
+from .vault_card_funding_store import CardFundingJournal, ROLES, hx  # ROLES is the pinned Testnet field recovery contract.
 from .vault_card_basket import funding_roles, require_mainnet_card_bundle_cost
 from .inventory_recovery import timeout_items, release_peak
 from .inventory_timeout_submission import (
