@@ -42,6 +42,9 @@ async def core(request):
     from solslot_api.generation_preparation import MainnetGenerationPreparation
     from solslot_puzzles.eip712_helpers import genesis_challenge_for_network
     network = getattr(request,'param','testnet11')
+    network, native_slots = network if isinstance(network, tuple) else (network, ())
+    assert not native_slots or network == 'mainnet'
+    native_keys = {slot:AugSchemeMPL.key_gen(bytes([71+slot])*32) for slot in native_slots}
     faucet = Faucet.from_seed_hex('04'*32, network)
     constants = DEFAULT_CONSTANTS.replace(AGG_SIG_ME_ADDITIONAL_DATA=faucet.agg_sig_me_data)
     async with SpendSim.managed(None, defaults=constants) as sim:
@@ -64,6 +67,9 @@ async def core(request):
                     'launcherId': '0x'+Coin(coin.name(), SINGLETON_LAUNCHER_HASH, uint64(1)).name().hex()}
         for i, name in enumerate(sorted(raw['coordinates'])): raw['coordinates'][name] = reserve(parents[i])
         for i, admin in enumerate(raw['administrators']): admin['custody'] = reserve(parents[7+i])
+        for slot, key in native_keys.items():
+            public='0x'+bytes(key.get_g1()).hex()
+            raw['administrators'][slot-1].update(wallet='chia_bls:'+public, custodyAuthType=1, custodyOwnerPublicKey=public)
         raw['sgtFundingCoinId'] = '0x'+parents[10].name().hex()
         bind_identities(raw); bind_custody(raw)
         model = MainnetGenerationPreparation if network == 'mainnet' else GenerationPreparation
@@ -86,11 +92,21 @@ async def core(request):
                 return {'network_name':network, 'network_prefix':'xch' if network=='mainnet' else 'txch',
                         'genesis_challenge':genesis_challenge_for_network(network).hex()}
         provider = SimulatedNode(client)
-        evidence = await verify_recipient_custody(prep, signatures(prep, accounts),
+        from eth_keys import keys
+        from eth_account.messages import encode_typed_data
+        def acknowledgement(slot):
+            msg=prep.acknowledgement(slot)
+            if slot in native_keys:
+                digest=Program.to(('Chia Signed Message',msg['message'].encode())).get_tree_hash()
+                return '0x'+bytes(AugSchemeMPL.sign(native_keys[slot],digest)).hex()
+            return '0x'+accounts[slot-1].sign_message(encode_typed_data(full_message=msg)).signature.hex()
+        acknowledgements={s:acknowledgement(s) for s in range(1,4)}
+        evidence = await verify_recipient_custody(prep, acknowledgements,
             trusted_preparation_hash=prep.manifest_hash, provider=provider)
         artifact = GenerationCoreArtifact.model_validate(dict(generationId=prep.generation_id,
             preparationManifest=prep.manifest_hash,
-            dailyPublicKeys=[a.custody_owner_public_key for a in prep.administrators],
+            # Historical core artifact remains secp-only; native tests construct their own mainnet artifact.
+            dailyPublicKeys=['0x'+keys.PrivateKey(a.key).public_key.to_compressed_bytes().hex() for a in accounts],
             recoveryPublicKeys=['0x'+bytes(AugSchemeMPL.key_gen(bytes([n])*32).get_g1()).hex() for n in (21,22,23)],
             treasuryPuzzleHash=b32(61), protocolPuzzleHash=b32(62),
             priceOraclePublicKeys=['0x'+bytes(AugSchemeMPL.key_gen(bytes([n])*32).get_g1()).hex() for n in (41,42,43)],
@@ -99,7 +115,7 @@ async def core(request):
         funding = {name: next(c for c in parents if '0x'+c.name().hex() == (prep.sgt_funding_coin_id if name == 'sgt'
                   else prep.coordinates[name].funding_coin_id)) for name in CORE_FUNDING_NAMES}
         yield SimpleNamespace(faucet=faucet, sim=sim, client=client, provider=provider,
-            prep=prep, artifact=artifact, evidence=evidence, funding=funding, parents=parents)
+            prep=prep, artifact=artifact, evidence=evidence, funding=funding, parents=parents,native_keys=native_keys,acknowledgements=acknowledgements)
 
 
 def requests(c, **overrides):

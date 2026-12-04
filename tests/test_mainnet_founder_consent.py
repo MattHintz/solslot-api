@@ -20,10 +20,21 @@ from tests.test_mainnet_founder_allocation_review import inputs
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("core", ["mainnet"], indirect=True)
+@pytest.mark.parametrize("core", ["mainnet",("mainnet",(1,2,3))], indirect=True)
 async def test_complete_receipts_use_three_independent_wallets_and_confirmed_custody(core, tmp_path):
     s, st, session, _, rows = inputs(tmp_path)
     st.path = str(tmp_path / "enrollment.sqlite3")
+    from chia_rs import AugSchemeMPL
+    from chia.types.blockchain_format.program import Program
+    from solslot_api.mainnet_founder_enrollment import mainnet_invitation
+    def proof(key,text):
+        return '0x'+bytes(AugSchemeMPL.sign(key,Program.to(('Chia Signed Message',text.encode())).get_tree_hash())).hex()
+    for slot, key in core.native_keys.items():
+        wallet=core.prep.administrators[slot-1].wallet
+        rows[slot].update(wallet_address=wallet,compressed_pubkey=wallet.split(':')[1])
+        msg=mainnet_invitation(s,st,rows[slot],wallet)
+        rows[slot]['enrollment_signature']=proof(key,msg['message'])
+    session.wallet=rows[1]['wallet_address']
     raw = core.prep.model_dump(by_alias=True, mode="json")
     raw["generationId"] = s.deployment_generation_id
     bind_custody(raw)
@@ -35,6 +46,8 @@ async def test_complete_receipts_use_three_independent_wallets_and_confirmed_cus
     p = pin()
     _, accounts = manifest()
     def sign(slot, typed):
+        if slot in core.native_keys:
+            return proof(core.native_keys[slot],typed['message'])
         return "0x" + accounts[slot-1].sign_message(encode_typed_data(full_message=typed)).signature.hex()
     async def state():
         return {"blockchain_state":{"sync":{"synced": True, "sync_mode": False}}}
@@ -52,17 +65,23 @@ async def test_complete_receipts_use_three_independent_wallets_and_confirmed_cus
             session.slot=slot; session.wallet=rows[slot]["wallet_address"]
             await observe_configured_founder_custody(s,st,slot=slot,primary=core.provider)
             prep=(await c.post(base+"prepare")).json()
-            assert prep["typedData"]==p.acknowledgement(slot)
+            msg=p.acknowledgement(slot)
+            if slot in core.native_keys:
+                assert prep['typedData'] is None and prep['message']==msg['message']
+                assert prep['messageHex']==msg['messageHex']
+                assert p.manifest_hash in msg['message']
+                wrong_msg={**msg,'message':msg['message'].replace('"amount":10000','"amount":9999')}
+            else:
+                assert prep["typedData"]==msg and msg["message"]["preparationManifest"]==p.manifest_hash
+                wrong_msg={**msg,"message":{**msg["message"],"amount":9999}}
             assert [(v["slot"],v["receivingVault"],v["amountSGT"]) for v in prep["allocation"]["recipients"]]==[
                 (a.slot,a.custody.launcher_id,10_000) for a in p.administrators]
             assert prep["allocation"]["reserve"]=={"recipientPuzzle":p.reserve_owner_puzzle_hash,"amountSGT":970_000}
             assert prep["allocation"]["totalSGT"]==1_000_000
             assert prep["confirmedHeight"]==core.evidence.recipients[slot-1].confirmed_height
-            assert prep["typedData"]["message"]["preparationManifest"]==p.manifest_hash
-            msg=prep["typedData"]
             body={"signature":sign(slot,msg),"preparationManifest":p.manifest_hash}
             for fields in ({"signature":sign(slot%3+1,msg)},{"preparationManifest":"0x"+"ad"*32},
-                           {"signature":sign(slot,{**msg,"message":{**msg["message"],"amount":9999}})},
+                           {"signature":sign(slot,wrong_msg)},
                            {"signature":"0x"+"00"*65}):
                 assert (await c.post(base+"acknowledge",json={**body,**fields})).status_code==409
             assert (await c.post(base+"acknowledge",json={**body,"slot":2})).status_code==422

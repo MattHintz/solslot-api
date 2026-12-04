@@ -27,10 +27,10 @@ SOURCE_KEYS = frozenset({'protocol','evm','omnichain','api','legacyBackend','key
 COORDINATE_KEYS = frozenset({'authority','registry','governance','holdings','pool','parameters','mint'})
 
 
-def read_generation_preparation(settings):
+def read_generation_preparation(settings, *, include_mainnet=False):
     """Read the operator-pinned preparation without opening or creating state."""
     from pathlib import Path
-    if (settings.network!='testnet11' or not settings.deployment_generation_id
+    if (settings.network not in (('testnet11', 'mainnet') if include_mainnet else ('testnet11',)) or not settings.deployment_generation_id
             or not settings.generation_preparation_path or not settings.generation_preparation_hash):
         raise ValueError('reviewed generation preparation is not installed')
     try:
@@ -39,7 +39,7 @@ def read_generation_preparation(settings):
     except OSError as exc:
         raise ValueError('reviewed generation preparation is unavailable') from exc
     if len(raw)>131072:raise ValueError('generation preparation exceeds its size limit')
-    preparation=GenerationPreparation.model_validate_json(raw)
+    preparation=(MainnetGenerationPreparation if settings.network == "mainnet" else GenerationPreparation).model_validate_json(raw)
     if (preparation.generation_id!=settings.deployment_generation_id
             or preparation.manifest_hash!=settings.generation_preparation_hash):
         raise ValueError('reviewed generation preparation commitment differs')
@@ -222,9 +222,37 @@ class GenerationPreparation(PreparationModel):
                 'recipientPuzzle':a.sgt_owner_puzzle_hash,'fundingCoinId':a.custody.funding_coin_id,
                 'amount':a.initial_sgt} for a in self.administrators]}
 
+class MainnetPreparationAdministrator(PreparationAdministrator):
+    wallet: str = Field(pattern=r"^(0x[0-9a-f]{40}|chia_bls:0x[0-9a-f]{96})$")
+
+    @field_validator("wallet")
+    @classmethod
+    def canonical_signer(cls, value):
+        from .native_admin_identity import normalize
+        return normalize(value, "mainnet")
+
+
 class MainnetGenerationPreparation(GenerationPreparation):
     """Offline Mainnet configuration. The hosted preparation and funding routes accept only Testnet11."""
     network: Literal['mainnet']
+    administrators: tuple[MainnetPreparationAdministrator, MainnetPreparationAdministrator, MainnetPreparationAdministrator]
+
+    def acknowledgement(self, slot: int) -> dict:
+        original = super().acknowledgement(slot)
+        from . import native_admin_identity as native
+        admin = self.administrators[slot-1]
+        if not native.is_native(admin.wallet):
+            return original
+        return native.message("receive-founding-sgt", wallet=admin.wallet, generation=self.generation_id,
+            slot=slot, commitment=self.manifest_hash, fields=original["message"])
+
+    def verify_acknowledgement(self, slot: int, signature: str) -> None:
+        from . import native_admin_identity as native
+        review = self.acknowledgement(slot)
+        if review.get("signerType") == "chia_bls":
+            native.verified(review, signature)
+        else:
+            super().verify_acknowledgement(slot, signature)
 
 
 def detached_preparation(source: GenerationPreparation) -> GenerationPreparation:

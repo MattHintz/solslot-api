@@ -8,7 +8,6 @@ from pathlib import Path
 
 from solslot_puzzles.generation_sgt import ADMINISTRATOR_GRANT, INITIAL_RESERVE, TOTAL_SGT
 
-from .evm_auth import recover_evm_signer
 from .generation_preparation import MainnetGenerationPreparation
 from .genesis_store import GenesisConflict
 from .mainnet_founder_enrollment import mainnet_invitation, selected_mainnet_founder_release
@@ -35,7 +34,8 @@ def reviewed_allocation(settings, store, session):
             raise GenesisConflict("The founder's enrollment receipt could not be verified.")
         wallet = row["wallet_address"]
         message = mainnet_invitation(settings, store, row, wallet)
-        signer = recover_evm_signer(message, row["enrollment_signature"])
+        from .native_admin_identity import verified
+        signer = verified(message, row["enrollment_signature"])
         if (signer.address.lower() != wallet or signer.compressed_pubkey_hex.lower() != row["compressed_pubkey"]):
             raise GenesisConflict("The founder's enrollment signature differs from the saved wallet.")
         return wallet

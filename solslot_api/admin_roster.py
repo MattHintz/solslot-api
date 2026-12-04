@@ -198,7 +198,7 @@ def current_launch_authority(
         # challenges. Historical invitation signatures grant no access here.
         # This is prelaunch authentication, never chain publication consent.
         from .generation_preparation import read_generation_preparation
-        preparation=read_generation_preparation(settings)
+        preparation=read_generation_preparation(settings,include_mainnet=bool(settings.generation_chain_anchor_path and settings.generation_chain_anchor_hash))
         if (ceremony_id!=preparation.generation_id
                 or record['draft'].get('generationId')!=preparation.generation_id
                 or record['draft'].get('preparationManifest')!=preparation.manifest_hash

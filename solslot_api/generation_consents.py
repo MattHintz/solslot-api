@@ -19,7 +19,9 @@ from typing import Literal
 from chia.types.blockchain_format.coin import Coin
 from chia.types.blockchain_format.program import Program
 from chia.types.coin_spend import CoinSpend
+from chia_rs import AugSchemeMPL, G2Element
 from chia_rs.sized_bytes import bytes32
+from . import native_admin_identity as native
 from pydantic import Field, model_validator
 
 from solslot_puzzles.admin_authority_v3_driver import parse_inner_puzzle
@@ -105,7 +107,9 @@ class ConsentRequest(Model):
 class GenerationConsentStore:
     MAX_RETAINED_BYTES = 128 * 1024 * 1024
     """Immutable public context and write-once signatures; no private keys."""
-    def __init__(self,path,generation_id):
+    def __init__(self,path,generation_id,*,network="testnet11"):
+        if network not in ("testnet11","mainnet"):raise ValueError("Unknown consent network")
+        self.network = network
         generation_bytes(generation_id)
         self.generation_id=generation_id
         self.path=generation_path(path,generation_id)
@@ -126,7 +130,8 @@ class GenerationConsentStore:
 
     @contextmanager
     def _db(self,write=False):
-        db=connect_generation_sqlite(self.path,timeout=5,isolation_level=None,generation_id=self.generation_id)
+        db=connect_generation_sqlite(self.path,timeout=5,isolation_level=None,generation_id=self.generation_id,
+            generation_network=self.network, governance_consent=self.network=="mainnet")
         db.row_factory=sqlite3.Row
         try:
             db.execute('PRAGMA synchronous=FULL')
@@ -148,6 +153,7 @@ class GenerationConsentStore:
     def save(self,request,document,now):
         if (request.generation_id!=self.generation_id or type(now) is not int or now<=0
                 or document.get('generationId')!=self.generation_id
+                or document.get('review',{}).get('network','testnet11')!=self.network
                 or document.get('request')!=request.document()):
             raise ValueError('consent review belongs to another generation or request')
         raw=canonical(document)
@@ -192,8 +198,7 @@ class GenerationConsentStore:
         if type(now) is not int or not document['createdAt']<=now<document['expiresAt']:
             raise ValueError('consent window ended; prepare a fresh review explicitly')
         # Normalize and cryptographically verify the signature before storing it.
-        normalized=normalize_eip712_member_signature(signature=signature,
-            digest=bytes32.from_hexstr(challenge['digest']),compressed_pubkey=bytes.fromhex(challenge['publicKey'][2:]))
+        normalized=_verify_member(challenge,signature,self.network)
         encoded=h(normalized)
         with self._db(write=True) as db:
             old=db.execute('SELECT signature FROM generation_consent_signatures WHERE package_id=? AND slot=?',
@@ -210,8 +215,7 @@ class GenerationConsentStore:
             if row['slot'] not in expected or row['slot'] in seen or not document['createdAt']<=row['signed_at']<document['expiresAt']:
                 raise ValueError('saved signature role or timestamp changed')
             challenge=next(c for c in document['challenges'] if c['slot']==row['slot'])
-            normalized=normalize_eip712_member_signature(signature=bytes.fromhex(row['signature'][2:]),
-                digest=bytes32.from_hexstr(challenge['digest']),compressed_pubkey=bytes.fromhex(challenge['publicKey'][2:]))
+            normalized=_verify_member(challenge,bytes.fromhex(row['signature'][2:]),self.network)
             if h(normalized)!=row['signature']:raise ValueError('saved signature is not canonical')
             seen.add(row['slot'])
         stage='EXPIRED' if now>=document['expiresAt'] else 'READY' if seen==expected else 'AWAITING_APPROVALS'
@@ -238,17 +242,18 @@ def restore_consent(document,initial):
         Coin.from_json_dict(raw['coin']),CoinSpend.from_json_dict(raw['parentSpend']))
     policies = initial.identity_vaults
     if 'identityPublicKeys' in document:
-        from .generation_admission import PublicIdentity
+        from .generation_admission import PublicIdentity, MainnetPublicIdentity
         from solslot_puzzles.admin_authority_v3_driver import build_admin_identity_vault
         raw_policies = document['identityPublicKeys']
         if not isinstance(raw_policies, list) or len(raw_policies) != 3:
             raise ValueError('saved consent needs all three exact identity policies')
-        parsed = [PublicIdentity.model_validate(row) for row in raw_policies]
+        policy_model = MainnetPublicIdentity if policies[0].network=="mainnet" else PublicIdentity
+        parsed = [policy_model.model_validate(row) for row in raw_policies]
         if [row.slot for row in parsed] != [0, 1, 2]:
             raise ValueError('saved identity policy slots changed')
         policies = tuple(build_admin_identity_vault(slot=row.slot,
             launcher_id=initial.identity_vaults[row.slot].launcher_id,
-            authority_launcher_id=initial.authority_launcher_id, network='testnet11',
+            authority_launcher_id=initial.authority_launcher_id, network=initial.identity_vaults[0].network,
             daily_compressed_pubkey=bytes.fromhex(row.daily_public_key[2:]),
             recovery_bls_pubkey=bytes.fromhex(row.recovery_public_key[2:])) for row in parsed)
     if len(document['identityTips']) != 3:
@@ -261,12 +266,37 @@ def restore_consent(document,initial):
     prepared=PreparedAdministratorAction(bytes32.from_hexstr(request.generation_id),initial,admin,identities,
         bytes32.from_hexstr(document['review']['targetPuzzleHash']),request.kind,subject,
         document['review']['issuedAt'],request.coadministrator_slot).validate()
-    if [_challenge(c) for c in prepared.challenges()]!=document['challenges']:
+    if [_challenge(c,prepared) for c in prepared.challenges()]!=document['challenges']:
         raise ValueError('stored action differs from its exact public signing challenges')
     return prepared
 
 
-def _challenge(challenge):
+def _verify_member(challenge, signature, network):
+    if challenge.get('signerType') == 'chia_bls':
+        if network != 'mainnet' or challenge.get('typedData') is not None or challenge.get('digest') is not None:
+            raise ValueError('Unexpected native transaction signature')
+        from solslot_puzzles.eip712_helpers import genesis_challenge_for_network
+        pub = native.native_key(native.PREFIX + challenge['publicKey'])
+        message = bytes(bytes32.from_hexstr(challenge['delegatedPuzzleHash']) + bytes32.from_hexstr(challenge['coinId']) + genesis_challenge_for_network(network))
+        if h(message) != challenge['signingMessage']:
+            raise ValueError('Native signing message differs from the selected coin and network')
+        sig = G2Element.from_bytes(signature)
+        if sig == G2Element() or not AugSchemeMPL.verify(pub,message,sig):
+            raise ValueError('Signature does not authorize this exact Chia identity spend')
+        return bytes(sig)
+    return normalize_eip712_member_signature(signature=signature,digest=bytes32.from_hexstr(challenge['digest']),
+        compressed_pubkey=bytes.fromhex(challenge['publicKey'][2:]))
+
+
+def _challenge(challenge, prepared=None):
+    if challenge.signer_type == 'chia_bls':
+        if challenge.network != 'mainnet' or prepared is None:
+            raise ValueError('Missing exact mainnet Chia signing package')
+        spend = prepared.signing_coin_spend(challenge.slot)
+        return {'slot':challenge.slot,'coinId':h(challenge.coin_id),'delegatedPuzzleHash':h(challenge.delegated_hash),
+            'signerType':'chia_bls','publicKey':h(challenge.public_key),'digest':None,'typedData':None,
+            'signingMessage':h(challenge.signing_message),'coinSpends':[spend.to_json_dict()]}
+
     return {'slot':challenge.slot,'coinId':h(challenge.coin_id),'delegatedPuzzleHash':h(challenge.delegated_hash),
         'digest':h(challenge.digest),'publicKey':h(challenge.public_key),'typedData':challenge.typed_data()}
 
@@ -289,8 +319,7 @@ def reviewed_statutes_bill(request, chain, *, now=None):
 
 
 async def consent_inputs_unchanged(document,provider):
-    if (await provider.get_network_info_primary()).get('network_name')!='testnet11':
-        raise ValueError('consent requires the primary Testnet11 node')
+    await native.check_primary_network(provider,document['review'].get('network','testnet11'))
     if document['request'].get('proposalKind')=='MINT_TEST_ONLY':
         expected=[read_confirmed_coin(raw,Coin.from_json_dict(raw['coin']).name()) for raw in document['confirmedInputs']]
         identities=list(dict.fromkeys(h(r.coin.name()) for r in expected));observed={}
@@ -325,7 +354,8 @@ async def consent_inputs_unchanged(document,provider):
 
 async def prepare_consent(request,*,anchor,provider,store,clock=time.time,settings=None,collections=None,mint_reviews=None,index=None,admission=None):
     request=ConsentRequest.model_validate_json(request.model_dump_json(by_alias=True))
-    if request.generation_id!=store.generation_id or bytes32.from_hexstr(request.generation_id)!=anchor.issuance.generation:
+    if (request.generation_id!=store.generation_id or bytes32.from_hexstr(request.generation_id)!=anchor.issuance.generation
+            or anchor.administrator is None or anchor.administrator.identity_vaults[0].network!=getattr(store,'network','testnet11')):
         raise ValueError('consent belongs to another generation')
     saved=store.reviewed_request(request,int(clock()))
     if saved:return saved # Explicit retry recovers the original clock even offline.
@@ -408,7 +438,7 @@ async def prepare_consent(request,*,anchor,provider,store,clock=time.time,settin
             target=chain.governance.current.coin.puzzle_hash if bill is not None else chain.registry.current.coin.puzzle_hash
             prepared=PreparedAdministratorAction(anchor.issuance.generation,anchor.administrator,current,identities,
                 target,request.kind,subject,issued,request.coadministrator_slot).validate()
-            review={'generationId':request.generation_id,'network':'testnet11','kind':request.kind,
+            review={'generationId':request.generation_id,'network':anchor.administrator.identity_vaults[0].network,'kind':request.kind,
                 'request':request.document(),
                 'requestKey':request.request_key,'requestDigest':request.digest,'createdAt':now,
                 'issuedAt':issued,'expiresAt':now+ADMIN_APPROVAL_SECONDS,'feeCapMojos':str(request.fee_cap_mojos),
@@ -442,7 +472,7 @@ async def prepare_consent(request,*,anchor,provider,store,clock=time.time,settin
                 'authorityTip':_tip_document(current),'identityTips':[{'coin':t.coin.to_json_dict(),
                     'parentSpend':t.parent.to_json_dict()} for t in identities],
                 'confirmedInputs':[raw_record(r) for r in records],
-                'challenges':[_challenge(c) for c in prepared.challenges()]}
+                'challenges':[_challenge(c,prepared) for c in prepared.challenges()]}
             if policies != anchor.administrator.identity_vaults:
                 document['identityPublicKeys'] = [{'slot':p.slot,
                     'dailyPublicKey':h(p.daily_compressed_pubkey),

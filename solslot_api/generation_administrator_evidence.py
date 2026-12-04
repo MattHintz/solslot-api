@@ -80,8 +80,8 @@ class GenerationAdministratorEvidence:
 async def resolve_generation_administrators(initial:GenesisAdminAuthorityV3,*,provider):
     validate_frozen_administrator(initial)
     async with asyncio.timeout(40):
-        if (await provider.get_network_info_primary()).get('network_name')!='testnet11':
-            raise ValueError('administrator observation requires the primary Testnet11 node')
+        from .native_admin_identity import check_primary_network
+        await check_primary_network(provider, initial.identity_vaults[0].network)
         authority=await _history(provider,initial.authority_launcher_id,initial.inner_puzzle,lambda s:s,
             lambda inner,spend:administrator_successor(spend,inner,initial.authority_launcher_id))
         current=parse_inner_puzzle(authority.state)

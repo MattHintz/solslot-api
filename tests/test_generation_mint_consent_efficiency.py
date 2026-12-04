@@ -113,7 +113,7 @@ async def test_mint_input_rechecks_keep_every_record_with_at_most_five_primary_r
         try:await asyncio.sleep(0);seen.append(identity);return catalog[identity]
         finally:active-=1
     provider=SimpleNamespace(get_network_info_primary=AsyncMock(return_value={'network_name':'testnet11'}),get_coin_record_by_name_primary=read)
-    document={'request':{'proposalKind':'MINT_TEST_ONLY'},'confirmedInputs':records+[records[0]]}
+    document={'review':{'network':'testnet11'},'request':{'proposalKind':'MINT_TEST_ONLY'},'confirmedInputs':records+[records[0]]}
     await consents.consent_inputs_unchanged(document,provider)
     assert len(seen)==205 and len(set(seen))==205 and 1<peak<=5 and active==0
     catalog[next(iter(catalog))]={**records[0],'spent':True,'spent_block_index':2}
@@ -130,7 +130,8 @@ async def test_mint_deadline_is_typed_before_the_actual_45_second_gateway(monkey
         'proposalKind':'MINT_TEST_ONLY','mintReviewId':'0x'+'22'*32,'coadministratorSlot':1,'feeCapMojos':1000,
         'expectedInputs':{**{k:'0x'+'33'*32 for k in ('registry','governance','holdings')},'components':{'0x'+'44'*32:'0x'+'55'*32}}})
     store=SimpleNamespace(generation_id=generation,reviewed_request=Mock(return_value=None),save=Mock())
-    anchor=SimpleNamespace(issuance=SimpleNamespace(generation=bytes32.from_hexstr(generation)),administrator=object())
+    anchor=SimpleNamespace(issuance=SimpleNamespace(generation=bytes32.from_hexstr(generation)),
+        administrator=SimpleNamespace(identity_vaults=(SimpleNamespace(network='testnet11'),)*3))
     async def blocked(*a,**k):await asyncio.Future()
     monkeypatch.setattr(consents,'checked_mint_chain_cache',blocked)
     original=asyncio.timeout;limits=[]

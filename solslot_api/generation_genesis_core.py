@@ -40,6 +40,7 @@ from solslot_puzzles.generation_registry import Registry
 from solslot_puzzles.generation_sgt import TOTAL_SGT, InitialIssuance, build_initial_issuance, ledger_inner
 from solslot_puzzles.generation_transactions import NativeOperation, SingletonTip
 from solslot_puzzles.holdings import quorum
+from . import native_admin_identity as native_admin
 from .generation_chain_evidence import GenerationChainAnchor
 from .generation_preparation import PreparationModel, GenerationPreparation, commitment, detached_preparation
 from .generation_recipient_evidence import RecipientEvidence, issuance_plan_from_recipients
@@ -77,11 +78,16 @@ class GenerationCoreArtifact(PreparationModel):
             if name=='price_oracle_public_keys' and not self.price_oracle_public_keys:continue
             values = getattr(self, name)
             size = 66 if name == 'daily_public_keys' else 96
-            if len(set(values)) != 3 or any(not re.fullmatch(r'0x[0-9a-f]{'+str(size)+r'}', v) for v in values):
+            pattern = r'0x[0-9a-f]{'+str(size)+r'}'
+            if name == 'daily_public_keys' and getattr(self, 'network', None) == 'mainnet':
+                pattern = r'0x(?:[0-9a-f]{66}|[0-9a-f]{96})'
+            if len(set(values)) != 3 or any(not re.fullmatch(pattern, v) for v in values):
                 raise ValueError('core artifact requires three distinct canonical public keys per role')
             for value in values:
                 raw = bytes.fromhex(value[2:])
-                if name == 'daily_public_keys':
+                if name == 'daily_public_keys' and len(raw) == 48:
+                    native_admin.native_key(native_admin.PREFIX + value)
+                elif name == 'daily_public_keys':
                     key = keys.PublicKey.from_compressed_bytes(raw)
                     if key.to_compressed_bytes() != raw:
                         raise ValueError('administrator public key is not canonical')
@@ -118,6 +124,8 @@ class MainnetGenerationLaunchArtifact(GenerationLaunchArtifact):
 
     @model_validator(mode='after')
     def validate_reserve_settlement(self):
+        if set(self.daily_public_keys) & set(self.recovery_public_keys):
+            raise ValueError('Daily Chia keys and recovery keys must be distinct')
         from . import mainnet_reserve_identity as identity
         expected = identity.CHIA_CAT if self.primary_payment_profile == identity.PROFILE else None
         if self.reserve_settlement_asset != expected:
@@ -238,8 +246,11 @@ def _graph(preparation, artifact, evidence, *, trusted_preparation_hash, trusted
             or art.preparation_manifest != prep.manifest_hash or art.generation_id != prep.generation_id):
         raise ValueError('genesis core requires the exact separately reviewed preparation and artifact')
     for admin, public_key in zip(prep.administrators, art.daily_public_keys, strict=True):
-        key = keys.PublicKey.from_compressed_bytes(bytes.fromhex(public_key[2:]))
-        if '0x'+key.to_canonical_address().hex() != admin.wallet:
+        if prep.network == 'mainnet' and native_admin.is_native(admin.wallet):
+            matches = bytes(native_admin.native_key(admin.wallet)) == bytes.fromhex(public_key[2:])
+        else:
+            matches = len(public_key) == 68 and '0x'+keys.PublicKey.from_compressed_bytes(bytes.fromhex(public_key[2:])).to_canonical_address().hex() == admin.wallet
+        if not matches:
             raise ValueError('authority daily key does not match the frozen administrator wallet')
     plan = issuance_plan_from_recipients(prep, evidence)
     if any(type(r.confirmed_height) is not int or r.confirmed_height <= 0

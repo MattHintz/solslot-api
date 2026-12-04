@@ -750,8 +750,8 @@ def validate_server_hardening_at_startup(settings: "Settings") -> None:
 
     expected_evm_chain_id = 1 if settings.network == "mainnet" else 11155111
     expected_evm_chain_ids = {expected_evm_chain_id}
-    if settings.mainnet_founder_enrollment_only:
-        expected_evm_chain_ids = {1, 8453}  # exact founder chain is bound by the independently selected manifest
+    if settings.mainnet_founder_enrollment_only or settings.mainnet_confirmed_admin_only:
+        expected_evm_chain_ids = {8453}  # Base was selected for the mainnet administrator sign-in.
     permit_metadata = (settings.enrollment_permit_release_identity,
         settings.enrollment_permit_issuer_key_ref, settings.enrollment_permit_identity_client_id)
     if any(permit_metadata):
@@ -1032,6 +1032,7 @@ class Settings(BaseSettings):
     # remains closed. It exposes preparation and signed review only; dynamic
     # operation windows never override the hard environment flags above.
     launch_control_enabled: bool = False
+    mainnet_confirmed_admin_only: bool = False
     mainnet_founder_enrollment_only: bool = False
     mainnet_founder_allocation_path: str | None = None
     mainnet_founder_allocation_hash: str | None = Field(default=None, pattern=r"^0x[0-9a-f]{64}$")
@@ -1747,6 +1748,9 @@ class Settings(BaseSettings):
         if self.mainnet_founder_enrollment_only:
             from .mainnet_founder_enrollment import validate_founder_profile
             validate_founder_profile(self)
+        if self.mainnet_confirmed_admin_only:
+            from .mainnet_confirmed_admin import validate_profile
+            validate_profile(self)
         if self.deployment_generation_id is None:
             if self.generation_customer_enabled:
                 raise ValueError('customer registration requires a separate Testnet generation')
@@ -1760,7 +1764,7 @@ class Settings(BaseSettings):
         from .generation_storage import generation_path
         from .generation_context import generation_bytes
         generation_bytes(self.deployment_generation_id)
-        if self.network!='testnet11' and not self.mainnet_founder_enrollment_only:
+        if self.network!='testnet11' and not (self.mainnet_founder_enrollment_only or self.mainnet_confirmed_admin_only):
             raise ValueError('replacement generations require Chia Testnet11')
         # Explicit owned outputs only. Do not rewrite source evidence, keys,
         # private documents, recovery locations or the read-only old archive.

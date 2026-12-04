@@ -565,7 +565,7 @@ AuthType = Literal["evm", "chia_bls"]
 
 class AdminChallengeRequest(BaseModel):
     owner: str = Field(..., description="0x-prefixed Ethereum address (EVM) "
-                                        "or 0x-prefixed BLS G1 pubkey hex.")
+                                        "or chia_bls:0x followed by a lowercase compressed Chia public key.")
     auth_type: AuthType = Field("evm")
 
     @model_validator(mode="after")
@@ -578,7 +578,11 @@ class AdminChallengeRequest(BaseModel):
 class AdminChallengeResponse(BaseModel):
     nonce: str
     expires_at: int
-    typed_data: dict[str, Any]
+    typed_data: dict[str, Any] | None = None
+    wallet: str | None = None
+    signerType: Literal["chia_bls"] | None = None
+    message: str | None = None
+    messageHex: str | None = None
 
 
 class AdminLoginRequest(BaseModel):
@@ -604,7 +608,26 @@ class AdminRefreshResponse(BaseModel):
 
 
 # ── Endpoints ────────────────────────────────────────────────────────────────
-@router.post("/challenge", response_model=AdminChallengeResponse)
+def _native_desk_challenge(settings, wallet, challenge):
+    from . import native_admin_identity as native
+    from .generation_admission import current_admin_slots
+    if settings.network != "mainnet" or not settings.generation_chain_anchor_path or not settings.generation_chain_anchor_hash:
+        raise HTTPException(501, detail="Chia administrator sign-in requires confirmed mainnet authority.")
+    try:
+        key = "0x" + bytes(native.native_key(wallet)).hex()
+        slots = current_admin_slots(settings)
+        slot = next(s for s, identity in slots.items() if identity == (wallet, key))
+    except (ValueError, StopIteration) as exc:
+        raise HTTPException(403, detail="The selected Chia key is not a current administrator.") from exc
+    except (PublicArtifactMissing, PublicArtifactError) as exc:
+        raise HTTPException(503, detail="Current mainnet administrator evidence is unavailable.") from exc
+    return native.message("admin-sign-in", wallet=wallet, generation=settings.deployment_generation_id,
+        slot=slot+1, commitment=settings.generation_chain_anchor_hash,
+        fields={"preparationManifest":settings.generation_preparation_hash,"nonce":challenge.nonce,
+                "issuedAt":int(challenge.issued_at),"expiresAt":int(challenge.expires_at)})
+
+
+@router.post("/challenge", response_model=AdminChallengeResponse, response_model_exclude_none=True)
 async def admin_challenge(
     body: AdminChallengeRequest,
     request: Request,
@@ -647,6 +670,9 @@ async def admin_challenge(
             auth_type=body.auth_type,
             scope=ADMIN_LOGIN_SCOPE,
         )
+    elif settings.network == "mainnet":
+        proof = _native_desk_challenge(settings,body.owner,ch)
+        return AdminChallengeResponse(nonce=ch.nonce,expires_at=int(ch.expires_at),**proof)
     else:
         # BLS path: surface the same fields as a flat dict; the chia
         # wallet service in the portal will hash + sign these directly.
@@ -682,8 +708,7 @@ async def admin_login(
       404  nonce not found / already consumed / expired
       401  signature invalid / address mismatch
       403  recovered pubkey not in allowlist
-      501  auth_type=='chia_bls' (BLS verification deferred to a
-           later checkpoint; see the module-level comment)
+      501  native Chia login is unavailable outside the confirmed mainnet desk
     """
     if not _effective_admin_allowlist(settings):
         raise HTTPException(
@@ -691,11 +716,11 @@ async def admin_login(
             detail="Admin desk is disabled (no chain-verified admin records).",
         )
 
-    if body.auth_type == "chia_bls":
+    if body.auth_type == "chia_bls" and settings.network != "mainnet":
         raise HTTPException(
             status_code=status.HTTP_501_NOT_IMPLEMENTED,
             detail=(
-                "BLS admin login is reserved for a later checkpoint. "
+                "Native Chia administrator login is available on the confirmed mainnet desk only. "
                 "Use auth_type='evm' for now."
             ),
         )
@@ -708,16 +733,16 @@ async def admin_login(
             detail="Challenge not found / already consumed / expired.",
         )
 
-    typed_data = admin_login_typed_data(
-        owner_address=body.owner,
-        nonce_hex=ch.nonce,
-        issued_at=int(ch.issued_at),
-        settings=settings,
-        auth_type=body.auth_type,
-        scope=ADMIN_LOGIN_SCOPE,
-    )
+    if body.auth_type == "chia_bls":
+        from .native_admin_identity import verified
+        typed_data = _native_desk_challenge(settings, body.owner, ch)
+        verify = verified
+    else:
+        typed_data = admin_login_typed_data(owner_address=body.owner, nonce_hex=ch.nonce,
+            issued_at=int(ch.issued_at),settings=settings,auth_type=body.auth_type,scope=ADMIN_LOGIN_SCOPE)
+        verify = recover_evm_signer
     try:
-        recovery = recover_evm_signer(typed_data, body.signature)
+        recovery = verify(typed_data, body.signature)
     except Exception as e:
         # eth_keys raises BadSignature (which is *not* a ValueError) when
         # v/r/s components are out of range; eth_account raises a few
@@ -1002,8 +1027,10 @@ async def admin_session(
     The shared dependency verifies expiry and the current signed administrator
     roster on each request. This endpoint neither creates nor extends a session.
     """
-    if claims.auth_type != "evm" or claims.authority_slot not in range(3):
-        raise HTTPException(status_code=403, detail="A current EVM administrator session is required.")
+    from .native_admin_identity import is_native
+    if (claims.auth_type != "evm" and not (claims.auth_type == "chia_bls" and claims.generation_id
+            and is_native(claims.sub))) or claims.authority_slot not in range(3):
+        raise HTTPException(status_code=403, detail="A current administrator session is required.")
     response.headers["Cache-Control"] = "no-store"
     return AdminSessionResponse(owner=claims.sub, authority_slot=claims.authority_slot)
 

@@ -128,7 +128,8 @@ def test_mainnet_enrollment_will_not_adopt_existing_testnet_file(tmp_path):
         connect_generation_sqlite(":memory:",generation_id=h(2),generation_network="mainnet")
 
 
-def test_owner_claim_to_three_verified_invitations(tmp_path, monkeypatch):
+@pytest.mark.parametrize("native_slots", [(), (1, 3), (1, 2, 3)])
+def test_owner_claim_to_three_verified_invitations(tmp_path, monkeypatch, native_slots):
     """Each founder claims their own slot. No genesis spend, unlock or issued asset."""
     import os
     # Use an isolated process profile, without the suite-wide Testnet write flags.
@@ -164,15 +165,26 @@ def test_owner_claim_to_three_verified_invitations(tmp_path, monkeypatch):
     with patch("solslot_api.genesis.get_settings",return_value=production):
         for slot in (1,2,3):
             key=Account.create()
+            from chia_rs import AugSchemeMPL
+            from chia.types.blockchain_format.program import Program
+            native = slot in native_slots
+            bls = AugSchemeMPL.key_gen(bytes([slot])*32)
+            address = "chia_bls:0x"+bytes(bls.get_g1()).hex() if native else key.address
+            def sign_review(review):
+                if not native:
+                    return "0x"+key.sign_message(encode_typed_data(full_message=review["typedData"])).signature.hex()
+                assert review["wallet"] == address and review["signerType"] == "chia_bls" and review["typedData"] is None
+                assert bytes.fromhex(review["messageHex"][2:]).decode() == review["message"]
+                digest = Program.to(("Chia Signed Message", review["message"].encode())).get_tree_hash()
+                return "0x"+bytes(AugSchemeMPL.sign(bls,digest)).hex()
             token=(claimed['ownerEnrollmentToken'] if slot==1 else call(issue_launch_invitation(slot,
                 InviteProfileRequest(displayName=f"Test founder {slot}"),production,st,owner))["invitationFragment"].split("=",1)[1])
-            review=call(prepare_launch_invitation(InvitationPrepareRequest(token=token,wallet=key.address),st))
+            review=call(prepare_launch_invitation(InvitationPrepareRequest(token=token,wallet=address),st))
             assert review["slot"]==slot and review["ceremonyBinding"]==dict(ceremonyId=h(2),evmChainId=8453,generationId=h(2))
-            sign=lambda data:"0x"+key.sign_message(encode_typed_data(full_message=data)).signature.hex()
-            assert call(accept_invitation(InvitationAcceptRequest(token=token,wallet=key.address,signature=sign(review["typedData"])),st))["enrolled"]
-            challenge=call(resume_challenge(ResumeChallengeRequest(wallet=key.address),production,st))
+            assert call(accept_invitation(InvitationAcceptRequest(token=token,wallet=address,signature=sign_review(review)),st))["enrolled"]
+            challenge=call(resume_challenge(ResumeChallengeRequest(wallet=address),production,st))
             result=Response()
-            signed=ResumeLoginRequest(wallet=key.address,nonce=challenge["nonce"],signature=sign(challenge["typedData"]))
+            signed=ResumeLoginRequest(wallet=address,nonce=challenge["nonce"],signature=sign_review(challenge))
             assert call(resume_login(signed,result,production,st))["slot"]==slot
             from http.cookies import SimpleCookie
             cookie=SimpleCookie();cookie.load(result.headers["set-cookie"])

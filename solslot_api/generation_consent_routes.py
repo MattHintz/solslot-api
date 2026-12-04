@@ -20,7 +20,7 @@ def _services(request,settings,*,write=False):
     store=getattr(request.app.state,'generation_consents',None)
     index=getattr(request.app.state,'generation_index',None)
     provider=getattr(request.app.state,'coinset',None)
-    if (store is None or settings.network!='testnet11' or store.generation_id!=settings.deployment_generation_id
+    if (store is None or settings.network not in ('testnet11','mainnet') or getattr(store,'network','testnet11')!=settings.network or store.generation_id!=settings.deployment_generation_id
             or (write and (index is None or index.anchor.administrator is None or provider is None))):
         raise HTTPException(503,detail={'code':'GENERATION_CONSENT_NOT_READY',
             'message':'The exact generation approval review is not configured yet.'})
@@ -44,7 +44,7 @@ def _failure(exc):
 @router.get('')
 def list_consents(request:Request,settings:Annotated[Settings,Depends(get_settings)]):
     store,_,_=_services(request,settings)
-    try:return {'generationId':store.generation_id,'network':'testnet11','reviews':store.recent(int(time.time()))}
+    try:return {'generationId':store.generation_id,'network':settings.network,'reviews':store.recent(int(time.time()))}
     except (ValueError,OSError,sqlite3.Error) as exc:raise _failure(exc) from exc
 
 
@@ -52,6 +52,8 @@ def list_consents(request:Request,settings:Annotated[Settings,Depends(get_settin
 async def prepare_review(body:ConsentRequest,request:Request,settings:Annotated[Settings,Depends(get_settings)]):
     store,index,provider=_services(request,settings,write=True)
     source={'settings':settings}
+    if settings.network=='mainnet' and body.proposal_kind=='MINT_TEST_ONLY':
+        raise HTTPException(403,detail={'code':'TEST_MINT_DISABLED_ON_MAINNET'})
     try:
         if body.proposal_kind=='MINT_TEST_ONLY':
             source={'settings':settings,'collections':get_collection_store(settings),
@@ -82,7 +84,7 @@ async def prepare_collection_valuation(body:ConsentRequest,request:Request,
 
 
 class ConsentSignature(Model):
-    signature:str=Field(pattern=r'^0x[0-9a-fA-F]{128}([0-9a-fA-F]{2})?$')
+    signature:str=Field(pattern=r'^0x(?:[0-9a-fA-F]{128}(?:[0-9a-fA-F]{2})?|[0-9a-fA-F]{192})$')
 
 
 @router.post('/{identity}/sign')
@@ -93,7 +95,9 @@ async def sign_review(body:ConsentSignature,request:Request,
     try:
         document=store.document(identity)
         challenge=next((c for c in document['challenges'] if c['slot']==claims.authority_slot),None)
-        if (claims.generation_id!=store.generation_id or claims.auth_type!='evm' or challenge is None
+        if (claims.generation_id!=store.generation_id or challenge is None
+                or claims.auth_type!=challenge.get('signerType','evm')
+                or (claims.auth_type=='chia_bls' and claims.sub!='chia_bls:'+challenge['publicKey'])
                 or claims.compressed_pubkey!=challenge['publicKey']):
             raise ValueError('session is not the exact assigned current administrator wallet')
         return await sign_consent(identity,claims.authority_slot,bytes.fromhex(body.signature[2:]),

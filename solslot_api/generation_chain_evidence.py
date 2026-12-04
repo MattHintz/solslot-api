@@ -206,6 +206,7 @@ class GenerationChainEvidence:
     snapshots: dict[bytes32, tuple[HoldingsTree, int]]
     tickets: tuple[dict, ...]
     economic_components: dict[bytes32,SingletonHistory] = field(default_factory=dict)
+    network: str = 'testnet11'
 
     @property
     def current_records(self):
@@ -273,7 +274,7 @@ class GenerationChainEvidence:
                 'stage':'VOTING' if active.opened_at else 'CONFIRMING_OPENING',
                 'selectionRule':'Only complete, unspent holdings from the opening snapshot can vote. '
                     'Transferred, split, merged or newly delivered outputs become eligible at the next proposal.'}
-        return {'generationId':h(gov.sgt.generation),'network':'testnet11','checkedAt':checked_at,
+        return {'generationId':h(gov.sgt.generation),'network':self.network,'checkedAt':checked_at,
             'active':bool(gov.active or registry.pending or registry.reopening),
             **({'defaultVotingSeconds': gov.proposal_duration()} if gov.kernel_revision in (2, 3, 4) else {}),
             'exchangeFees':fees,
@@ -324,8 +325,8 @@ async def _tickets(registry, provider):
 
 async def current_evidence_unchanged(evidence: GenerationChainEvidence, *, provider) -> bool:
     """Cheap idle check: no puzzle downloads/replay when all tips are unchanged."""
-    if (await provider.get_network_info_primary()).get('network_name')!='testnet11':
-        raise ValueError('generation reconciliation requires the primary Testnet11 node')
+    from .native_admin_identity import check_primary_network
+    await check_primary_network(provider,evidence.network)
     if not await _records_unchanged(evidence.current_records,provider):return False
     return await _tickets(evidence.registry.state,provider)==evidence.tickets
 
@@ -347,8 +348,9 @@ async def _records_unchanged(records,provider):
 
 async def resolve_generation_chain(anchor: GenerationChainAnchor, *, provider) -> GenerationChainEvidence:
     async with asyncio.timeout(30):
-        if (await provider.get_network_info_primary()).get('network_name')!='testnet11':
-            raise ValueError('generation reconciliation requires the primary Testnet11 node')
+        from .native_admin_identity import check_primary_network
+        network = anchor.administrator.identity_vaults[0].network if anchor.administrator is not None else 'testnet11'
+        await check_primary_network(provider,network)
         def registry_project(state,spend):
             t=reconstruct_registry_successor(spend,state)
             return t.after,t.successor,t
@@ -407,7 +409,7 @@ async def resolve_generation_chain(anchor: GenerationChainAnchor, *, provider) -
         # or reorg. Idle polling subsequently needs only the three tip records.
         records=tuple(record for history in (registry,governance,holdings,*economic.values()) for record in history.records)
         if not await _records_unchanged(records,provider):raise ValueError('generation history changed during reconciliation')
-        result=GenerationChainEvidence(registry,governance,holdings,snapshots,await _tickets(registry.state,provider),economic)
+        result=GenerationChainEvidence(registry,governance,holdings,snapshots,await _tickets(registry.state,provider),economic,network)
         if not await current_evidence_unchanged(result,provider=provider):
             raise ValueError('generation tips changed during reconciliation')
         return result
