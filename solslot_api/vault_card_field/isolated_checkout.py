@@ -102,6 +102,32 @@ def create_facade(route, settings, *, original_session_transport, card_transport
         return Response(content=result.content, status_code=result.status_code, media_type="application/json",
                         headers=private_headers)
 
+    def closed():
+        return HTTPException(503, "New card checkout is temporarily unavailable.", headers=private_headers)
+
+    def closed_receipt(reply):
+        # A closed gate still permits the verified owner to read an existing non-actionable receipt.
+        # The private worker can produce a quote for this same purchase ID before an order exists.
+        if reply.status_code != 200:
+            raise closed()
+        try:
+            row = reply.json()
+            matches = (
+                row["schema"], row["network"], row["mode"], row["generationId"],
+                row["vaultLauncherId"], row["collectionId"], row["purchaseId"], row["batchHash"],
+            ) == (
+                "solslot.vault-card-order.v1", "testnet11", "test", route.generation,
+                route.vault, route.collection, route.purchase, route.batch,
+            )
+            if (not matches or row["reservationRequested"] is not True or row.get("checkoutUrl") is not None
+                    or not (row["paymentReceived"] is True or row["state"] in {
+                        "AWAITING_RESERVATION", "PROCESSING", "DELIVERED", "EXPIRED", "REFUNDED", "REVIEW_REQUIRED",
+                    })):
+                raise closed()
+        except (KeyError, TypeError, ValueError):
+            raise closed() from None
+        return forward(reply)
+
     async def buyer(request, click=None):
         if request.query_params.multi_items() not in ([], [("purchase",route.purchase)]) or (click and request.url.query):
             raise HTTPException(404, "Other purchase")
@@ -117,7 +143,10 @@ def create_facade(route, settings, *, original_session_transport, card_transport
             if click:
                 now = int(clock())
                 ready = opening()
-                if (not ready or now >= route.intake_end
+                if not ready:
+                    # A stale or closed operational selection cannot initiate or resume a provider action.
+                    raise closed()
+                if (now >= route.intake_end
                         or (intake is not None and not intake.admit(click.intent, now, preflight_ready=ready))):
                     # Opening the original paid-provider URL after intake is a read. The private
                     # checkout also enforces the durable buyer deadline immediately before creation.
@@ -129,9 +158,16 @@ def create_facade(route, settings, *, original_session_transport, card_transport
                     if (saved.get("purchaseId") != route.purchase or saved.get("state") != "CHECKOUT_OPEN"
                             or type(saved.get("paymentExpiresAt")) is not int or now >= saved["paymentExpiresAt"]):
                         raise HTTPException(409, "New checkout closed")
+                if not opening():
+                    raise closed()
                 result = await internal.post(canonical+"/checkout", json=click.model_dump(),
                                              headers={"authorization":"Bearer "+token, "origin":route.origin})
             else:
+                if not opening():
+                    # Query the saved receipt only. Never fall back to a new quote on a closed selection.
+                    saved = await internal.get(canonical, params={"purchase": route.purchase},
+                                               headers={"authorization": "Bearer " + token})
+                    return closed_receipt(saved)
                 result = await internal.get(canonical, params=list(request.query_params.multi_items()),
                                             headers={"authorization":"Bearer "+token})
                 # The dedicated order page can open before the first buyer click has saved an order.
@@ -143,6 +179,9 @@ def create_facade(route, settings, *, original_session_transport, card_transport
                         if (quote.get("purchaseId"), quote.get("batchHash"), quote.get("vaultLauncherId"),
                                 quote.get("collectionId")) == (route.purchase, route.batch, route.vault, route.collection):
                             result = original
+                # The operator can withdraw readiness while the authenticated read is in flight.
+                if not opening():
+                    return closed_receipt(result)
         return forward(result)
 
     @app.get(external)
