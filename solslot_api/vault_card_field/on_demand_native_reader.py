@@ -41,7 +41,12 @@ def note_heights(r):
 def valid_coin(r,id):
  if r is not None:check(txid(r)==id);note_heights(r)
  return r
-def fees():return tuple(Coin(bytes32.from_hexstr(SOURCE),bytes32.from_hexstr(PUZZLE),n) for n in CHILDREN)
+def fees(b=None):
+ from . import reference_card_profile as ref
+ if b and b.get('schema')==ref.SCHEMA:
+  bindings.check(b)
+  return tuple(ref.coins().values())
+ return tuple(Coin(bytes32.from_hexstr(SOURCE),bytes32.from_hexstr(PUZZLE),n) for n in CHILDREN)
 class Trace:
  """Only the original native reconstruction program can populate this index. Caller values never seed it."""
  def __init__(self,orig):
@@ -80,7 +85,7 @@ class NativeSurface:
    now=self.clock()
    if self.saved and self.saved[0]==pin and 0<=now-self.saved[1]<20:return self.saved[2]
    info,state=await asyncio.gather(p.get_network_info_primary(),p.get_blockchain_state_primary());tip=parse_peak(info,state,'testnet11')
-   bits=dict(known={b['vaultCoinId'],*b['originalCoinIds'],*b['reservedCoinIds'],*(hx(c.name()) for c in fees())},reads={},heights={tip[0]},headers={tip[1]},tip=tip,unlocked=set(),receipts=set())
+   bits=dict(known={b['vaultCoinId'],*b['originalCoinIds'],*b['reservedCoinIds'],*(hx(c.name()) for c in fees(b))},reads={},heights={tip[0]},headers={tip[1]},tip=tip,unlocked=set(),receipts=set())
    self.saved=(pin,self.clock(),bits);return bits
  async def issuance(self,b,p,settings,anchor,v):
   # The two fixed deed inputs, their committed successors, fee coins and public receipts remain individually
@@ -95,7 +100,7 @@ class NativeSurface:
    if self.saved and self.saved[2] is v:self.saved=(self.saved[0],self.clock(),v)
  async def derived(self,b,p,v):
   # Only canonical first children of the selected reserved singleton coins and the specific receipt-parent fee coin may be added.
-  parents=[*(('deed',n) for n in b['reservedCoinIds']),('receipt',hx(fees()[1].name()))]
+  parents=[*(('deed',n) for n in b['reservedCoinIds']),('receipt',hx(fees(b)[1].name()))]
   async def each(kind,id):
    r=valid_coin(await p.get_coin_record_by_name_primary(id),id)
    if not r:return
@@ -129,12 +134,12 @@ class NativeSurface:
   v=await self.view(b,p,settings,anchor)
   if op=='expected_child':
    d=args[0];check(type(d) is dict and set(d)=={'parent_coin_info','puzzle_hash','amount'});c=Coin.from_json_dict(d);par=hx(c.parent_coin_info)
-   if par not in b['reservedCoinIds'] and par!=hx(fees()[1].name()) and par not in v['receipts'] and 'successors' not in v['unlocked']:await self.derived(b,p,v)
-   check((par==hx(fees()[1].name()) and c.amount==2) or (par in b['reservedCoinIds'] and c.amount==1) or (par in v['receipts'] and c.amount==1 and hx(c.puzzle_hash) in (b['scope']['technologyFeePuzzleHash'],b['scope']['primaryProceedsPuzzleHash'])))
+   if par not in b['reservedCoinIds'] and par!=hx(fees(b)[1].name()) and par not in v['receipts'] and 'successors' not in v['unlocked']:await self.derived(b,p,v)
+   check((par==hx(fees(b)[1].name()) and c.amount==2) or (par in b['reservedCoinIds'] and c.amount==1) or (par in v['receipts'] and c.amount==1 and hx(c.puzzle_hash) in (b['scope']['technologyFeePuzzleHash'],b['scope']['primaryProceedsPuzzleHash'])))
    id=hx(c.name());r=valid_coin(await p.get_coin_record_by_name_primary(id),id)
    if r:
     check(Coin.from_json_dict(r['coin'])==c);v['heights'].update(note_heights(r));v['known'].add(id)
-    if par==hx(fees()[1].name()):v['receipts'].add(id)
+    if par==hx(fees(b)[1].name()):v['receipts'].add(id)
    return r
   if op in ('estimate','advice'):
    cost,seconds=args;check(type(cost) is int and 1<=cost<=11_000_000_000 and type(seconds) is int and 1<=seconds<=3600)
@@ -152,7 +157,7 @@ class NativeSurface:
     if not r:return None
     check(Coin.from_json_dict(r['coin'])==c);v['heights'].update(note_heights(r))
     return r if not r['spent_block_index'] and r.get('spent') is False else None
-   return [r for r in await asyncio.gather(*(one(c) for c in fees())) if r]
+   return [r for r in await asyncio.gather(*(one(c) for c in fees(b))) if r]
   if op in ('coin','reveal','pending','spend_input'):
    id=args[0];hist=(op,*args) if op=='reveal' else (op,id)
    if id not in v['known'] and hist not in v['reads'] and 'successors' not in v['unlocked']:await self.derived(b,p,v)
@@ -162,7 +167,7 @@ class NativeSurface:
     check(hist in v['reads']);return v['reads'][hist]
    r=valid_coin(await p.get_coin_record_by_name_primary(id),id)
    if r:v['heights'].update(note_heights(r))
-   if op=='spend_input':check(id in ({*b['originalCoinIds'],*b['reservedCoinIds'],*(hx(c.name()) for c in fees())}| (v['known']-{b['vaultCoinId']})));return r
+   if op=='spend_input':check(id in ({*b['originalCoinIds'],*b['reservedCoinIds'],*(hx(c.name()) for c in fees(b))}| (v['known']-{b['vaultCoinId']})));return r
    if op=='coin':return r
    if op=='pending':
     check(type(args[1]) is list and len(args[1])<=3 and all(bindings.h32(v) for v in args[1]));return await scoped_pending(p.primary,id,args[1])
@@ -244,8 +249,8 @@ class FieldNativeReader:
   from ..stripe_delivery_worker import _prepared_from_binding
   tx=[];children={}
   if op.receipt_coin_id and op.receipt_puzzle_hash and op.receipt_funding_input_coin_id:
-   check(op.receipt_funding_input_coin_id==hx(fees()[1].name()))
-   c=Coin(fees()[1].name(),bytes32.from_hexstr(op.receipt_puzzle_hash),2);check(hx(c.name())==op.receipt_coin_id);children[op.receipt_coin_id]=c
+   check(op.receipt_funding_input_coin_id==hx(fees(self.binding)[1].name()))
+   c=Coin(fees(self.binding)[1].name(),bytes32.from_hexstr(op.receipt_puzzle_hash),2);check(hx(c.name())==op.receipt_coin_id);children[op.receipt_coin_id]=c
   for entry in (op.receipt_funding_exact_bundle,op.delivery_exact_bundle):
    if entry:
     packed=_prepared_from_binding(entry);bundle=SpendBundle.from_json_dict(entry['spendBundle']);tx.append(hx(bundle.name()))
@@ -260,7 +265,7 @@ class FieldNativeReader:
  async def get_puzzle_and_solution(self,id,height):return await self.req('reveal',id,height)
  get_puzzle_and_solution_primary=get_puzzle_and_solution
  async def get_coin_records_by_puzzle_hash(self,puzzle_hash,*,include_spent=False):
-  check(puzzle_hash==PUZZLE and not include_spent);return await self.req('fee_outputs')
+  check(puzzle_hash==hx(fees(self.binding)[0].puzzle_hash) and not include_spent);return await self.req('fee_outputs')
  get_coin_records_by_puzzle_hash_primary=get_coin_records_by_puzzle_hash
  async def get_mempool_items_by_coin_name(self,id):
   saved,_=self.retained();bound=self.local_bundle.get()

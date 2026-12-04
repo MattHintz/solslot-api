@@ -31,6 +31,9 @@ if os.getenv('SOLSLOT_ONE_NATIVE_CARD')=='1':
     from .on_demand_binding import load_binding
     _once=load_binding();_scope=_once['scope']
     if _once['releaseId']!=RELEASE:raise ValueError('Isolated original source differs')
+    from . import reference_card_profile as _ref
+    if _once['schema']==_ref.SCHEMA:
+        COMPANY_CHANGE,TREASURY=_ref.SOURCE,_ref.PUZZLE
     PURCHASE=_once['purchaseId'];BATCH=_once['batchHash']
     ACCESS_FROM=INTAKE_FROM=_scope['validFrom'];PAYMENT_END=_scope['paymentExpiresAt']
     NATIVE_END=_scope['expiresAt'];ACCESS_END=_once['recoveryExpiresAt']

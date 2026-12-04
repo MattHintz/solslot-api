@@ -122,7 +122,7 @@ class GuestFees:
         require(AugSchemeMPL.verify(self.till.key.wallet_pk,msg,G2Element.from_bytes(sig)),'Different enrolled wallet')
         return dict(signature=sig.hex())
 
-def serve_fees():
+def installed_fees():
     from . import authorization as terms
     from .journal_read import JournalView
     from .remote_wallet import FieldFeeWallet
@@ -132,13 +132,23 @@ def serve_fees():
     conf=installed_profile();s=get_settings();b=binding.load_binding();sc=scope_for(b,terms);key=terms.read_private(s.vault_card_field_client_key_file,32)
     require(s.network=='testnet11' and s.stripe_mode=='test' and (conf['purchaseId'],conf['release'],conf['batchHash'],conf['workerUid'])==(sc.purchase,sc.release,sc.batch,pwd.getpwnam('solslot-field-worker').pw_uid) and not s.vault_card_fee_seed_file,'Unrelated application profile')
     require(Path(conf['feeBindingDatabase']).name=='fee-bindings.sqlite3' and Path(conf['feeBindingDatabase']).parent.name=='fee','Unexpected fee journal')
-    pub=FieldFeeWallet('testnet11',bytes.fromhex(s.vault_card_field_fee_public_key.removeprefix('0x')),s.vault_card_field_fee_socket,key,roles=sc.coins,purchase=sc.purchase,release=sc.release)
+    from . import reference_card_profile as ref
+    expected_puzzle=ref.PUZZLE if b['schema']==ref.SCHEMA else terms.TREASURY
+    pub=FieldFeeWallet('testnet11',bytes.fromhex(s.vault_card_field_fee_public_key.removeprefix('0x')),s.vault_card_field_fee_socket,key,roles=sc.coins,purchase=sc.purchase,release=sc.release,expected_puzzle=expected_puzzle)
     def buyer_live():
         end=terms.buyer_deadline(s,sc.purchase)
         return type(end) is int and sc.intake_from<=end-900<=sc.intake_end-900 and end-900<=time.time()<end
     j=JournalView(purchases=s.payment_purchase_db_path,deliveries=s.stripe_delivery_db_path,funding=conf['fundingDatabase'],settings=s,till=pub,scope=sc,buyer_live=buyer_live)
-    p=OriginalPeerClient(os.environ['CREDENTIALS_DIRECTORY'])
-    auth=CoordinatingFees(b,sc,pub,j.resolve,conf['feeBindingDatabase'],p)
+    if b['schema']==ref.SCHEMA:
+        from .reference_fee_exchange import ReferenceCardFees
+        auth=ReferenceCardFees(b,sc,pub,j.resolve,conf['feeBindingDatabase'],inbox=ref.INBOX,wait=40)
+    else:
+        p=OriginalPeerClient(os.environ['CREDENTIALS_DIRECTORY'])
+        auth=CoordinatingFees(b,sc,pub,j.resolve,conf['feeBindingDatabase'],p)
+    return s,sc,auth,key,conf
+
+def serve_fees():
+    s,sc,auth,key,conf=installed_fees()
     with SignerSocket(s.vault_card_field_fee_socket,auth,key,conf['workerUid'],conf['socketGroup']) as server:
         server.timeout=1
         while time.time()<sc.recovery_end:server.handle_request()
