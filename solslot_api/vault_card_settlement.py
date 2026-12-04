@@ -135,7 +135,8 @@ class CurrentCardSignerProof:
         )
         rows = claim.delivery_items()
         check(
-            len(rows) == len(self.evidence.transitions) == 2,
+            len(rows) == len(self.evidence.transitions) == len(self.evidence.items) == len(o.deed_launcher_ids)
+            and tuple(row.deed_launcher_id for row in rows) == tuple(o.deed_launcher_ids),
             "Incomplete native settlement set",
         )
         for row, item, transition in zip(

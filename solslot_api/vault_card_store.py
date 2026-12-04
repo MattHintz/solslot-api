@@ -7,6 +7,7 @@ import sqlite3
 from contextlib import closing,contextmanager
 from dataclasses import asdict,dataclass,replace
 from pathlib import Path
+from .vault_card_basket import permits_quantity
 from .vault_card_window import V3_DELIVERY_GRACE_SECONDS, card_intake_deadline
 from .generation_storage import connect_generation_sqlite
 from solslot_puzzles.payment_artifacts_v3 import purchase_batch_from_json,purchase_batch_to_json
@@ -82,11 +83,11 @@ class VaultCardRecord:
             or self.expires_at!=batch.quote_expires_at or self.credential_root!=h(batch.zkpassport_root)
             or self.deed_launcher_ids!=tuple(h(a.deed_launcher_id) for a in batch.artifacts)
             or type(self.maximum_fee_per_stage_mojos) is not int or type(self.maximum_total_fee_mojos) is not int
-            or not 0 < self.maximum_fee_per_stage_mojos*5 <= self.maximum_total_fee_mojos
+            or not 0 < self.maximum_fee_per_stage_mojos*max(5, 3 + batch.quantity) <= self.maximum_total_fee_mojos
             or self.owner_auth_type not in (1,3) or self.policy_version < 2
             or not re.fullmatch(r"0x[0-9a-f]+",self.owner_key)
             or not re.fullmatch(r"(?:0x|sha256:)[0-9a-f]{64}",self.generation_anchor_hash)
-            or not re.fullmatch(r"0x[0-9a-f]{64}",self.bridge_policy_hash) or batch.quantity!=2 or len(self.original_coin_ids)!=batch.quantity or len(set(self.original_coin_ids))!=batch.quantity
+            or not re.fullmatch(r"0x[0-9a-f]{64}",self.bridge_policy_hash) or not permits_quantity(self.network,self.mode,self.bank_payment_configuration,batch.quantity) or len(self.original_coin_ids)!=batch.quantity or len(set(self.original_coin_ids))!=batch.quantity
             or len(self.reserved_coin_ids)!=batch.quantity or len(set(self.reserved_coin_ids))!=batch.quantity
             or any(not re.fullmatch("0x[0-9a-f]{64}",x) or int(x,16)==0 for x in (self.generation_id,self.release_id,self.generation_anchor_hash,self.technology_fee_puzzle_hash,self.primary_proceeds_puzzle_hash,self.vault_coin_id,*self.reserved_coin_ids,*self.original_coin_ids))
             or any(h(a.protocol_treasury_puzzle_hash)!=self.technology_fee_puzzle_hash or a.rail.name!="STRIPE" or a.purchase_kind.name!="DIRECT" or a.delivery_kind.name!="SMARTDEED" or h(a.collection_id)!=self.collection_id for a in batch.artifacts)):

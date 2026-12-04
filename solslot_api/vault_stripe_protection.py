@@ -9,7 +9,8 @@ from chia.types.coin_spend import make_spend
 from chia_rs import Coin, G2Element, SpendBundle
 from .vault_card_window import card_intake_deadline
 from .protocol_submission import PreparedProtocolBundle
-from .vault_card_funding_store import CardFundingJournal, ROLES, hx
+from .vault_card_funding_store import CardFundingJournal, hx
+from .vault_card_basket import funding_roles, require_mainnet_card_bundle_cost
 from .inventory_recovery import timeout_items, release_peak
 from .inventory_timeout_submission import (
     inspect_item,
@@ -40,7 +41,6 @@ def bound(order):
         doc[key] = list(doc[key])
     check(
         (order.network, order.mode) in {("testnet11", "test"), ("mainnet", "live")}
-        and len(order.deed_launcher_ids) == 2
         and order.currency == "usd",
         "Approved private card order differs",
     )
@@ -198,10 +198,12 @@ def reservation_fee(worker, order, scope):
         and 0 < fee <= scope.maximumFeePerStageMojos,
         "Reservation exceeds the order release or exact original funding",
     )
+    if order.network == "mainnet":
+        require_mainnet_card_bundle_cost(funded, stored.inventory_confirmation_height)
     cap = min(scope.maximumFeePerStageMojos, worker.submitter.policy.maximum_mojos)
     check(
-        cap > 0 and fee + 4 * cap <= scope.maximumTotalFeeMojos,
-        "Order release does not cover all five fee stages",
+        cap > 0 and fee + (2 + len(order.reserved_coin_ids)) * cap <= scope.maximumTotalFeeMojos,
+        "Order release does not cover every original fee stage",
     )
     return cap
 
@@ -264,12 +266,12 @@ async def _allocate_current_card_coverage(app, settings, order, *, now):
                 and old["till"] == worker.faucet.address_hex,
                 "Card allocation was already used or changed",
             )
-            for role in ROLES:
+            for role in funding_roles(binding):
                 await unspent(worker, old["coins"][role])
             return True
         excluded = {bytes(i.release_spend.coin.name()) for i in items}
-        coins = {"receipt_parent": await worker._select_faucet_coin(2)}
-        for role in ROLES[1:]:
+        coins = {"receipt_parent": await worker._select_faucet_coin(len(order.deed_launcher_ids))}
+        for role in funding_roles(binding)[1:]:
             excluded.update(bytes(c.name()) for c in coins.values())
             coins[role] = await worker.submitter._select_fee_coin(
                 cap, excluded_coin_ids=excluded, selection_purpose=None
@@ -315,7 +317,7 @@ async def current_card_coverage(app, settings, order, *, now):
                 await precharge_services(settings, worker, order)
             check(worker.recent_stripe_queue_pass(), "Worker observation is stale")
             await reservations(worker, order, now)
-            for role in ROLES:
+            for role in funding_roles(binding):
                 await unspent(worker, old["coins"][role])
             return checkout_readiness_seconds(order, now) > 0 and card(worker, order.purchase_id) == old
     except Exception:
@@ -472,16 +474,17 @@ async def card_receipt(worker, operation):
     check(row is not None, "Unknown card reservation")
     batch, receipt, terms = worker._receipt_terms(operation)
     check(
-        hx(batch.batch_hash) == row["binding"]["batch_hash"] and batch.quantity == 2,
+        hx(batch.batch_hash) == row["binding"]["batch_hash"] and batch.quantity == len(row["binding"]["reserved_coin_ids"]),
         "Card receipt batch changed",
     )
     puzzle = curry_purchase_batch_settlement_receipt(terms).get_tree_hash()
     parent = await signable(worker, row, "receipt_parent")
-    output = Coin(parent.name(), puzzle, 2)
-    conditions = [[51, puzzle, 2, [receipt.receipt_hash]]]
-    if parent.amount > 2:
+    check(parent.amount >= batch.quantity, "Card receipt funding is insufficient")
+    output = Coin(parent.name(), puzzle, batch.quantity)
+    conditions = [[51, puzzle, batch.quantity, [receipt.receipt_hash]]]
+    if parent.amount > batch.quantity:
         conditions.append(
-            [51, worker.faucet.address_puzzle_hash, int(parent.amount) - 2]
+            [51, worker.faucet.address_puzzle_hash, int(parent.amount) - batch.quantity]
         )
     program = Program.to(conditions)
     if row["binding"].get("bank_payment_configuration"):
@@ -523,19 +526,25 @@ def planned_bundle(worker, row, role):
             )
         return protocol
     check(
-        role in ("return_0", "return_1")
+        role in funding_roles(row["binding"])[3:]
         and row["state"] in ("RETURNING", "UNPAID_RETURNING", "BANK_RETURNING"),
         "Inventory return is unavailable",
     )
     items = timeout_items(records(worker), purchase)
-    index = int(role[-1])
+    index = int(role.removeprefix("return_"))
     check(
-        len(items) == 2
+        len(items) == len(row["binding"]["reserved_coin_ids"])
         and hx(items[index].release_spend.coin.name())
         == row["binding"]["reserved_coin_ids"][index],
         "Return input differs",
     )
     return SpendBundle([items[index].release_spend], G2Element())
+
+
+async def check_mainnet_prepared(worker, row, bundle):
+    if row["binding"]["network"] == "mainnet":
+        height, _ = await release_peak(worker.provider.primary, "mainnet")
+        require_mainnet_card_bundle_cost(bundle, height)
 
 
 async def prepare_stage(worker, purchase, role):
@@ -547,7 +556,9 @@ async def prepare_stage(worker, purchase, role):
         protocol = planned_bundle(worker, row, role)
         durable = journal.saved_stage(purchase, role, hx(protocol.name()))
         if durable:
-            return _prepared_from_binding(durable)
+            prepared = _prepared_from_binding(durable)
+            await check_mainnet_prepared(worker, row, prepared.bundle)
+            return prepared
         coin = await signable(worker, row, role)
         check(
             sum(c.amount for c in protocol.removals())
@@ -587,6 +598,7 @@ async def prepare_stage(worker, purchase, role):
             combined = SpendBundle.aggregate([protocol, subsidy])
             price = await worker.submitter._estimate_fee(combined)
             if price <= fee:
+                await check_mainnet_prepared(worker, row, combined)
                 result = PreparedProtocolBundle(combined, fee, hx(coin.name()))
                 journal.save_stage(purchase, role, protocol, result)
                 return result
@@ -616,7 +628,7 @@ class ReturnSubmitter:
         fee = raw["feeCoinId"]
         role = next(
             r
-            for r in ("return_0", "return_1")
+            for r in funding_roles(self.row["binding"])[3:]
             if hx(self.row["coins"][r].name()) == fee
         )
         prepared = await prepare_stage(self.worker, self.row["purchase"], role)
@@ -738,14 +750,14 @@ async def _return_inventory(app, settings, order, payment_id, *, now, unpaid, ve
     stored = records(worker)
     items = timeout_items(stored, order.purchase_id)
     check(
-        len(items) == 2
+        len(items) == len(row["binding"]["reserved_coin_ids"])
         and tuple(hx(i.release_spend.coin.name()) for i in items)
         == tuple(order.reserved_coin_ids)
         and tuple(hx(i.reservation_spend.coin.name()) for i in items) == tuple(order.original_coin_ids)
         and tuple(i.launcher for i in items) == tuple(order.deed_launcher_ids),
-        "Protected return pair differs",
+        "Protected return inventory differs",
     )
-    # Inspect the two actual parent spends even when a previous process marked the journal RELEASED.
+    # Check each actual parent spend even after a previous process recorded release.
     outcomes = [
         await inspect_item(primary, stored.get(order.purchase_id), item, peak)
         for item in items

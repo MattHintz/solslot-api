@@ -882,3 +882,48 @@ async def test_sgt_delivery_uses_governed_sale_coin_and_vault_destination(
         delivered = await worker._confirm_delivery(prepared)
         assert delivered.state == FINALIZED and delivered.finality.height == 50
         assert delivered.expected_sgt_output_coin_id == prepared.expected_sgt_output_coin_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("network,mode,scoped", [
+    ("mainnet", "live", False), ("mainnet", "test", False),
+    ("mainnet", "live", True), ("testnet11", "live", False),
+])
+async def test_unsupported_delivery_lane_never_starts_or_claims_an_order(tmp_path, network, mode, scoped):
+    from solslot_api.config import validate_card_settlement_services
+
+    store = StripeDeliveryStore(str(tmp_path / "delivery.db"))
+    worker = _worker(tmp_path, FakeProvider(), FakeSubmitter(), store)
+    paid = _queued(store)
+    worker.settings = worker.settings.model_copy(update={
+        "network": network, "stripe_mode": mode, "stripe_delivery_worker_enabled": not scoped,
+        "vault_card_delivery_enabled": scoped, "protocol_fee_funding_enabled": True,
+        "stripe_settlement_enabled": not scoped, "alpha_writes_enabled": True, "minting_enabled": True,
+    })
+    reason = "Testnet11 purchase admission" if network == "mainnet" else "Stripe test mode"
+    with pytest.raises(RuntimeError, match=reason):
+        validate_card_settlement_services(worker.settings)
+    with pytest.raises(StripeDeliveryError, match=reason):
+        await worker.start()
+    assert worker._task is None
+    assert not worker.recent_stripe_queue_pass()
+    for purchase_id in (None, paid.purchase_id):
+        assert await worker.reconcile_once(purchase_id) is None
+    assert store.get(paid.purchase_id) == paid
+    assert worker.exact_executor.calls == []
+    assert worker.submitter.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_mainnet_observation_and_founder_process_can_leave_delivery_disabled(tmp_path):
+    from solslot_api.config import validate_card_settlement_services
+
+    store = StripeDeliveryStore(str(tmp_path / "delivery.db"))
+    worker = _worker(tmp_path, FakeProvider(), FakeSubmitter(), store)
+    worker.config = replace(worker.config, enabled=False)
+    worker.settings = worker.settings.model_copy(update={"network": "mainnet", "stripe_mode": "live"})
+    validate_card_settlement_services(worker.settings)
+    await worker.start()
+    assert worker._task is None
+    assert await worker.reconcile_once() is None
+    assert worker.exact_executor.calls == []

@@ -54,7 +54,7 @@ from solslot_puzzles.vault_driver import (
     puzzle_for_p2_vault,
     puzzle_hash_for_p2_vault,
 )
-from .config import Settings
+from .config import Settings, payment_delivery_profile_error
 from .base_direct_settlement import build_direct_settlement_authorization
 from .credential_auth import require_minting_writes
 from .external_settlement import (
@@ -178,6 +178,9 @@ class StripeDeliveryWorker:
     async def start(self) -> None:
         if not self.config.enabled or (self._task and not self._task.done()):
             return
+        reason = payment_delivery_profile_error(self.settings)
+        if reason:
+            raise StripeDeliveryError(reason)
         self._stop.clear()
         self._task = asyncio.create_task(
             self._run_forever(), name="solslot-stripe-delivery"
@@ -221,6 +224,9 @@ class StripeDeliveryWorker:
         self,
         purchase_id: str | None = None,
     ) -> StripeDeliveryOperation | None:
+        if not self.config.enabled or payment_delivery_profile_error(self.settings):
+            self._last_healthy_queue_pass = 0.0
+            return None
         polling = purchase_id is None
         scoped_card = getattr(self.settings, "vault_card_delivery_enabled", False)
         current_card_id = None
@@ -327,6 +333,7 @@ class StripeDeliveryWorker:
 
     def recent_stripe_queue_pass(self) -> bool:
         return bool(self._task and not self._task.done() and not self._stop.is_set()
+                    and not payment_delivery_profile_error(self.settings)
                     and (self.current_card_order() is not None if getattr(self.settings,"vault_card_delivery_enabled",False)
                          else self._writes_are_open() and self.settings.stripe_settlement_enabled)
                     and self._last_healthy_queue_pass > 0
