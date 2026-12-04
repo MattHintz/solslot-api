@@ -197,6 +197,7 @@ async def test_paid_smartdeed_wakes_idle_worker_and_submits_prepared_receipt(tmp
     store = StripeDeliveryStore(str(tmp_path / "delivery.db"))
     worker = _worker(tmp_path, FakeProvider(), FakeSubmitter(), store)
     worker.config = replace(worker.config, interval_seconds=60.0)
+    worker.settings.stripe_settlement_enabled = True
     monkeypatch.setattr(worker, "_writes_are_open", lambda: True)
     monkeypatch.setattr(worker, "_rail_is_enabled", lambda operation: True)
     idle = asyncio.Event()

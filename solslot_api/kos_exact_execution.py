@@ -47,6 +47,11 @@ class ExactExecutionRequest:
     refund_continuation: tuple[bytes32, bytes32, bytes32] | None = None
 
 
+def delivery_execution_claim(receipt_hash: bytes32) -> bytes32:
+    """Keep the original payment receipt distinct from its exact deed delivery."""
+    return bytes32(hashlib.sha256(b"SOLSLOT_FIELD_CARD_KOS_DELIVERY_V1\x00" + bytes(receipt_hash)).digest())
+
+
 class KeyOfSolomonExactExecutor:
     def __init__(
         self,
@@ -176,10 +181,19 @@ class KeyOfSolomonExactExecutor:
             ) from exc
         if response.status_code // 100 != 2:
             detail = response.text.strip()[:512]
+            # This exact conflict is issued only after KOS finds an immutable
+            # execution for the same purchase and action. Other 409s include
+            # unavailable coins and must never select an older binding.
+            occupied = (
+                response.status_code == 409
+                and detail == "Exact protocol execution was not accepted: "
+                "purchase ID is already bound to another exact execution"
+            )
             raise ProtocolSubmissionError(
                 "Key of Solomon rejected the exact execution"
                 + (f": {detail}" if detail else ""),
                 submission_attempted=True,
+                code="KOS_EXISTING_EXECUTION" if occupied else "PROTOCOL_SUBMISSION_FAILED",
             )
         return {
             "executor": self.url,

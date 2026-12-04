@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import logging
 import math
@@ -84,9 +84,12 @@ from .kos_exact_execution import (
     ExactExecutionOutput,
     ExactExecutionRequest,
     KeyOfSolomonExactExecutor,
+    delivery_execution_claim,
 )
 from .payment_purchase_store import get_payment_purchase_store
-from .protocol_submission import PreparedProtocolBundle, ProtocolBundleSubmitter
+from .protocol_submission import (
+    PreparedProtocolBundle, ProtocolBundleSubmitter, ProtocolSubmissionError,
+)
 from .public_artifact import load_signed_public_artifact
 from .state import get_registry
 from .stripe_delivery_store import (
@@ -252,6 +255,8 @@ class StripeDeliveryWorker:
                     owner=self._owner,
                     lease_seconds=self.config.lease_seconds,
                     scoped_card=scoped_card, current_card_id=current_card_id,
+                    stripe_enabled=scoped_card or self.settings.stripe_settlement_enabled,
+                    base_enabled=not scoped_card and self.settings.payment_omnichain_enabled,
                 )
             )
             if operation is None or operation.state == FINALIZED:
@@ -1434,7 +1439,7 @@ class StripeDeliveryWorker:
                     operation.purchase_id,
                     exact_bundle=prepared.to_json(),
                 )
-                return await self.exact_executor.dispatch(request, prepared)
+                return await self._dispatch_retained_delivery(operation, request, prepared)
 
             from . import vault_stripe_protection as cover
             if cover.card(self,operation.purchase_id):
@@ -1461,7 +1466,7 @@ class StripeDeliveryWorker:
             )
             from . import vault_stripe_protection as cover
             await cover.verify_paid_dispatch(self,operation,exact_prepared)
-            await self.exact_executor.dispatch(request, exact_prepared)
+            await self._dispatch_retained_delivery(operation, request, exact_prepared)
             result = exact_prepared.to_json()
         result_bundle_id = _normalize_hex32(str(result["spendBundleId"]))
         if result_bundle_id != _hex32(exact_prepared.bundle.name()):
@@ -1485,6 +1490,33 @@ class StripeDeliveryWorker:
             fee_mojos=int(result["feeMojos"]),
             mempool_observed_at=observed_at,
         )
+
+    async def _dispatch_retained_delivery(
+        self,
+        operation: StripeDeliveryOperation,
+        request: ExactExecutionRequest,
+        prepared: PreparedProtocolBundle,
+    ) -> dict[str, Any]:
+        if self.settings.network != "mainnet" or operation.payment_rail != PAYMENT_RAIL_STRIPE:
+            return await self.exact_executor.dispatch(request, prepared)
+        if (
+            request.action != ExactExecutionAction.DELIVER
+            or request.purchase_id != bytes32.from_hexstr(operation.purchase_id)
+            or request.claim_hash != bytes32.from_hexstr(operation.receipt_hash)
+        ):
+            raise StripeDeliveryManualReview("Delivery differs from its saved Stripe receipt")
+        # Use the same receipt-to-delivery mapping as the Testnet card worker.
+        # Only the signed service request changes. The Chia bundle is immutable.
+        delivery = replace(request, claim_hash=delivery_execution_claim(request.claim_hash))
+        try:
+            return await self.exact_executor.dispatch(delivery, prepared)
+        except ProtocolSubmissionError as exc:
+            if exc.code != "KOS_EXISTING_EXECUTION":
+                raise
+        # An older sender may already hold this delivery under the original
+        # receipt key. It compares the complete original envelope byte for byte.
+        # Retrying with the saved key can only reconcile that existing binding.
+        return await self.exact_executor.dispatch(request, prepared)
 
     def _exact_execution_request(
         self,

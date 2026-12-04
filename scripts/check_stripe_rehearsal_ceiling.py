@@ -210,7 +210,105 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+async def observe_saved_mainnet_card(args, *, now, transport=None):
+    """Use the existing operator journal reader. Do not migrate, create or sign anything."""
+    from contextlib import closing
+    from solslot_api.mainnet_card_validator_reader import MainnetCardReaderProfile, read_mainnet_paid_card
+    from solslot_api.vault_card_store import VaultCardStore
+    profile = MainnetCardReaderProfile(args.account, args.generation, args.anchor, Path(args.credential_file))
+    with closing(_read_only_connection(args.order_db)) as db:
+        db.execute("BEGIN")
+        for table in ("vault_card_orders", "vault_card_events", "deployment_generation_binding"):
+            _require_table(db, table)
+        bindings = db.execute("SELECT generation_id,network FROM deployment_generation_binding").fetchall()
+        if len(bindings) != 1 or tuple(bindings[0]) != (profile.generation_id, "mainnet"):
+            raise CeilingCheckError("Order journal has a different production generation")
+        row = db.execute("SELECT * FROM vault_card_orders WHERE purchase_id=?", (args.purchase,)).fetchone()
+        ev = db.execute("SELECT kind,object_id,payment_id,purchase_id FROM vault_card_events WHERE event_id=?",
+                        (args.event,)).fetchone()
+        if row is None or ev is None:
+            raise CeilingCheckError("Original saved card order and received event are required")
+        order = VaultCardStore._doc(row)
+        if (order.purchase_id != args.purchase or row["release_id"] != order.release_id or
+                tuple(ev) != ("payment_intent.succeeded",order.payment_intent_id,order.payment_intent_id,args.purchase)):
+            raise CeilingCheckError("Recorded event differs from its original card order")
+    paid = await read_mainnet_paid_card(profile, order, args.event, now=now, transport=transport)
+    return dict(schema="solslot.stripe-card-readback.v1", network="mainnet", mode="live", accountId=order.account_id,
+                purchaseId=order.purchase_id,generationId=order.generation_id,generationAnchor=order.generation_anchor_hash,
+                verifiedAmountMinor=paid.amount_minor,currency=order.currency,deedCount=len(order.deed_launcher_ids),
+                evidenceHash="0x"+paid.evidence_hash.hex(),paymentObserved=True,signatureIssued=False,
+                deedDeliveryChecked=False)
+
+
+def _observation(argv):
+    import asyncio
+    import time
+    from httpx import HTTPError
+    from solslot_api.protocol_artifacts import PaymentArtifactError
+    parser = argparse.ArgumentParser(prog="check_stripe_rehearsal_ceiling.py observe-mainnet-card",
+                                     description="Read an existing production Stripe card payment. No signing or delivery.")
+    for flag in ("account","generation","anchor","credential-file","order-db","purchase","event"):
+        parser.add_argument("--" + flag, required=True)
+    args = parser.parse_args(argv)
+    try:
+        result = asyncio.run(observe_saved_mainnet_card(args, now=int(time.time())))
+    except (CeilingCheckError, PaymentArtifactError, ValueError, OSError, sqlite3.Error, HTTPError, KeyError, TypeError):
+        print("Mainnet card observation failed. Check the order, account, provider and credential permissions.",
+              file=sys.stderr)
+        return 1
+    print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+    return 0
+
+
+def _delivery_backlog(argv: list[str]) -> int:
+    """Report paid Stripe deeds awaiting delivery. This probe never changes an order."""
+    from contextlib import closing
+    import time
+
+    parser = argparse.ArgumentParser(description="Check the age of paid mainnet Stripe deed deliveries.")
+    parser.add_argument("--delivery-db", required=True)
+    parser.add_argument("--generation", required=True)
+    parser.add_argument("--alert-after-seconds", type=int, required=True)
+    args = parser.parse_args(argv)
+    if args.alert_after_seconds < 1 or not args.generation.strip():
+        parser.error("a positive alert age and a nonempty generation are required")
+    now = int(time.time())
+    try:
+        with closing(_read_only_connection(args.delivery_db)) as db:
+            db.execute("BEGIN")
+            _require_table(db, "deployment_generation_binding")
+            bindings = list(map(tuple, db.execute("SELECT generation_id,network FROM deployment_generation_binding")))
+            if bindings != [(args.generation, "mainnet")]:
+                raise CeilingCheckError("Wrong delivery journal")
+            _require_table(db, "stripe_delivery_operations")
+            # Retries update updated_at. The age belongs to the original recorded payment.
+            row = db.execute(
+                "SELECT COUNT(*), MIN(created_at), MAX(created_at), "
+                "COUNT(CASE WHEN state='MANUAL_REVIEW' THEN 1 END) "
+                "FROM stripe_delivery_operations WHERE payment_rail='stripe' "
+                "AND delivery_kind='smartdeed' AND state<>'FINALIZED'"
+            ).fetchone()
+        count, oldest, newest, manual = row
+        if count and (not isinstance(oldest, int) or not isinstance(newest, int)
+                      or oldest <= 0 or newest > now):
+            raise CeilingCheckError("Invalid payment timestamp")
+        age = now - oldest if count else 0
+        result = dict(scope="journaled-stripe-deed-deliveries", checkedAt=now, pending=count,
+                      oldestSeconds=age, manualReview=manual,
+                      needsAttention=bool(manual or age >= args.alert_after_seconds))
+    except (CeilingCheckError, sqlite3.Error, OSError):
+        print("Could not verify the production Stripe delivery journal.", file=sys.stderr)
+        return 2
+    print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+    return 1 if result["needsAttention"] else 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["delivery-backlog"]:
+        return _delivery_backlog(argv[1:])
+    if argv[:1] == ["observe-mainnet-card"]:
+        return _observation(argv[1:])
     args = _parser().parse_args(argv)
     try:
         result = check_transition(

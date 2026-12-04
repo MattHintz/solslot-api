@@ -504,6 +504,8 @@ class StripeDeliveryStore:
         now: int | None = None,
         scoped_card: bool = False,
         current_card_id: str | None = None,
+        stripe_enabled: bool = True,
+        base_enabled: bool = True,
     ) -> StripeDeliveryOperation | None:
         timestamp = int(time.time()) if now is None else now
         with self._connect() as connection:
@@ -513,6 +515,7 @@ class StripeDeliveryStore:
                 SELECT * FROM stripe_delivery_operations
                 WHERE state IN (?,?,?,?,?,?,?,?)
                   AND (lease_expires_at IS NULL OR lease_expires_at < ?)
+                  AND ((payment_rail=? AND ?=1) OR (payment_rail=? AND ?=1))
                   AND (?=0 OR purchase_id=? OR (payment_rail=? AND state=?))
                 ORDER BY updated_at, purchase_id
                 LIMIT 1
@@ -527,6 +530,7 @@ class StripeDeliveryStore:
                     DELIVERY_CONFIRMING,
                     EXTERNAL_SETTLEMENT_PENDING,
                     timestamp,
+                    PAYMENT_RAIL_STRIPE, int(stripe_enabled), PAYMENT_RAIL_BASE_USDC, int(base_enabled),
                     int(scoped_card), current_card_id, PAYMENT_RAIL_STRIPE, DELIVERY_CONFIRMING,
                 ),
             ).fetchone()

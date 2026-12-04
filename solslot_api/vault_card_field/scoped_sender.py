@@ -1,9 +1,7 @@
 """Authorize only the retained two-deed card receipt or delivery at the private sender."""
 from dataclasses import replace
-from hashlib import sha256
 
-from chia_rs.sized_bytes import bytes32
-from solslot_api.kos_exact_execution import ExactExecutionAction
+from solslot_api.kos_exact_execution import ExactExecutionAction, delivery_execution_claim
 from solslot_api.stripe_delivery_worker import _bound_outputs, _operation_output_ids
 
 
@@ -62,7 +60,3 @@ class ScopedSender:
         if request.action == ExactExecutionAction.DELIVER:
             request = replace(request, claim_hash=delivery_execution_claim(request.claim_hash))
         return await self.delegate.dispatch(request, prepared)
-
-
-def delivery_execution_claim(receipt_hash: bytes32) -> bytes32:
-    return bytes32(sha256(b"SOLSLOT_FIELD_CARD_KOS_DELIVERY_V1\x00" + bytes(receipt_hash)).digest())
