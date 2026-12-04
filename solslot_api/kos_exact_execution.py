@@ -58,7 +58,10 @@ class KeyOfSolomonExactExecutor:
         mtls_ca_path: str | None = None,
         mtls_cert_path: str | None = None,
         mtls_key_path: str | None = None,
+        network: str = "testnet11",
+        generation_id: str | None = None,
     ) -> None:
+        self.generation = mainnet_generation(network, generation_id)
         self.url = url.rstrip("/")
         self.private_key = _load_private_key(private_key_file)
         expected = _hex_bytes(
@@ -92,7 +95,10 @@ class KeyOfSolomonExactExecutor:
             async with httpx.AsyncClient(verify=self.verify,cert=self.cert,timeout=self.timeout_seconds) as client:
                 response=await client.get(self.url+"/healthz")
                 response.raise_for_status()
-                return response.json()=={"status":"ok","releaseSha":release_sha,"executionMode":"exact-bundle-v2-only"}
+                expected={"status":"ok","releaseSha":release_sha,"executionMode":"exact-bundle-v2-only"}
+                if self.generation is not None:
+                    expected.update(network="mainnet", generationId=_hex32(self.generation))
+                return response.json()==expected
         except (httpx.HTTPError,ValueError):
             return False
 
@@ -125,7 +131,7 @@ class KeyOfSolomonExactExecutor:
             if request.action != ExactExecutionAction.VOUCHER_TERMINAL:
                 raise ValueError('Only an owner refund can continue its exact execution')
             digest = refund_continuation_digest(digest,request.refund_continuation)
-        signature = AugSchemeMPL.sign(self.private_key, digest)
+        signature = AugSchemeMPL.sign(self.private_key, network_digest(digest, self.generation))
         payload = {
             "payment_intent": operation_reference,
             "kind": {
@@ -180,6 +186,29 @@ class KeyOfSolomonExactExecutor:
             "accepted": True,
             "httpStatus": response.status_code,
         }
+
+
+def mainnet_generation(network: str, generation_id: str | None) -> bytes32 | None:
+    if network == "testnet11" and generation_id is None:
+        return None
+    if network != "mainnet" or not generation_id:
+        raise ValueError("Network and sender generation do not match")
+    g = bytes32(_hex_bytes(generation_id, 32, "mainnet generation ID"))
+    if g == bytes32.zeros:
+        raise ValueError("Mainnet generation must be nonzero")
+    return g
+
+
+def network_digest(inner: bytes, generation: bytes32 | None) -> bytes:
+    if len(inner) != 32:
+        raise ValueError("Expected a 32-byte execution digest")
+    if generation is None:
+        return inner
+    from solslot_puzzles.eip712_helpers import MAINNET_GENESIS_CHALLENGE
+
+    return hashlib.sha256(
+        b"SOLSLOT_KOS_MAINNET_EXECUTION_V1" + MAINNET_GENESIS_CHALLENGE + generation + inner
+    ).digest()
 
 
 def refund_continuation_digest(exact_digest: bytes, continuation: tuple[bytes32, bytes32, bytes32]) -> bytes:

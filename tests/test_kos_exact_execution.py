@@ -126,3 +126,25 @@ def test_exact_execution_accepts_full_hundred_deed_delivery_shape() -> None:
                 ExactExecutionOutput(_i32(401), _i32(1_401), 1),
             ),
         )
+
+
+def test_mainnet_sender_domain_matches_rust_and_keeps_testnet_wire_format():
+    from solslot_api.kos_exact_execution import mainnet_generation, network_digest
+    from chia_rs import AugSchemeMPL
+    original=bytes(_b32(2))
+    g=mainnet_generation("mainnet","0x"+_b32(1).hex())
+    key=AugSchemeMPL.key_gen(bytes([29])*32)
+    main=network_digest(original,g)
+    assert main.hex()=="2dd505140a781461ffd53a8535027a9e03640fffc16d1cd4cad70d06df55efce"
+    assert network_digest(original,mainnet_generation("testnet11",None))==original
+    sig=AugSchemeMPL.sign(key, main)
+    assert AugSchemeMPL.verify(key.get_g1(),main,sig)
+    for other in (original,network_digest(original,_b32(3)),network_digest(bytes(_b32(4)),g)):
+        assert not AugSchemeMPL.verify(key.get_g1(),other,sig)
+
+
+@pytest.mark.parametrize("net,gen",[("mainnet",None),("mainnet","0x"+"00"*32),("testnet11","0x"+"01"*32),("unknown",None)])
+def test_invalid_sender_network_does_not_load_a_key(net,gen):
+    from solslot_api.kos_exact_execution import KeyOfSolomonExactExecutor
+    with pytest.raises(ValueError):
+        KeyOfSolomonExactExecutor(url="",timeout_seconds=1,private_key_file="absent",expected_public_key="",network=net,generation_id=gen)

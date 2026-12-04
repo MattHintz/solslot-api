@@ -75,6 +75,7 @@ async def test_original_prep_protected_order_and_actual_health_response_must_agr
     client=httpx.AsyncClient
     monkeypatch.setattr(kos.httpx,'AsyncClient',lambda **kw:client(transport=httpx.MockTransport(respond),**kw))
     executor=kos.KeyOfSolomonExactExecutor.__new__(kos.KeyOfSolomonExactExecutor)
+    executor.generation = None  # Historical Testnet11 envelope.
     executor.url='https://sender.invalid';executor.timeout_seconds=1;executor.cert=None;executor.verify=True
     worker=SimpleNamespace(exact_executor=executor)
     assert protection.executor_source(s,order)==R3_SENDER
