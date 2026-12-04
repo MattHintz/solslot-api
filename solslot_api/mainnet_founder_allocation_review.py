@@ -14,7 +14,7 @@ from .genesis_store import GenesisConflict
 from .mainnet_founder_enrollment import mainnet_invitation, selected_mainnet_founder_release
 
 
-def own_allocation_review(settings, store, session):
+def reviewed_allocation(settings, store, session):
     if (not settings.mainnet_founder_enrollment_only or session.setup or type(session.slot) is not int
             or session.slot not in (1, 2, 3) or not session.wallet
             or session.ceremony_id != store.generation_id or session.generation_id != store.generation_id):
@@ -47,7 +47,24 @@ def own_allocation_review(settings, store, session):
                   administratorSlot=session.slot, enrolledWallet=wallet, plannedAllocationSGT=ADMINISTRATOR_GRANT,
                   plannedReserveSGT=INITIAL_RESERVE, totalPlannedSGT=TOTAL_SGT, canSubmit=False)
     if not path and not pin:
-        return {**result, "status":"awaiting_reviewed_destinations", "proposedReceivingVault":None}
+        return {**result, "status":"awaiting_reviewed_destinations", "proposedReceivingVault":None}, None
+    prep = read_selected_preparation(path, pin, selection)
+    for admin in prep.administrators:
+        if admin.wallet != (wallet if admin.slot == session.slot else verified_enrollment(admin.slot)):
+            raise GenesisConflict("The proposal differs from the enrolled administrators.")
+    admin = prep.administrators[session.slot-1]
+    return {**result, "status":"proposed_destination", "preparationHash":pin,
+            "proposedReceivingVault":admin.custody.launcher_id, "proposedRecipientPuzzle":admin.sgt_owner_puzzle_hash,
+            "consentRecordedByThisRead":False}, prep
+
+
+def own_allocation_review(settings, store, session):
+    review, _ = reviewed_allocation(settings, store, session)
+    return review
+
+
+def read_selected_preparation(path, pin, selection):
+    """Bind the actual local plan to the selected release before any custody reads."""
     if not path or not pin or not Path(path).is_absolute():
         raise GenesisConflict("The mainnet allocation review is incomplete.")
     try:
@@ -61,10 +78,4 @@ def own_allocation_review(settings, store, session):
     if (prep.manifest_hash != pin or prep.generation_id != selection["generationId"]
             or prep.source_commits != selection["sourceShas"]):
         raise GenesisConflict("The proposed vaults do not match the selected release and allocation review.")
-    for admin in prep.administrators:
-        if admin.wallet != (wallet if admin.slot == session.slot else verified_enrollment(admin.slot)):
-            raise GenesisConflict("The proposal differs from the enrolled administrators.")
-    admin = prep.administrators[session.slot-1]
-    return {**result, "status":"proposed_destination", "preparationHash":pin,
-            "proposedReceivingVault":admin.custody.launcher_id, "proposedRecipientPuzzle":admin.sgt_owner_puzzle_hash,
-            "consentRecordedByThisRead":False}
+    return prep
