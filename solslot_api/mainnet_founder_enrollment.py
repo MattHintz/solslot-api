@@ -77,7 +77,7 @@ def mainnet_invitation(settings,store,invitation,wallet):
 
 # Exact existing guided-desk routes exposed by this enrollment-only profile.
 FOUNDER_ROUTES = {
-    "GET": frozenset({"public", "workspace", "audit"}),
+    "GET": frozenset({"public", "workspace", "audit", "recipient-review"}),
     "POST": frozenset({"claim", "invitations/prepare", "invitations/accept",
                        "invitations/2", "invitations/3", "owner/enrollment",
                        "auth/challenge", "auth/login", "auth/logout"}),

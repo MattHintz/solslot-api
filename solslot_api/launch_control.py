@@ -2063,6 +2063,24 @@ async def launch_logout(
     return {"authenticated": False}
 
 
+@router.get("/recipient-review")
+async def mainnet_recipient_review(
+    response: Response, settings: Annotated[Settings, Depends(get_settings)],
+    store: Annotated[GenesisStore, Depends(get_genesis_store)],
+    session: Annotated[LaunchSession, Depends(require_launch_session)],
+):
+    from .mainnet_founder_allocation_review import own_allocation_review
+    if not settings.mainnet_founder_enrollment_only:
+        raise HTTPException(status_code=404)
+    if session.setup or not session.wallet:
+        raise HTTPException(status_code=403, detail="Sign in with your enrolled administrator wallet.")
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        return own_allocation_review(settings, store, session)
+    except (GenesisStoreError, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=409, detail="The founder review is incomplete or changed.") from exc
+
+
 @router.get("/workspace")
 async def launch_workspace(
     request: Request,
