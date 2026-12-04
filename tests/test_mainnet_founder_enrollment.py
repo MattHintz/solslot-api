@@ -72,3 +72,57 @@ def test_reject_wrong_release_or_invitation(tmp_path,fault):
     if fault=="bad-file":s.launch_source_evidence_path.write_bytes(b"{}")
     with patch("solslot_api.genesis.get_settings",return_value=s),pytest.raises(HTTPException):
         _invitation_typed_data(st,TOKEN,Account.create().address)
+
+def test_production_journal_enrolls_each_wallet_once_and_reopens(tmp_path):
+    from solslot_api.genesis_store import GenesisStore, GenesisConflict
+    from solslot_api.generation_storage import GenerationStorageError
+    settings, draft, invitation, _ = released(tmp_path)
+    db = tmp_path/"founders.sqlite"
+    ceremony = invitation["ceremony_id"]
+    def reopen():
+        return GenesisStore(db, generation_id=h(2), network="mainnet", mainnet_enrollment=True)
+    store = reopen()
+    state = store.claim_or_create_draft(token_hash="owner-link-for-test", ceremony_id=ceremony, draft=draft)
+    assert state["network"] == "mainnet"
+    with pytest.raises(GenesisConflict):
+        store.claim_or_create_draft(token_hash="owner-link-for-test", ceremony_id=ceremony, draft=draft)
+    chosen = []
+    with patch("solslot_api.genesis.get_settings", return_value=settings):
+        for slot in (1,2,3):
+            key = Account.create()
+            chosen.append(key.address.lower())
+            token = TOKEN+str(slot)
+            store.issue_invitation(ceremony, slot=slot, token_hash=hashlib.sha256(token.encode()).hexdigest(),
+                                   nonce=h(10+slot),expires_at=int(time.time())+300)
+            _, data = _invitation_typed_data(store,token,key.address)
+            sig = key.sign_message(encode_typed_data(full_message=data)).signature.hex()
+            req = InvitationAcceptRequest(token=token,wallet=key.address,signature="0x"+sig)
+            assert asyncio.run(accept_invitation(req,store))["enrolled"]
+            store = reopen()
+            with pytest.raises(HTTPException):
+                asyncio.run(accept_invitation(req,store))
+    assert [store.get_invitation(ceremony,slot)["wallet_address"].lower() for slot in (1,2,3)] == chosen
+    with pytest.raises(GenerationStorageError):
+        GenesisStore(db,generation_id=h(2),network="testnet11")
+    with pytest.raises(GenerationStorageError):
+        GenesisStore(db,generation_id=h(4),network="mainnet",mainnet_enrollment=True)
+    with pytest.raises(GenesisConflict):
+        GenesisStore(db,generation_id=h(2),network="mainnet")
+    with pytest.raises(GenesisConflict):
+        store.create_draft(h(22), {**draft, "network":"testnet11"})
+
+def test_mainnet_enrollment_will_not_adopt_existing_testnet_file(tmp_path):
+    from solslot_api.genesis_store import GenesisStore
+    from solslot_api.generation_storage import GenerationStorageError, connect_generation_sqlite
+    for name, old_generation in (("legacy.sqlite",None),("staging.sqlite",h(2))):
+        db = tmp_path/name
+        old = GenesisStore(db,generation_id=old_generation,network="testnet11")
+        old.create_draft(h(1),{"network":"testnet11"})
+        before = hashlib.sha256(db.read_bytes()).digest()
+        with pytest.raises(GenerationStorageError):
+            GenesisStore(db,generation_id=h(2),network="mainnet",mainnet_enrollment=True)
+        assert hashlib.sha256(db.read_bytes()).digest() == before
+        assert old.get(h(1))["network"] == "testnet11"
+    # Other services retain their original network policy.
+    with pytest.raises(GenerationStorageError):
+        connect_generation_sqlite(":memory:",generation_id=h(2),generation_network="mainnet")

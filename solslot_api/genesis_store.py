@@ -65,7 +65,13 @@ class GenesisStore:
     same time or the API process restarts between phases.
     """
 
-    def __init__(self, path: str | Path, *, generation_id: str | None = None, network: str = "testnet11") -> None:
+    def __init__(self, path: str | Path, *, generation_id: str | None = None, network: str = "testnet11",
+                 mainnet_enrollment: bool = False) -> None:
+        if mainnet_enrollment and (network != "mainnet" or generation_id is None):
+            raise GenesisConflict("Founder enrollment requires an isolated mainnet generation")
+        if network == "mainnet" and not mainnet_enrollment:
+            raise GenesisConflict("Mainnet enrollment is not enabled for this journal")
+        self._mainnet_enrollment = mainnet_enrollment
         self.generation_id, self.network = generation_id, network
         self.path = str(path) if str(path) == ":memory:" else str(Path(path))
         if self.path != ":memory:":
@@ -74,13 +80,13 @@ class GenesisStore:
         if self.path == ":memory:":
             self._memory_connection = connect_generation_sqlite(
                 ":memory:", isolation_level=None, check_same_thread=False,
-                generation_id=generation_id, generation_network=network,
+                generation_id=generation_id, generation_network=network, founder_enrollment=self._mainnet_enrollment,
             )
             self._configure(self._memory_connection)
         try:
             with self._connect() as connection:
                 from .generation_storage import bind_generation
-                bind_generation(connection, generation_id, network)
+                bind_generation(connection, generation_id, network, founder_enrollment=self._mainnet_enrollment)
             self._migrate()
             self.validate_pending_broadcast_reservations()
         except Exception:
@@ -107,7 +113,7 @@ class GenesisStore:
             yield self._memory_connection
             return
         connection = connect_generation_sqlite(self.path, timeout=10, isolation_level=None,
-            generation_id=self.generation_id,generation_network=self.network)
+            generation_id=self.generation_id,generation_network=self.network,founder_enrollment=self._mainnet_enrollment)
         self._configure(connection)
         try:
             yield connection
@@ -136,8 +142,10 @@ class GenesisStore:
                     f"Genesis store schema {version} is newer than supported {SCHEMA_VERSION}."
                 )
             if version < 1:
+                # Choose between two fixed literals only when initializing an empty journal.
+                network_constraint = "mainnet" if self._mainnet_enrollment else "testnet11"
                 connection.executescript(
-                    """
+                    f"""
                 BEGIN IMMEDIATE;
                 CREATE TABLE ceremonies (
                     ceremony_id TEXT PRIMARY KEY,
@@ -156,7 +164,7 @@ class GenesisStore:
                     artifact_hash TEXT UNIQUE,
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL,
-                    CHECK (network = 'testnet11'),
+                    CHECK (network = '{network_constraint}'),
                     CHECK (state IN (
                         'draft', 'roster_open', 'roster_frozen', 'planned',
                         'plan_approved', 'broadcast', 'confirmed',
@@ -845,6 +853,8 @@ class GenesisStore:
 
     def _bound_draft(self, draft: dict[str, Any]) -> dict[str, Any]:
         """The configured namespace owns the ceremony domain, never a request."""
+        if self._mainnet_enrollment and draft.get("network") != self.network:
+            raise GenesisConflict("Founder draft belongs to a different network")
         supplied = draft.get("generationId")
         if supplied is not None and supplied != self.generation_id:
             raise GenesisConflict("ceremony belongs to another deployment generation")
@@ -864,8 +874,8 @@ class GenesisStore:
             try:
                 connection.execute(
                     "INSERT INTO ceremonies(ceremony_id,network,state,draft_json,created_at,updated_at) "
-                    "VALUES(?, 'testnet11', 'draft', ?, ?, ?)",
-                    (ceremony_id, encoded, timestamp, timestamp),
+                    "VALUES(?, ?, 'draft', ?, ?, ?)",
+                    (ceremony_id, self.network, encoded, timestamp, timestamp),
                 )
             except sqlite3.IntegrityError as exc:
                 raise GenesisConflict("ceremony id already exists") from exc
@@ -911,8 +921,8 @@ class GenesisStore:
                     connection.execute(
                         "INSERT INTO ceremonies("
                         "ceremony_id,network,state,draft_json,created_at,updated_at"
-                        ") VALUES(?, 'testnet11', 'draft', ?, ?, ?)",
-                        (selected_id, encoded, timestamp, timestamp),
+                        ") VALUES(?, ?, 'draft', ?, ?, ?)",
+                        (selected_id, self.network, encoded, timestamp, timestamp),
                     )
                 except sqlite3.IntegrityError as exc:
                     raise GenesisConflict("ceremony id already exists") from exc
@@ -2527,6 +2537,8 @@ class GenesisStore:
         now: int | None = None,
         settings: Settings | None = None,
     ) -> dict[str, Any]:
+        if self._mainnet_enrollment:
+            raise GenesisConflict("Testnet launch gates are disabled in the mainnet enrollment journal")
         if state not in {"pending", "open", "closed", "cancelled"}:
             raise ValueError("invalid launch gate state")
         if closes_at <= opens_at:

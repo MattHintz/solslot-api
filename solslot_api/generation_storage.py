@@ -26,7 +26,7 @@ def admit_retained_bytes(connection, retained: int, additional: int, limit: int)
         raise GenerationRetentionFull('retained generation evidence needs an explicit archive review')
 
 
-def connect_generation_sqlite(database, *args, generation_id=None, generation_network='testnet11', **kwargs) -> sqlite3.Connection:
+def connect_generation_sqlite(database, *args, generation_id=None, generation_network='testnet11', founder_enrollment=False, **kwargs) -> sqlite3.Connection:
     """Admit a generation-scoped writable database before any migration.
 
     Legacy paths and read-only evidence connections keep their existing
@@ -42,7 +42,7 @@ def connect_generation_sqlite(database, *args, generation_id=None, generation_ne
             if generation_id is not None and generation_bytes(generation_id)!=generation_bytes(generation):
                 raise GenerationStorageError('state path belongs to another deployment generation')
             generation_id=generation
-        bind_generation(con,generation_id,generation_network)
+        bind_generation(con,generation_id,generation_network,founder_enrollment=founder_enrollment)
         return con
     except Exception:
         con.close()
@@ -61,11 +61,13 @@ def generation_path(path: str, generation_id: str | None) -> str:
     return str(original.parent / 'generations' / generation / original.name)
 
 
-def bind_generation(connection: sqlite3.Connection, generation_id: str | None, network: str = 'testnet11') -> None:
+def bind_generation(connection: sqlite3.Connection, generation_id: str | None, network: str = 'testnet11', *, founder_enrollment: bool = False) -> None:
     """Call before any store migration. Recheck admission under a write lock."""
+    if founder_enrollment and (network != "mainnet" or generation_id is None):
+        raise GenerationStorageError("mainnet founder enrollment requires a distinct generation")
     if generation_id is not None:
         generation_id = '0x' + generation_bytes(generation_id).hex()
-        if network != 'testnet11':
+        if network != 'testnet11' and not founder_enrollment:
             raise GenerationStorageError('replacement generation is restricted to Testnet11')
 
     def check():
