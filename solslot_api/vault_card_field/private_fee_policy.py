@@ -185,11 +185,11 @@ class SignHandler(socketserver.StreamRequestHandler):
         self.wfile.write(canonical(result)+b'\n')
 
 
-def request_signature(address, key, body):
+def request_signature(address, key, body, *, wait=5):
     envelope = {'nonce':os.urandom(16).hex(),'at':int(time.time()),'body':body}
     envelope['mac']=hmac.digest(key,canonical(envelope),'sha256').hex()
     with socket.socket(socket.AF_UNIX) as client:
-        client.settimeout(5)
+        client.settimeout(wait)
         client.connect(address)
         client.sendall(canonical(envelope)+b'\n')
         return json.loads(client.makefile('rb').readline(2049))

@@ -1,13 +1,13 @@
 """Select only the independent purchase on the existing two-signer pending-read operation."""
 from . import field_registration as f
-from .vault_card_field import on_demand_binding as binding
+from .vault_card_field import on_demand_binding as binding, reference_card_profile as ref
 from chia_rs import Coin
 from chia_rs.sized_bytes import bytes32
 ORDER='/etc/solslot/independent-field-validator/pending-order.json'
 ORIGINAL='0x985f94630074ea217d92a3bbe39813e9d7a1757405773a345b449b699150d8e0'
 def observed_order():
     b=f.document(f.protected(ORDER,16384));binding.check(b)
-    if b['scope']!=binding.protected_json(binding.SCOPE_FILE):raise ValueError('Different card source')
+    if b['scope']!=binding.protected_json(binding.SCOPE_FILE) or b['templateSha256']!=binding.funding_profile(b['scope']):raise ValueError('Different card source')
     return b
 async def inspect(field,body,provider,slots,now,load=observed_order):
     from solslot_api.generation_coin_evidence import read_confirmed_coin
@@ -22,7 +22,7 @@ async def inspect(field,body,provider,slots,now,load=observed_order):
         if cid not in {b['vaultCoinId'],*b['originalCoinIds'],*b['reservedCoinIds']}:
             # Both return-coin and fee parent are immutable native continuations. The fixed receipt parent
             # emits just one two-mojo child; no customer can supply others to this read capability.
-            parent=Coin(bytes32.from_hexstr(b['fundingSource']),bytes32.from_hexstr(ORIGINAL),s['maximumFeePerStageMojos']+4)
+            parent=Coin(bytes32.from_hexstr(b['fundingSource']),bytes32.from_hexstr(ref.PUZZLE if b['schema']==ref.SCHEMA else ORIGINAL),s['maximumFeePerStageMojos']+4)
             r=read_confirmed_coin(await provider.get_coin_record_by_name_primary(cid),bytes32.from_hexstr(cid))
             if r.coin.parent_coin_info!=parent.name() or r.coin.amount!=2 or r.confirmed_height<=0:raise ValueError('Not the confirmed original receipt')
         pending=await native_coin_pending(provider.primary,cid)

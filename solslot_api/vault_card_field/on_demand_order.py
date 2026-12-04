@@ -2,16 +2,16 @@
 from __future__ import annotations
 import os,stat,time,secrets,tempfile
 from pathlib import Path
-from . import on_demand_binding as b
+from . import on_demand_binding as b, reference_card_profile as ref
 
 def candidate(template,now,random_bytes=secrets.token_bytes):
-    if b.sha(b.canonical(template))!=b.TEMPLATE_SHA or type(now)!=int or now<=0:raise ValueError('Unapproved original template or time')
+    if b.sha(b.canonical(template)) not in (b.TEMPLATE_SHA,ref.TEMPLATE) or type(now)!=int or now<=0:raise ValueError('Unapproved original template or time')
     scope=dict(template['scopeFixed'],validFrom=now,paymentExpiresAt=now+7200,expiresAt=now+21600,
                authorizationNonce='0x'+random_bytes(32).hex(),batchNonce='0x'+random_bytes(32).hex());b.scope_reference(scope)
     return scope
 
 def keep_once(path,doc):
-    if path not in (b.SCOPE_FILE,b.BINDING_FILE) or os.geteuid()!=0:raise ValueError('Original protected operator only')
+    if path not in (b.SCOPE_FILE,b.BINDING_FILE,b.WALLET_PROFILE_FILE) or os.geteuid()!=0:raise ValueError('Original protected operator only')
     for d in path.parents:
         info=d.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid or info.st_mode&0o022:raise ValueError('Unprotected operator source')
@@ -27,11 +27,22 @@ def keep_once(path,doc):
     finally:os.close(fd)
     return b.protected_json(path)
 
+def enroll_reference(scope):
+    release=b.scope_reference(scope)
+    if b.protected_json(b.SCOPE_FILE)!=scope:raise ValueError('Original selection differs')
+    try:
+        if b.protected_json(b.BINDING_FILE)['templateSha256']!=ref.TEMPLATE:raise ValueError('Order already uses a different wallet')
+    except FileNotFoundError:pass
+    doc={'releaseId':release,'templateSha256':ref.TEMPLATE}
+    if keep_once(b.WALLET_PROFILE_FILE,doc)!=doc or b.funding_profile(scope)!=ref.TEMPLATE:raise ValueError('Different existing fee grant')
 def select_scope(template,clock=time.time):
     """A release operator may do this once after staging. Reopening this action never extends the native clock."""
     try:scope=b.protected_json(b.SCOPE_FILE)
     except FileNotFoundError:scope=keep_once(b.SCOPE_FILE,candidate(template,int(clock())))
     b.scope_reference(scope)
+    digest=b.sha(b.canonical(template))
+    if digest==ref.TEMPLATE:enroll_reference(scope)
+    elif digest!=b.TEMPLATE_SHA or b.funding_profile(scope)!=b.TEMPLATE_SHA:raise ValueError('Different original fee source')
     if int(clock())>=scope['paymentExpiresAt']-1950-900:raise ValueError('Original buyer window elapsed; no replacement order')
     return scope
 
