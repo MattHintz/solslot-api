@@ -92,7 +92,9 @@ def confirmed_deeds(settings, order, operation):
            or row.amount != 1 or row.confirmation_height != manifest.confirmation_height for row in outputs):
         return None
     by_deed = {row.deed_launcher_id: row.coin_id for row in outputs}
-    if (len(outputs) != len(by_deed) or set(by_deed) != set(order.deed_launcher_ids)
+    if (len(outputs) != len(by_deed) or len(set(by_deed.values())) != len(outputs)
+            or len(operation.expected_deed_output_coin_ids) != len(outputs)
+            or set(by_deed) != set(order.deed_launcher_ids)
             or set(by_deed.values()) != set(operation.expected_deed_output_coin_ids)):
         return None
     return [dict(launcherId=launcher, outputCoinId=by_deed[launcher]) for launcher in order.deed_launcher_ids]

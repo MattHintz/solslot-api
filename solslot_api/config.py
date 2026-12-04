@@ -91,8 +91,24 @@ def validate_secret_env_file_permissions(env_file: Path | None = None) -> None:
         )
 
 
+def payment_delivery_profile_error(settings: "Settings") -> str | None:
+    """Scope of this release's spending worker. Read-only Stripe checks are independent."""
+    if settings.network != "testnet11":
+        return (
+            "Payment delivery cannot start on this network. This release only has "
+            "Testnet11 purchase admission. Mainnet founder enrollment does not authorize delivery."
+        )
+    if (settings.stripe_settlement_enabled or settings.vault_card_delivery_enabled) and settings.stripe_mode != "test":
+        return "Testnet11 payment delivery requires Stripe test mode."
+    return None
+
+
 def validate_card_settlement_services(settings: "Settings") -> None:
     """Shared restrictions for the actual card and Stripe settlement engines."""
+    if settings.stripe_delivery_worker_enabled or settings.vault_card_delivery_enabled:
+        reason = payment_delivery_profile_error(settings)
+        if reason:
+            raise RuntimeError(reason)
     from .vault_card_window import INDEPENDENT_EVENING_RELEASE
     field_fee_service = (
         settings.vault_card_release_sha256 == INDEPENDENT_EVENING_RELEASE
@@ -1017,6 +1033,8 @@ class Settings(BaseSettings):
     # operation windows never override the hard environment flags above.
     launch_control_enabled: bool = False
     mainnet_founder_enrollment_only: bool = False
+    mainnet_founder_allocation_path: str | None = None
+    mainnet_founder_allocation_hash: str | None = Field(default=None, pattern=r"^0x[0-9a-f]{64}$")
     release_metadata_path: str = "./release.json"
 
     # ── Auth / challenges ────────────────────────────────────────────────
@@ -1722,6 +1740,10 @@ class Settings(BaseSettings):
                 or (self.generation_customer_purchase_funding_enabled
                     and not self.generation_customer_purchase_fee_signer_key_path)):
             raise ValueError('current checkout requires exact Testnet custody and finite policy files')
+        if self.mainnet_founder_allocation_path or self.mainnet_founder_allocation_hash:
+            if (not self.mainnet_founder_enrollment_only or not self.mainnet_founder_allocation_path
+                    or not Path(self.mainnet_founder_allocation_path).is_absolute() or not self.mainnet_founder_allocation_hash):
+                raise ValueError("The mainnet allocation review requires its dedicated profile, absolute path and hash")
         if self.mainnet_founder_enrollment_only:
             from .mainnet_founder_enrollment import validate_founder_profile
             validate_founder_profile(self)

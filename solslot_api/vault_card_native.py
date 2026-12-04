@@ -20,6 +20,7 @@ from .generation_chain_evidence import current_evidence_unchanged
 from .generation_coin_evidence import read_confirmed_coin
 from .generation_customer_context import customer_bindings_from_evidence
 from .generation_customer_inventory import h, resolve_current_primary_inventory
+from .vault_card_basket import check_mainnet_card_shape, permits_quantity
 from .generation_customer_stripe_order import original_reservation, prove_receipt_shape, stripe_artifact
 from .generation_customer_vault import resolve_native_identity_vault
 from .generation_preparation import read_generation_preparation
@@ -71,8 +72,8 @@ class VaultCardRelease(BaseModel):
     editionId: Hash
     metadataRoot: Hash
     vaultLauncherId: Hash
-    deedLauncherIds: tuple[Hash, Hash]
-    originalCoinIds: tuple[Hash, Hash]
+    deedLauncherIds: tuple[Hash, ...]
+    originalCoinIds: tuple[Hash, ...]
     authorizationNonce: Hash
     batchNonce: Hash
     signerIndices: tuple[int, int]
@@ -95,11 +96,15 @@ class VaultCardRelease(BaseModel):
     def check(self, info: ValidationInfo):
         hashes = (self.generationId,self.generationAnchorHash,self.technologyFeePuzzleHash,self.primaryProceedsPuzzleHash,self.collectionId,self.editionId,self.metadataRoot,
                   self.vaultLauncherId,self.authorizationNonce,self.batchNonce,*self.originalCoinIds,*self.deedLauncherIds)
-        if (any(int(v,16)==0 for v in hashes) or len(set(self.originalCoinIds)) != 2
+        quantity = len(self.deedLauncherIds)
+        if (not permits_quantity(self.network, self.mode, self.bankPaymentConfiguration, quantity)
+                or (quantity != 2 and (self.schemaVersion != "solslot.vault-card-release.v2" or self.senderSourceCommit is not None))
+                or any(int(v,16)==0 for v in hashes)
+                or len(self.originalCoinIds) != quantity or len(set(self.originalCoinIds)) != quantity
                 or tuple(sorted(set(self.deedLauncherIds))) != self.deedLauncherIds
                 or self.signerIndices not in ((0,1),(0,2),(1,2))
                 or ('test' if self.network=='testnet11' else 'live') != self.mode
-                or self.maximumTotalFeeMojos < self.maximumFeePerStageMojos*5
+                or self.maximumTotalFeeMojos < self.maximumFeePerStageMojos*max(5,3+quantity)
                 or not 0 < self.validFrom < self.expiresAt):
             raise ValueError('Invalid vault card scope')
         bank = self.schemaVersion in ('solslot.vault-bank-release.v1', 'solslot.vault-bank-release.v2')
@@ -266,7 +271,13 @@ class VaultCardNative:
                 raise ValueError('Reserved successor differs')
             transitions.append(transition)
         batch=build_purchase_batch_v1(batch_nonce=b(s.batchNonce),artifacts=tuple(t.reservation.artifact for t in transitions))
-        prove_receipt_shape(batch,items[0].terms.validator_pubkeys,s.validFrom)
+        if s.network == "mainnet":
+            from .inventory_recovery import release_peak
+            height, _ = await release_peak(provider.primary, s.network)
+            probe = prove_receipt_shape(batch, items[0].terms.validator_pubkeys, s.validFrom, signer_indices=s.signerIndices)
+            check_mainnet_card_shape(transitions, tuple(i.terms for i in items), probe, height)
+        else:
+            prove_receipt_shape(batch,items[0].terms.validator_pubkeys,s.validFrom)
         if not await current_evidence_unchanged(inventory.evidence,provider=provider):
             raise ValueError('Current issuance changed during review')
         order=VaultCardRecord(purchase_id=h(batch.purchase_id),batch_hash=h(batch.batch_hash),generation_id=s.generationId,
@@ -305,14 +316,13 @@ class VaultCardNative:
                 raise ValueError('Reservation no longer available')
             return 'CONFIRMED', nxt.confirmed_height
 
-        # The two input histories are independent. Finish both reads before
-        # accepting the same stage and confirmation height for the entire order.
+        # Require every independent input to have the same stage and confirmation height.
         results = await asyncio.gather(*(inspect(t) for t in evidence.transitions), return_exceptions=True)
         for result in results:
             if isinstance(result, BaseException):
                 raise result
         if not results or len(set(results)) != 1:
-            raise ValueError('Both deeds must be reserved atomically')
+            raise ValueError('All selected deeds must be reserved atomically')
         return results[0]
 
     @staticmethod

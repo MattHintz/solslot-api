@@ -1,0 +1,35 @@
+[Unit]
+Description=Sols Lot mainnet pre-genesis validator identity @SIGNER_INDEX@
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=solslot-mainnet-validator
+Group=solslot-mainnet-validator
+WorkingDirectory=/opt/solslot/mainnet-validator/current
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=SOLSLOT_MAINNET_VALIDATOR_INDEX=@SIGNER_INDEX@
+Environment=SOLSLOT_MAINNET_ROSTER_SHA256=@ROSTER_SHA256@
+LoadCredential=validator-seed:/etc/solslot-mainnet-validator/private/validator.seed
+LoadCredential=tls-key:/etc/solslot-mainnet-validator/private/server.key
+StateDirectory=solslot-mainnet-validator
+StateDirectoryMode=0700
+ExecStart=/opt/solslot/mainnet-validator/current/.venv/bin/uvicorn solslot_api.mainnet_validator_preflight:application --factory --host @PRIVATE_IP@ --port @PRIVATE_PORT@ --ssl-keyfile %d/tls-key --ssl-certfile /etc/solslot-mainnet-validator/tls/server.crt --ssl-ca-certs /etc/solslot-mainnet-validator/tls/ca.crt --ssl-cert-reqs 2 --timeout-keep-alive 5 --timeout-graceful-shutdown 30 --limit-concurrency 32 --backlog 32 --no-server-header
+Restart=on-failure
+RestartSec=15
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadOnlyPaths=/etc/solslot-mainnet-validator /opt/solslot/mainnet-validator
+
+[Install]
+WantedBy=multi-user.target

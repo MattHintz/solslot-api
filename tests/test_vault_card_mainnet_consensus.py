@@ -31,6 +31,7 @@ from solslot_puzzles.stripe_settlement_v1_driver import (
 )
 from solslot_puzzles.vault_driver import puzzle_for_p2_vault, puzzle_hash_for_p2_vault
 
+from solslot_api.vault_card_basket import check_mainnet_card_shape, require_mainnet_card_bundle_cost
 from solslot_api.faucet import AGG_SIG_ME_DATA
 from solslot_api.governed_output_index import EvaluatedBundleOutputs
 from solslot_api.stripe_delivery_worker import _batch_settlement_outputs
@@ -61,13 +62,15 @@ def signed_spends(spends, keys, network):
     return WalletSpendBundle(list(spends), AugSchemeMPL.aggregate(signatures)), len(signatures)
 
 
-def originals(keys, version):
+def originals(keys, version, quantity=2, unit_price=300000, *, mixed_sign=False):
     did = singleton_struct(digest('protocol did'))
     launcher_ph = deed_launcher_puzzle_hash(protocol_did_singleton_struct=did)
-    candidates = [Coin(digest('launcher parent ' + str(i)), launcher_ph, 1) for i in range(12)]
-    # Use a canonical pair in the same signed-CLVM sort range for the batch receipt.
-    chosen = sorted((c for c in candidates if c.name()[0] < 128), key=lambda c: c.name())[:2]
-    assert len(chosen) == 2
+    candidates = [Coin(digest('launcher parent ' + str(i)), launcher_ph, 1) for i in range(max(12, quantity*4))]
+    # Keep the historical fixture stable and optionally exercise both native sort ranges.
+    chosen = sorted((c for c in candidates if c.name()[0] < 128), key=lambda c: c.name())[:quantity]
+    if mixed_sign:
+        chosen[-1] = next(c for c in candidates if c.name()[0] >= 128)
+    assert len(chosen) == quantity
     outputs = []
     for launcher in chosen:
         struct = deed_singleton_struct(deed_launcher_id=launcher.name(), protocol_did_singleton_struct=did)
@@ -79,7 +82,7 @@ def originals(keys, version):
             p2_pool_mod_hash=canonical_p2_pool_mod_hash(),p2_vault_mod_hash=load_puzzle('p2_vault.clsp').get_tree_hash())
         purchase=build_stripe_purchase_artifact_v3(network='mainnet',collection_id=digest('collection'),
             deed_launcher_id=launcher.name(),metadata_root=digest('metadata'),metadata_anchor_id=digest('edition'),
-            share_ppm=125000,base_usd_amount_minor=300000,technology_fee_bps=100,
+            share_ppm=125000,base_usd_amount_minor=unit_price,technology_fee_bps=100,
             protocol_treasury_puzzle_hash=digest('technology'),zkpassport_root=digest('credential'),
             vault_launcher_id=digest('vault'),vault_p2_puzzle_hash=puzzle_hash_for_p2_vault(digest('vault')),
             authorization_nonce=digest('authorization'),authorization_expires_at=WHEN+7200,quote_expires_at=WHEN+7200)
@@ -125,15 +128,26 @@ def card_observation(batch):
     return payment_evidence(order,intent,session,event,WHEN+2)
 
 
-@pytest.mark.parametrize('version',[1,2])
-def test_offline_mainnet_inventory_and_two_deed_card_receipt(version):
+@pytest.mark.parametrize('version,qty,price', [(1,2,300000),(2,2,300000),
+    *((2,n,75000) for n in (*range(1,12),19,20,21))])
+def test_offline_mainnet_inventory_and_card_receipt(version,qty,price):
     assert DEFAULT_CONSTANTS.AGG_SIG_ME_ADDITIONAL_DATA == AGG_SIG_ME_DATA['mainnet']
     keys=[AugSchemeMPL.key_gen(token_bytes(32)) for _ in range(3)]
-    items=originals(keys,version)
+    items=originals(keys,version,qty,price,mixed_sign=(version==2 and price==75000 and qty>1))
     batch=build_purchase_batch_v1(batch_nonce=digest('batch nonce'),artifacts=tuple(i.purchase for i in items))
     assert purchase_batch_from_json(purchase_batch_to_json(batch))==batch
     assert (batch.network,batch.quantity,batch.total_base_amount_minor,batch.total_technology_fee_minor,batch.total_rail_amount)==(
-        'mainnet',2,600000,6000,606000)
+        'mainnet',qty,qty*price,qty*(price//100),qty*(price+price//100))
+    from solslot_api.generation_customer_stripe_order import prove_receipt_shape
+    probe = prove_receipt_shape(batch, items[0].terms.validator_pubkeys, WHEN)
+    args = (tuple(i.transition for i in items), tuple(i.terms for i in items), probe, 10_000_000)
+    if qty == 21 or version == 1:
+        with pytest.raises(ValueError):
+            check_mainnet_card_shape(*args)
+    else:
+        check_mainnet_card_shape(*args)
+        with pytest.raises(ValueError):
+            check_mainnet_card_shape(*args, node_limit=100)
     reserves=[i.transition.spend for i in items]
     if version==1:
         # V2 introduced an explicit subtotal argument to rail-is-valid and
@@ -144,7 +158,7 @@ def test_offline_mainnet_inventory_and_two_deed_card_receipt(version):
         print('mainnet historical inventory V1: both original Stripe reservation spends rejected by compiled CLVM')
         return
     signed,count=signed_spends(reserves,keys,'mainnet')
-    assert count==4
+    assert count==2*qty
     conditions,*_=validate_clvm_and_signature(signed,COST_LIMIT,DEFAULT_CONSTANTS,FLAGS)
     assert set(signed.additions())=={i.deed_coin for i in items}
     wrong,_=signed_spends(reserves,keys,'testnet11')
@@ -163,7 +177,7 @@ def test_offline_mainnet_inventory_and_two_deed_card_receipt(version):
         returns.append(recovery.spend)
     return_bundle=WalletSpendBundle(returns,G2Element())
     return_conditions,*_=validate_clvm_and_signature(return_bundle,COST_LIMIT,DEFAULT_CONSTANTS,FLAGS)
-    assert len(return_bundle.additions())==2
+    assert len(return_bundle.additions())==qty
     evidence=card_observation(batch)
     roster=items[0].terms.validator_pubkeys
     receipt=build_purchase_batch_settlement_receipt_v1(batch=batch,provider_id=STRIPE_PAYMENT_PROVIDER_ID,
@@ -171,7 +185,7 @@ def test_offline_mainnet_inventory_and_two_deed_card_receipt(version):
         observed_at=evidence.observed_at,validator_pubkeys=roster,collected_amount_minor=evidence.amount_minor,
         processing_charge_minor=evidence.processing_charge_minor)
     receipt_terms=PurchaseBatchSettlementTermsV1(receipt,roster)
-    coin=Coin(digest('unfunded receipt parent'),curry_purchase_batch_settlement_receipt(receipt_terms).get_tree_hash(),2)
+    coin=Coin(digest('unfunded receipt parent'),curry_purchase_batch_settlement_receipt(receipt_terms).get_tree_hash(),qty)
     receipt_spend=build_purchase_batch_receipt_spend(receipt_coin=coin,terms=receipt_terms,signer_indices=(0,1))
     terms=tuple(i.terms for i in items)
     structs=tuple(i.struct for i in items)
@@ -183,6 +197,17 @@ def test_offline_mainnet_inventory_and_two_deed_card_receipt(version):
     final,count=signed_spends(primary.to_valid_spend().coin_spends,keys,'mainnet')
     assert count==2
     checked,*_=validate_clvm_and_signature(final,COST_LIMIT,DEFAULT_CONSTANTS,FLAGS)
+    if qty == 21:
+        # This bundle fits in a full block but exceeds the standard tx policy.
+        assert int(COST_LIMIT)//2 < checked.cost < COST_LIMIT
+        with pytest.raises(ValueError):
+            require_mainnet_card_bundle_cost(final, 10_000_000)
+        print(f'mainnet x{qty} refused single-tx delivery cost {checked.cost}')
+        return
+    for bundle, expected in ((signed, conditions.cost), (final, checked.cost), (return_bundle, return_conditions.cost)):
+        assert require_mainnet_card_bundle_cost(bundle, 10_000_000) == expected
+        with pytest.raises(ValueError):
+            require_mainnet_card_bundle_cost(bundle, 10_000_000, node_limit=100)
     graph=EvaluatedBundleOutputs(final)
     received=[graph.find_exact_descendant(ancestor_coin_id=i.deed_coin.name(),
         puzzle_hash=SINGLETON_MOD.curry(i.struct,puzzle_for_p2_vault(batch.vault_launcher_id)).get_tree_hash(),
@@ -190,7 +215,16 @@ def test_offline_mainnet_inventory_and_two_deed_card_receipt(version):
     payouts=_batch_settlement_outputs(coin,tuple(items),final,graph,
         result_puzzle_hash=receipt.result_authorization_puzzle_hash)
     assert all(p.puzzle_hash==digest('primary proceeds') and p.amount==1 for p in payouts)
-    assert len({c.name() for c in (*received,*payouts)})==4
+    assert len({c.name() for c in (*received,*payouts)})==2*qty
     assert not set(c.name() for c in (*received,*payouts)).intersection(c.name() for c in final.removals())
-    print('mainnet inventory V%d: reservation cost %d, delivery cost %d, timed return cost %d, two vault outputs, two proceeds outputs'
-          % (version,conditions.cost,checked.cost,return_conditions.cost))
+    print(f'mainnet V{version} x{qty}: reservation {conditions.cost}, delivery {checked.cost}, timed return {return_conditions.cost}')
+
+
+def test_mixed_launcher_ranges_use_the_existing_protocol_ordering():
+    from solslot_api.generation_customer_stripe_order import prove_receipt_shape
+    keys = [AugSchemeMPL.key_gen(token_bytes(32)) for _ in range(3)]
+    items = originals(keys, version=2, mixed_sign=True)
+    batch = build_purchase_batch_v1(batch_nonce=digest("mixed IDs"), artifacts=tuple(i.purchase for i in items))
+    assert [a.deed_launcher_id[0] < 128 for a in batch.artifacts] == [True, False]
+    probe = prove_receipt_shape(batch, items[0].terms.validator_pubkeys, WHEN)
+    check_mainnet_card_shape(tuple(i.transition for i in items), tuple(i.terms for i in items), probe, 10_000_000)

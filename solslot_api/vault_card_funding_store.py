@@ -6,6 +6,7 @@ import re
 import time
 
 from chia_rs import Coin
+from .vault_card_basket import funding_roles
 from .stripe_delivery_finality import DeliveryFinality
 
 ROLES = ("receipt_parent", "receipt_fee", "delivery_fee", "return_0", "return_1")
@@ -102,15 +103,17 @@ class CardFundingJournal:
 
     def allocate(self, binding, till, cap, coins, reservations):
         purchase = binding["purchase_id"]
+        roles = funding_roles(binding)
+        quantity = len(binding["reserved_coin_ids"])
         if (
-            set(coins) != set(ROLES)
-            or len(reservations) != 2
+            set(coins) != set(roles)
+            or len(reservations) != quantity
             or type(cap) != int
             or cap <= 0
-            or len({c.name() for c in (*coins.values(), *reservations)}) != 7
+            or len({c.name() for c in (*coins.values(), *reservations)}) != len(roles) + quantity
             or any(
                 hx(c.puzzle_hash) != till
-                or c.amount < (2 if r == "receipt_parent" else cap)
+                or c.amount < (quantity if r == "receipt_parent" else cap)
                 for r, c in coins.items()
             )
             or [hx(c.name()) for c in reservations] != binding["reserved_coin_ids"]
@@ -132,9 +135,7 @@ class CardFundingJournal:
                 "INSERT INTO vault_card_funding VALUES(?,?,?,?,'ALLOCATED',NULL,NULL,?)",
                 (purchase, canonical(binding), cap, till, int(time.time())),
             )
-            for role, coin in dict(
-                coins, deed_0=reservations[0], deed_1=reservations[1]
-            ).items():
+            for role, coin in (coins | {f"deed_{i}": c for i,c in enumerate(reservations)}).items():
                 if hx(coin.name()) in occupied:
                     raise ValueError("Card input is assigned to another operation")
                 self.db.execute(

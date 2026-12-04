@@ -44,6 +44,7 @@ from chia_rs.sized_bytes import bytes32
 from .admin import router as admin_router
 from .genesis import get_genesis_store, router as genesis_router
 from .launch_control import router as launch_control_router
+from .mainnet_founder_consent import router as founder_consent_router
 from .generation_preparation_routes import router as generation_preparation_router
 from .generation_launch_routes import router as generation_launch_router
 from .generation_status_routes import router as generation_status_router
@@ -948,6 +949,8 @@ app.add_middleware(JourneyRequestLogging)
 app.include_router(admin_router)
 app.include_router(genesis_router)
 app.include_router(launch_control_router)
+if _server_settings.mainnet_founder_enrollment_only:
+    app.include_router(founder_consent_router)
 app.include_router(generation_preparation_router)
 app.include_router(generation_launch_router)
 app.include_router(generation_status_router)

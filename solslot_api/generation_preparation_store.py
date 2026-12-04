@@ -15,7 +15,7 @@ from chia.wallet.puzzles.singleton_top_layer_v1_1 import puzzle_for_singleton
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint64
 
-from .generation_preparation import GenerationPreparation
+from .generation_preparation import GenerationPreparation, MainnetGenerationPreparation
 from .generation_recipient_evidence import ConfirmedRecipient
 from .generation_storage import bind_generation, generation_path
 
@@ -23,14 +23,18 @@ CONFIRMATION_FRESH_SECONDS = 60
 
 
 class GenerationPreparationStore:
+    model = GenerationPreparation
+    network = "testnet11"
+    founder_consent = False
+
     def __init__(self, path: str, preparation: GenerationPreparation):
         # Detach maps from callers. Persisted consent belongs to exactly this
         # manifest; source/roster/coordinate changes have separate records.
-        self.preparation=GenerationPreparation.model_validate_json(preparation.model_dump_json(by_alias=True))
+        self.preparation=self.model.model_validate_json(preparation.model_dump_json(by_alias=True))
         self.path=generation_path(path,self.preparation.generation_id)
         Path(self.path).parent.mkdir(parents=True,exist_ok=True)
         with closing(self._connect()) as con,con:
-            bind_generation(con,self.preparation.generation_id)
+            bind_generation(con,self.preparation.generation_id,self.network,founder_enrollment=self.founder_consent)
             con.execute('CREATE TABLE IF NOT EXISTS generation_recipient_evidence ('
                 'manifest TEXT NOT NULL, slot INTEGER NOT NULL CHECK(slot BETWEEN 1 AND 3), '
                 'coin_id TEXT, confirmed_height INTEGER, checked_at INTEGER NOT NULL, '
@@ -38,7 +42,8 @@ class GenerationPreparationStore:
                 'PRIMARY KEY(manifest,slot))')
 
     def _connect(self):
-        con=connect_generation_sqlite(self.path,timeout=5)
+        con=connect_generation_sqlite(self.path,timeout=5,generation_id=self.preparation.generation_id,
+            generation_network=self.network,founder_enrollment=self.founder_consent)
         con.row_factory=sqlite3.Row
         return con
 
@@ -119,3 +124,10 @@ class GenerationPreparationStore:
         result['genesisAuthorized']=False
         result['nextAction']='FINAL_GENESIS_REVIEW' if result['recipientPreparationComplete'] else 'COMPLETE_RECIPIENT_VAULTS'
         return result
+
+
+class MainnetFounderPreparationStore(GenerationPreparationStore):
+    """Separate production storage binding. This journal never opens a launch or sends a spend."""
+    model = MainnetGenerationPreparation
+    network = "mainnet"
+    founder_consent = True

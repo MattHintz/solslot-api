@@ -91,7 +91,7 @@ class StripeOrderReview:
     native: StripeNativeEvidence | None = None
 
 
-def prove_receipt_shape(batch, keys, observed_at):
+def prove_receipt_shape(batch, keys, observed_at, *, signer_indices=(0, 1)):
     """Check the actual compiled receipt before taking money. The probe authorizes nothing."""
     placeholder = bytes32(sha256(b'Sols Lot unsigned Stripe receipt shape '+batch.batch_hash).digest())
     receipt = build_purchase_batch_settlement_receipt_v1(
@@ -102,8 +102,9 @@ def prove_receipt_shape(batch, keys, observed_at):
     terms = PurchaseBatchSettlementTermsV1(receipt, keys)
     puzzle = curry_purchase_batch_settlement_receipt(terms)
     coin = Coin(placeholder, puzzle.get_tree_hash(), batch.quantity)
-    spend = build_purchase_batch_receipt_spend(receipt_coin=coin, terms=terms, signer_indices=(0, 1))
+    spend = build_purchase_batch_receipt_spend(receipt_coin=coin, terms=terms, signer_indices=signer_indices)
     puzzle.run_with_cost(100_000_000, Program.from_bytes(bytes(spend.solution)))
+    return receipt, coin, spend
 
 
 def stripe_artifact(terms, vault, root, nonce, authorization_expires_at, quote_expires_at):
