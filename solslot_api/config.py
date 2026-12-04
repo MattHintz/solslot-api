@@ -1017,6 +1017,8 @@ class Settings(BaseSettings):
     # operation windows never override the hard environment flags above.
     launch_control_enabled: bool = False
     mainnet_founder_enrollment_only: bool = False
+    mainnet_founder_allocation_path: str | None = None
+    mainnet_founder_allocation_hash: str | None = Field(default=None, pattern=r"^0x[0-9a-f]{64}$")
     release_metadata_path: str = "./release.json"
 
     # ── Auth / challenges ────────────────────────────────────────────────
@@ -1722,6 +1724,10 @@ class Settings(BaseSettings):
                 or (self.generation_customer_purchase_funding_enabled
                     and not self.generation_customer_purchase_fee_signer_key_path)):
             raise ValueError('current checkout requires exact Testnet custody and finite policy files')
+        if self.mainnet_founder_allocation_path or self.mainnet_founder_allocation_hash:
+            if (not self.mainnet_founder_enrollment_only or not self.mainnet_founder_allocation_path
+                    or not Path(self.mainnet_founder_allocation_path).is_absolute() or not self.mainnet_founder_allocation_hash):
+                raise ValueError("The mainnet allocation review requires its dedicated profile, absolute path and hash")
         if self.mainnet_founder_enrollment_only:
             from .mainnet_founder_enrollment import validate_founder_profile
             validate_founder_profile(self)
