@@ -6,6 +6,7 @@ Client requests contain original offers and price attestations, never spends,
 private keys, arbitrary modules or a preassembled transaction to authorize.
 """
 import asyncio
+from .generation_sols_batch_assets import active_batch_cats, require_batch_tender
 from dataclasses import replace
 from hashlib import sha256
 import time
@@ -154,11 +155,12 @@ async def resolve_batch(claim,*,settings,anchor,provider,clock=time.time,signatu
     records={kind:() for kind in RECORDS}
     for transition in sh.transitions:
         if transition.statute_kind:records[transition.statute_kind]=transition.statute_records
-    approved=frozenset(r.asset_id for r in records['ROUTE'] if r.active==1 and r.source_chain_id==pool.generation
-        and r.destination_chain_id==pool.generation and r.asset_id==r.remote_asset_id)
+    allowed=active_batch_cats(settings, pool, records['ROUTE'])
+    approved=frozenset(allowed)
     orders=[];inputs=[]
     for buyer in claim.buyers:
         asset=bytes32.from_hexstr(buyer.payment_asset) if buyer.payment_asset else None
+        require_batch_tender(asset,allowed,price.round)
         offer=parse_signed_order(buyer.offer)
         order=inspect_buyer_offer(offer,generation=pool.generation,sols_asset=pool.permanent.permanent_rules.sols_tail_hash,
             sols_driver=chia_cat_driver(pool.permanent.permanent_rules.sols_tail_hash),payment_asset=asset,

@@ -763,13 +763,15 @@ async def lifespan(app: FastAPI):
             raise RuntimeError('Sols batch orders require the verified generation anchor and retained journals')
         from solslot_puzzles.generation_pool import GenerationPool
         from .generation_sols_batches import GenerationSolsOrderBook
+        from .generation_sols_batch_assets import configured_batch_cats
         from .generation_sols_batch_observer import GenerationSolsBatchObserver
         pool=next((s for s in app.state.generation_index.anchor.economic_components if isinstance(s,GenerationPool)),None)
         if pool is None:raise RuntimeError('Sols ordering cannot substitute an unbound pool')
         # XCH opens first. A CAT requires a separately reviewed immutable asset
         # binding; a label such as USDC never authorizes a different chain token.
         app.state.generation_sols_orders=GenerationSolsOrderBook(settings.generation_sols_orders_db_path,
-            settings.deployment_generation_id,pool.permanent.permanent_rules.sols_tail_hash)
+            settings.deployment_generation_id,pool.permanent.permanent_rules.sols_tail_hash,
+            approved_assets=frozenset(configured_batch_cats(settings,pool)))
         generation_sols_task=asyncio.create_task(GenerationSolsBatchObserver(app.state.generation_sols_orders,
             app.state.generation_index,app.state.generation_operations,app.state.coinset,settings).run(),name='generation-sols-receipts')
     generation_index_task = (

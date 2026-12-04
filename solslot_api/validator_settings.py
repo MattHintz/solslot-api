@@ -8,6 +8,7 @@ from typing import Literal, Any
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from .generation_sols_batch_assets import BatchCatPolicy
 
 
 MAX_IDENTITY_PROOF_AGE_SECONDS = 7 * 24 * 60 * 60
@@ -51,6 +52,8 @@ class ValidatorSettings(BaseSettings):
     vault_card_release_sha256: str = Field(default='', pattern=r'^(|0x[0-9a-f]{64})$')
     vault_bank_approved_scope_sha256: str = Field(default='', pattern=r'^(|0x[0-9a-f]{64})$')
     generation_sols_batch_enabled:bool=False
+    generation_sols_batch_cat_policy: BatchCatPolicy | None = None
+    payment_oracle_allowed_cat_asset_ids: list[str] = Field(default_factory=list)
     generation_customer_identity_enabled:bool=False
     generation_customer_identity_recovery_enabled:bool=False
     generation_customer_purchase_atomic_enabled: bool = False

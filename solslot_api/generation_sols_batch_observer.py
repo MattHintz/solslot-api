@@ -8,6 +8,7 @@ from solslot_puzzles.generation_pool import GenerationPool
 from solslot_puzzles.generation_statutes import GenerationStatutes,RECORDS
 from .generation_sols_batch_execution import current_inventory,h
 from .payment_quotes import load_authorized_oracle_round
+from .generation_sols_batch_assets import active_batch_cats
 from chia_rs.sized_bytes import bytes32
 logger=logging.getLogger(__name__)
 
@@ -71,9 +72,8 @@ class GenerationSolsBatchObserver:
                         'deedLauncherId':h(terms.deed_launcher_id),'collectionId':h(terms.collection_id),
                         'baseUsdMinor':str(terms.base_amount_minor),'subtotalUsdMinor':str(terms.subtotal_minor)})
                 except ValueError:continue
-        assets = {r.asset_id:r.decimals for r in records['ROUTE'] if r.active == 1
-                  and r.source_chain_id == r.destination_chain_id == pools[0].state.generation
-                  and r.asset_id == r.remote_asset_id and r.asset_id in self.book.approved_assets}
+        assets = {asset: decimals for asset, decimals in active_batch_cats(
+            self.settings, pools[0].state, records['ROUTE']).items() if asset in self.book.approved_assets}
         from .generation_sols_policy import current_fee_policy, REVIEWED_FEES
         fees = current_fee_policy(statutes[0].state.values)
         catalog = self.price_catalog(first_source, assets, statutes[0].state.values[1], now)
