@@ -27,6 +27,7 @@ from solslot_puzzles.generation_batch_orders import inspect_buyer_offer
 from solslot_puzzles.generation_primary_price import SignedPrimaryPrice
 from solslot_puzzles.payment_artifacts_v2 import oracle_round_from_json
 from solslot_puzzles.primary_purchase_v2_driver import chia_cat_driver
+from .generation_deed_swap import reserve_kernel_version
 from .generation_execution import Model,Hash
 from .generation_operations import canonical
 from .generation_chain_evidence import resolve_generation_chain,current_evidence_unchanged
@@ -181,7 +182,11 @@ async def resolve_batch(claim,*,settings,anchor,provider,clock=time.time,signatu
     for transition in ph.transitions:
         if transition.inventory is not None:inventory=transition.inventory
     pool.economics.validate(inventory)
-    custody=reserve_inner(generation=pool.generation,registry_id=pool.registry_id,pool_id=pool.launcher_id,component_id=pool.component_id)
+    config=pool.config()
+    custody=reserve_inner(generation=pool.generation,registry_id=pool.registry_id,pool_id=pool.launcher_id,
+        component_id=pool.component_id,pool_kernel_version=reserve_kernel_version(config.pool_puzzle_version))
+    if custody.get_tree_hash()!=config.reserve_puzzle_hash:
+        raise ValueError('SOLS_RESERVE_CUSTODY_CHANGED')
     reserve_ph=construct_cat_puzzle(CAT_MOD,pool.permanent.permanent_rules.sols_tail_hash,custody).get_tree_hash()
     raw=await provider.get_coin_records_by_puzzle_hash_primary(h(reserve_ph),include_spent=False)
     if len(raw)!=1:raise ValueError('SOLS_RESERVE_NEEDS_REVIEWED_CONSOLIDATION')
@@ -196,13 +201,18 @@ async def resolve_batch(claim,*,settings,anchor,provider,clock=time.time,signatu
     if mod!=CAT_MOD or len(values)!=3 or values[1].as_atom()!=pool.permanent.permanent_rules.sols_tail_hash:raise ValueError('SOLS_RESERVE_ASSET_CHANGED')
     if reserve.coin not in compute_additions_with_cost(spend,max_cost=100_000_000)[0]:raise ValueError('SOLS_RESERVE_PARENT_CHANGED')
     inputs.append(reserve)
+    guarded={}
+    if config.pool_puzzle_version==9:
+        governance=evidence.governance.state
+        guarded=dict(governance=governance,governance_tip=evidence.governance.verified_tip(
+            pool.governance_id,governance.inner()))
     result=build_primary_batches(orders=tuple(orders),inventory_items=items,inventory_lineages=lineages,
         pool=pool,pool_tip=ph.verified_tip(pool.launcher_id,pool.inner()),statutes=statute,
         statutes_tip=sh.verified_tip(statute.launcher_id,statute.inner()),registry=registry,
         registry_tip=evidence.registry.verified_tip(registry.launcher_id,registry.inner()),sgt_bindings=anchor.issuance.bindings(),
         collections=records['COLLECTION'],oracles=records['ORACLE'],routes=records['ROUTE'],inventory=inventory,
         reserve_coin=reserve.coin,reserve_lineage=LineageProof(parent.coin.parent_coin_info,values[2].get_tree_hash(),parent.coin.amount),
-        decimals=price.round.asset_decimals,expires_at=claim.expires_at,signer_indices=claim.signer_indices,signed_price=price)
+        decimals=price.round.asset_decimals,expires_at=claim.expires_at,signer_indices=claim.signer_indices,signed_price=price,**guarded)
     if not await current_evidence_unchanged(evidence,provider=provider):raise ValueError('BATCH_AUTHORITIES_CHANGED')
     for record in inputs:
         if await unspent(provider,record.coin)!=record:raise ValueError('BATCH_INPUT_CHANGED')
