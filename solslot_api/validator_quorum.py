@@ -1177,6 +1177,10 @@ def configured_bridge_policy_hash(settings: Settings, *, activation: dict[str, A
 
 
 def _private_validator_client(settings: Settings) -> httpx.AsyncClient:
+    from .vault_card_window import INDEPENDENT_EVENING_RELEASE
+    if getattr(settings, 'vault_card_release_sha256', None) == INDEPENDENT_EVENING_RELEASE:
+        from .vault_card_field.validator_relay import client
+        return client(settings)
     ca_path = Path(str(settings.zkpassport_validator_mtls_ca_path or ""))
     cert_path = Path(str(settings.zkpassport_validator_mtls_cert_path or ""))
     key_path = Path(str(settings.zkpassport_validator_mtls_key_path or ""))
