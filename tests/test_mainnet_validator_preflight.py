@@ -23,10 +23,10 @@ def env(tmp_path):
         seed=__import__('secrets').token_bytes(32)
         priv=AugSchemeMPL.key_gen(seed);keys.append(bytes(priv.get_g1()));c=p/f'fixture-{i}.seed';c.write_text(seed.hex());c.chmod(0o600);creds.append(c)
     src={k:'23'*20 for k in SOURCE_KEYS};gen='0x'+'45'*32;tag='fixture-only'
-    m=dict(kind='solslot-release-source-manifest',sourceShas=src,network='mainnet',testOnly=False,releaseId=tag,generationId=gen,evmChainId=1);m['manifestHash']=_source_manifest_hash(m)
+    m=dict(kind='solslot-release-source-manifest',sourceShas=src,network='mainnet',testOnly=False,releaseId=tag,generationId=gen,evmChainId=8453);m['manifestHash']=_source_manifest_hash(m)
     evidence=dump(p/'sources.json',dict(network='mainnet',testOnly=False,releaseId=tag,releaseTag=tag,completeReleaseManifest=True,releaseRefsVerified=True,sourceManifest=m,manifestHash=m['manifestHash']))
     dump(p/'release.json',dict(schemaVersion=2,protocolVersion='solslot-v2',api_commit=src['api'],protocol_commit=src['protocol']))
-    v=dict(kind='solslot.mainnet.pre-genesis.validators.v1',network='mainnet',genesisChallenge=MAINNET_GENESIS,generationId=gen,releaseTag=tag,releaseEvidenceSha256=evidence,evmChainId=1,validatorPubkeys=['0x'+k.hex() for k in keys],bridgePolicyHash='0x'+require_genesis_validator_set(keys,2).policy_hash.hex(),threshold=2)
+    v=dict(kind='solslot.mainnet.pre-genesis.validators.v1',network='mainnet',genesisChallenge=MAINNET_GENESIS,generationId=gen,releaseTag=tag,releaseEvidenceSha256=evidence,evmChainId=8453,validatorPubkeys=['0x'+k.hex() for k in keys],bridgePolicyHash='0x'+require_genesis_validator_set(keys,2).policy_hash.hex(),threshold=2)
     return p,creds,dump(p/'roster.json',v),v
 
 def test_all_three_and_no_sign_routes(env):
@@ -49,7 +49,7 @@ def test_all_three_and_no_sign_routes(env):
     assert len(asyncio.run(test_probe()))==3
     with pytest.raises(ValueError):asyncio.run(test_probe(True))
 
-@pytest.mark.parametrize('field,wrong',[('network','testnet11'),('evmChainId',11155111),('genesisChallenge','00'*32),('threshold',1),('releaseTag','other'),('generationId','0x'+'24'*32),('bridgePolicyHash','0x'+'99'*32)])
+@pytest.mark.parametrize('field,wrong',[('network','testnet11'),('evmChainId',11155111),('evmChainId',1),('genesisChallenge','00'*32),('threshold',1),('releaseTag','other'),('generationId','0x'+'24'*32),('bridgePolicyHash','0x'+'99'*32)])
 def test_wrong_context(env,field,wrong):
     p,_,_,v=env;v[field]=wrong;pin=dump(p/'roster.json',v)
     with pytest.raises(Exception):validate_inputs(p,pin)
