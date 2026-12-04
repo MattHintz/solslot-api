@@ -9,6 +9,10 @@ from solslot_api.generation_customer_portfolio_routes import router as portfolio
 
 def test_every_current_owner_status_get_has_web_gate_parity():
     private_reads = {
+        # These private reads require their separate deployed companion gate.
+        '/customer/vaults/{launcher}/base-sepolia/eastmoreland/edition',
+        '/customer/vaults/{launcher}/base-sepolia/eastmoreland/reservation',
+        '/customer/vaults/{launcher}/base-sepolia/eastmoreland/inventory-review',
         '/customer/vaults/{launcher}/deed-swaps/{deed}/preview',
         '/customer/vaults/{launcher}/deed-swaps/{deed}/operations/{operation}',
         '/customer/vaults/{launcher}/deed-swaps/{deed}/operations/{operation}/wallet-review',
@@ -22,7 +26,7 @@ def test_every_current_owner_status_get_has_web_gate_parity():
                 continue
             path = re.sub(r'\{[^}]+\}', '0x'+'a1'*32, route.path)
             if route.path in private_reads:
-                # The pinned one-deed host gate alone admits these operations.
+                # The shared gate grants no permission for these scoped operations.
                 assert not any(current_read_allowed(method, path) for method in ('GET', 'HEAD', 'POST'))
                 scoped.add(route.path)
                 continue
