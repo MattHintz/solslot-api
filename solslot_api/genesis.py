@@ -918,6 +918,11 @@ def _invitation_typed_data(
             raise GenesisConflict("invitation was already consumed")
         if int(invitation["expires_at"]) < int(time.time()):
             raise GenesisExpired("invitation expired")
+        if store.network == "mainnet":
+            from .mainnet_founder_enrollment import mainnet_invitation
+            return invitation, mainnet_invitation(get_settings(), store, invitation, normalized_wallet)
+        if store.network != "testnet11":
+            raise GenesisConflict("Unknown founder enrollment network.")
         typed = genesis_admin_enrollment_typed_data(
             ceremony_id=str(invitation["ceremony_id"]),
             slot=int(invitation["slot"]),
