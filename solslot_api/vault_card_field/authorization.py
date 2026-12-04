@@ -27,6 +27,14 @@ LAST_ADMISSION = 1796359500
 PAYMENT_END = 1796362200
 NATIVE_END = 1796376600
 ACCESS_END = 1796383800
+if os.getenv('SOLSLOT_ONE_NATIVE_CARD')=='1':
+    from .on_demand_binding import load_binding
+    _once=load_binding();_scope=_once['scope']
+    if _once['releaseId']!=RELEASE:raise ValueError('Isolated original source differs')
+    PURCHASE=_once['purchaseId'];BATCH=_once['batchHash']
+    ACCESS_FROM=INTAKE_FROM=_scope['validFrom'];PAYMENT_END=_scope['paymentExpiresAt']
+    NATIVE_END=_scope['expiresAt'];ACCESS_END=_once['recoveryExpiresAt']
+    LAST_ADMISSION=PAYMENT_END-1950;LATEST_START=LAST_ADMISSION-900
 ROLES = ('reservation', 'receipt_parent', 'receipt_fee', 'delivery_fee', 'return_0', 'return_1')
 
 
@@ -73,6 +81,9 @@ def buyer_deadline(settings, purchase):
     from contextlib import closing
     if purchase != PURCHASE:
         raise ValueError('Unexpected field purchase')
+    if os.getenv('SOLSLOT_ONE_NATIVE_CARD')=='1':
+        from .on_demand_worker_window import original_deadline
+        return original_deadline(settings.payment_purchase_db_path,PURCHASE)
     with closing(connection(settings.vault_card_field_intake_db)) as db:
         row = db.execute('SELECT started FROM buyer_window WHERE purchase=?', (purchase,)).fetchone()
     if row is None:

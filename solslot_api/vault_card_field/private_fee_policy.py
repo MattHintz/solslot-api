@@ -53,12 +53,14 @@ class NativeStage:
     receipt_hash: bytes | None = None
     paid_at: int | None = None
     buyer_window_live: bool = False
+    receipt_program: bytes | None = None
 
 
-class FeeAuthority:
-    def __init__(self, scope, till, resolve, binding_db, *, clock=time.time):
+class FeePolicy:
+    """Rebuild an exact spend for an already verified native stage without accessing a key or a journal."""
+    def __init__(self, scope, till, resolve, *, clock=time.time):
         self.scope, self.till, self.resolve = scope, till, resolve
-        self.db_path, self.clock = binding_db, clock
+        self.clock = clock
         if (scope.network != 'testnet11' or till.network != scope.network or set(scope.coins) != ROLES
                 or len({c.name() for c in scope.coins.values()}) != len(ROLES)
                 or len(set(scope.original_ids + scope.held_ids)) != 4
@@ -68,10 +70,8 @@ class FeeAuthority:
                 or scope.amount_total != scope.amount_per_stage * 5 + 2
                 or not scope.intake_from < scope.intake_end < scope.payment_end < scope.native_end < scope.recovery_end):
             raise ValueError('Native signing scope is invalid')
-        with sqlite3.connect(binding_db) as db:
-            db.execute('CREATE TABLE IF NOT EXISTS signed_shape (coin TEXT PRIMARY KEY, scope TEXT NOT NULL, role TEXT NOT NULL, commitment TEXT NOT NULL)')
 
-    def sign(self, request):
+    def prepare(self, request):
         sc = self.scope
         if set(request) != {'release','purchase','role','fee','conditionsHash'}:
             raise ValueError('Unexpected request')
@@ -125,6 +125,19 @@ class FeeAuthority:
         digest = conditions.get_tree_hash().hex()
         if not hmac.compare_digest(digest, request['conditionsHash']):
             raise ValueError('Native conditions differ')
+        return coin, conditions, commitment
+
+
+class FeeAuthority(FeePolicy):
+    def __init__(self, scope, till, resolve, binding_db, *, clock=time.time):
+        super().__init__(scope, till, resolve, clock=clock)
+        self.db_path = binding_db
+        with sqlite3.connect(binding_db) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS signed_shape (coin TEXT PRIMARY KEY, scope TEXT NOT NULL, role TEXT NOT NULL, commitment TEXT NOT NULL)')
+
+    def sign(self, request):
+        sc, role = self.scope, request.get('role')
+        coin, conditions, commitment = self.prepare(request)
         with sqlite3.connect(self.db_path, isolation_level=None) as db:
             db.execute('BEGIN IMMEDIATE')
             prior = db.execute('SELECT scope,role,commitment FROM signed_shape WHERE coin=?', (coin.name().hex(),)).fetchone()

@@ -91,26 +91,8 @@ def validate_secret_env_file_permissions(env_file: Path | None = None) -> None:
         )
 
 
-def validate_server_hardening_at_startup(settings: "Settings") -> None:
-    """Reject unsafe staging/production HTTP posture before serving traffic."""
-
-    from .disposable_genesis import validate_configuration
-    try:
-        validate_configuration(settings)
-    except ValueError as exc:
-        raise RuntimeError(str(exc)) from exc
-    from .enrollment_permit_remote import validate_remote_signer_config
-    try:
-        validate_remote_signer_config(settings)
-    except (OSError, ValueError):
-        raise RuntimeError("Enrollment permit signer transport is not configured securely.") from None
-
-    hosted = settings.runtime_environment in {"staging", "production"}
-    if hosted and len(settings.protocol_artifact_api_token or "") < 32:
-        raise RuntimeError(
-            "SOLSLOT_PROTOCOL_ARTIFACT_API_TOKEN must contain at least 32 "
-            "characters in staging/production."
-        )
+def validate_card_settlement_services(settings: "Settings") -> None:
+    """Shared restrictions for the actual card and Stripe settlement engines."""
     from .vault_card_window import INDEPENDENT_EVENING_RELEASE
     field_fee_service = (
         settings.vault_card_release_sha256 == INDEPENDENT_EVENING_RELEASE
@@ -169,6 +151,29 @@ def validate_server_hardening_at_startup(settings: "Settings") -> None:
                 "SOLSLOT_STRIPE_RESTRICTED_KEY_FILE does not contain a "
                 "restricted key for the configured Stripe mode."
             )
+
+
+def validate_server_hardening_at_startup(settings: "Settings") -> None:
+    """Reject unsafe staging/production HTTP posture before serving traffic."""
+
+    from .disposable_genesis import validate_configuration
+    try:
+        validate_configuration(settings)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
+    from .enrollment_permit_remote import validate_remote_signer_config
+    try:
+        validate_remote_signer_config(settings)
+    except (OSError, ValueError):
+        raise RuntimeError("Enrollment permit signer transport is not configured securely.") from None
+
+    hosted = settings.runtime_environment in {"staging", "production"}
+    if hosted and len(settings.protocol_artifact_api_token or "") < 32:
+        raise RuntimeError(
+            "SOLSLOT_PROTOCOL_ARTIFACT_API_TOKEN must contain at least 32 "
+            "characters in staging/production."
+        )
+    validate_card_settlement_services(settings)
 
     if settings.chia_primary_required and not settings.chia_primary_url:
         raise RuntimeError(
@@ -1736,6 +1741,17 @@ class Settings(BaseSettings):
             'generation_launch_db_path','generation_sols_orders_db_path','generation_customer_db_path','generation_customer_fee_db_path','generation_customer_identity_funding_db_path',
             'vault_registry_path','sols_capability_operations_path','challenge_store_path',
             'genesis_output_dir','deployment_manifest_path','public_artifact_path','bootstrap_manifest_path'):
+            if os.environ.get('SOLSLOT_ONE_NATIVE_CARD')=='1' and self.vault_card_delivery_enabled and field in ('payment_purchase_db_path','stripe_delivery_db_path'):
+                # Both are already isolated by the sole selected generation/order; the owner recovery catalogue
+                # addresses these exact files. Never change the scoping of any ordinary customer or bank path.
+                from .vault_card_field import on_demand_binding as one
+                candidate=one.load_binding()
+                fixed='/var/lib/solslot-field-card-r1/single/journals/'+('purchases.sqlite3' if field=='payment_purchase_db_path' else 'delivery.sqlite3')
+                if (self.network!='testnet11' or self.stripe_mode!='test' or self.deployment_generation_id!=candidate['scope']['generationId']
+                        or self.vault_card_release_sha256!=candidate['releaseId'] or self.vault_card_release_file!=str(one.SCOPE_FILE)
+                        or getattr(self,field)!=fixed or self.vault_card_fee_seed_file or self.alpha_writes_enabled or self.minting_enabled):
+                    raise ValueError('Different private one-order recovery journal')
+                continue
             setattr(self,field,generation_path(getattr(self,field),self.deployment_generation_id))
         return self
 

@@ -1177,6 +1177,16 @@ def configured_bridge_policy_hash(settings: Settings, *, activation: dict[str, A
 
 
 def _private_validator_client(settings: Settings) -> httpx.AsyncClient:
+    # The dedicated field worker must never fall through to the ordinary coordinator's mutual TLS.
+    import os
+    if os.getenv('SOLSLOT_ONE_NATIVE_CARD')=='1' and getattr(settings,'vault_card_delivery_enabled',False):
+        from .vault_card_field import on_demand_binding as bound
+        from .vault_card_field.validator_relay import client
+        if (getattr(settings,'vault_card_release_sha256',None)!=bound.load_binding()['releaseId'] or
+                str(getattr(settings,'vault_card_release_file',''))!=str(bound.SCOPE_FILE) or
+                getattr(settings,'zkpassport_validator_mtls_key_path',None) or getattr(settings,'zkpassport_validator_mtls_cert_path',None)):
+            raise ValidatorQuorumError('One native card worker requires its original private relay')
+        return client(settings)
     from .vault_card_window import INDEPENDENT_EVENING_RELEASE
     if getattr(settings, 'vault_card_release_sha256', None) == INDEPENDENT_EVENING_RELEASE:
         from .vault_card_field.validator_relay import client

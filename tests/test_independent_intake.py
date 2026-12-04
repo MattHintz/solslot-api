@@ -48,7 +48,8 @@ async def _check_scoped_entry(tmp_path, monkeypatch):
         assert not clicks()
         c.cookies.set(credential_auth.VAULT_SESSION_COOKIE,f.x.r.token)
         f.admission[0]=False
-        assert (await c.post(f.url+'/checkout',json=request)).status_code==409
+        assert (await c.get(f.url,params={"purchase":f.route.purchase})).status_code==503
+        assert (await c.post(f.url+'/checkout',json=request)).status_code==503
         assert not clicks()
         f.admission[0]=True
         assert (await c.get(f.url)).status_code==200

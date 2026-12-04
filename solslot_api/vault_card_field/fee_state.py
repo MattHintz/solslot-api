@@ -48,8 +48,8 @@ def stage_from_worker(worker, scope, order, role, *, buyer_window_live, purchase
         batch, receipt, terms = worker._receipt_terms(op)
         if '0x'+batch.batch_hash.hex() != scope.batch or batch.quantity != 2:
             raise ValueError('Different receipt terms')
-        return NativeStage(**binding,state=row['state'],paid_at=paid_at,
-                           receipt_puzzle=bytes(curry_purchase_batch_settlement_receipt(terms).get_tree_hash()),
-                           receipt_hash=bytes(receipt.receipt_hash))
+        puzzle = curry_purchase_batch_settlement_receipt(terms)
+        return NativeStage(**binding,state=row['state'],paid_at=paid_at,receipt_puzzle=bytes(puzzle.get_tree_hash()),
+                           receipt_hash=bytes(receipt.receipt_hash),receipt_program=bytes(puzzle))
     raw = cover.planned_bundle(worker,row,role)
     return NativeStage(**binding,state=row['state'],paid_at=paid_at,protocol=raw.to_json_dict())

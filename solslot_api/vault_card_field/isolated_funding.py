@@ -31,6 +31,14 @@ class IsolatedPrimary(CardPrimary):
                          funding_inputs=frozenset(c.name().hex() for c in coins))
         self.exact = {c.name():c for c in coins}
 
+    async def push_tx_confirmed_in_primary_mempool(self,raw,**kwargs):
+        import os
+        if os.getenv('SOLSLOT_ONE_NATIVE_CARD')=='1':
+            exact=self.__dict__.get('inventory_sender')
+            if exact is None:raise ValueError('Original KOS inventory sender is unavailable')
+            return await exact.send(raw,**kwargs)
+        return await self.provider.push_tx_confirmed_in_primary_mempool(raw,**kwargs)
+
     async def get_coin_records_by_puzzle_hash(self, puzzle_hash, *, include_spent):
         if puzzle_hash != EASTMORELAND_FEE_PUZZLE or include_spent:
             # This private provider's only eligible *funding* read is this exact list.
