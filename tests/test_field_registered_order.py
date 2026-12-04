@@ -144,3 +144,14 @@ def test_original_local_request_will_not_relay_unregistered_route(external):
         r=asyncio.StreamReader();r.feed_data(('GET '+external+' HTTP/1.1\r\nHost: local\r\n\r\n').encode());r.feed_eof()
         with pytest.raises(ValueError):await coordinator.read_request(r)
     asyncio.run(run())
+def test_real_originals_report_only_consistent_counts_and_cannot_substitute_zero():
+    r=row();clock=lambda:r['checkedAt']+5
+    s=SimpleNamespace(network='testnet11',stripe_mode='test',zkpassport_validator_urls=['https://10.77.0.'+str(i)+':9544' for i in (10,11,12)])
+    async def exercise(fail):
+        def send(re):
+            idx=f.HOSTS.index(re.url.host);assert re.headers[f.MODE.decode()]=='audit' and re.method=='GET'
+            if fail and idx==0:return httpx.Response(503,json={})
+            return httpx.Response(200,json=dict(release=r['release'],purchaseId=r['purchase'],batchHash=r['batch'],signerIndex=idx,reservationAuthorizations=idx,settlementAuthorizations=0,authorizationCount=idx,checkedAt=clock()))
+        return await coordinator.audit_original_owners(s,load=lambda:r,clock=clock,client_factory=lambda s:httpx.AsyncClient(transport=httpx.MockTransport(send)))
+    res=asyncio.run(exercise(False));assert [x['authorizationCount'] for x in res['validators']]==[0,1]
+    with pytest.raises(ValueError):asyncio.run(exercise(True))

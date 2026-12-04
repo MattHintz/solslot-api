@@ -90,14 +90,42 @@ async def serve_peer(rd,wr,index,settings,*,load=f.registered,client_factory=Non
         finally:wr.close();await wr.wait_closed()
 
 
+async def audit_original_owners(settings,*,load=f.registered,client_factory=None,clock=time.time):
+    row=load()
+    if client_factory is None:
+        from solslot_api.validator_quorum import _private_validator_client
+        client_factory=_private_validator_client
+    async def one(slot):
+        status,body=await forward(slot,*f.GET,b'',audit=True,settings=settings,row=row,client_factory=client_factory,clock=clock)
+        if status!=200:raise ValueError('Named validator did not report')
+        record=f.document(body)
+        fields={'release','purchaseId','batchHash','signerIndex','reservationAuthorizations','settlementAuthorizations','authorizationCount','checkedAt'}
+        if set(record)!=fields or any(type(record[k]) is not int or record[k]<0 for k in ('reservationAuthorizations','settlementAuthorizations','authorizationCount','checkedAt')) or record['reservationAuthorizations']+record['settlementAuthorizations']!=record['authorizationCount'] or not 0<=clock()-record['checkedAt']<75:raise ValueError('Inconsistent count from original holder')
+        return record
+    records=await asyncio.gather(one(0),one(1))
+    return dict(state='ORIGINAL_VALIDATOR_ORDER_AUDIT',action=f.ACTION,network='testnet11',release=row['release'],purchase=row['purchase'],checkedAt=int(clock()),validators=records)
+async def report_audit(settings):
+    while True:
+        try:
+            evidence=await audit_original_owners(settings)
+            # Existing service journal receives only the exact counts, timestamps and public references.
+            print(json.dumps(evidence,sort_keys=True,separators=(',',':')),flush=True)
+        except Exception:
+            pass
+        await asyncio.sleep(55)
+
 class EnrolledCoordinator:
     """The public bank boundary is unchanged. Only the original process owns the two private sockets."""
     def __init__(self,ordinary,settings):
         self.ordinary,self.settings=ordinary,settings
     async def __call__(self,scope,receive,send):
         if scope['type']!='lifespan':return await self.ordinary(scope,receive,send)
-        servers=[];sockets=[]
+        servers=[];sockets=[];audit=[]
         async def close():
+            while audit:
+                task=audit.pop();task.cancel()
+                try:await task
+                except asyncio.CancelledError:pass
             while servers:
                 srv=servers.pop();srv.close();await srv.wait_closed()
             while sockets:sockets.pop().close()
@@ -108,6 +136,7 @@ class EnrolledCoordinator:
                     for i,s in enumerate(sockets):
                         async def offer(r,w,index=i):await serve_peer(r,w,index,self.settings)
                         servers.append(await asyncio.start_unix_server(offer,sock=s))
+                    audit.append(asyncio.create_task(report_audit(self.settings)))
                 except (ValueError,OSError,RuntimeError):
                     # Ordinary bank uptime remains independent; no field receiver is ready.
                     await close()
