@@ -69,6 +69,8 @@ def facade_app():
 
 
 def serve_fees():
+    if os.getenv('SOLSLOT_ONE_NATIVE_CARD')=='1':
+        raise ValueError('On-demand fees require the enrolled separate fee-holder service')
     conf = installed_profile()
     settings = get_settings()
     native = VaultCardNative.configured(settings)

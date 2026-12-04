@@ -270,6 +270,11 @@ class VaultCardCheckout:
                     deadline = field.buyer_deadline(s, order.purchase_id)
                     if deadline is None or not field.INTAKE_FROM <= int(self.clock()) < deadline:
                         return result('UNAVAILABLE', order)
+                if __import__('os').getenv('SOLSLOT_ONE_NATIVE_CARD')=='1':
+                    from dataclasses import replace
+                    deadline=getattr(request.state,'field_buyer_window_end',None)
+                    if type(deadline)!=int:raise HTTPException(409,'Original verified buyer window required')
+                    order=replace(order,buyer_window_ends_at=deadline)
                 old=self.store.save(order)
                 # The journal is durable before the buyer sees an acknowledgement.
                 # The existing worker rechecks ownership and both inputs before submitting.
@@ -395,6 +400,9 @@ async def call(request,response,settings,vault,collection,click=None,purchase=No
     response.headers.update(PRIVATE)
     try:
         owner=verify_vault_session(settings,request,vault)
+        if click and __import__('os').getenv('SOLSLOT_ONE_NATIVE_CARD')=='1':
+            from .vault_card_field.on_demand_worker_window import retain_from_owner
+            retain_from_owner(settings,request,click)
         if click:
             if len(request.headers.getlist('origin'))!=1:
                 raise HTTPException(403,'Card request origin differs')
@@ -434,6 +442,8 @@ async def call(request,response,settings,vault,collection,click=None,purchase=No
 
 @router.get('/{vault}/card/{collection}')
 async def current_card(vault:Identity,collection:Identity,request:Request,response:Response,settings:Settings=Depends(get_settings),purchase:Hash|None=None):
+    from .vault_card_field.on_demand_route import selects,serve
+    if __import__("os").getenv("SOLSLOT_REGISTER_ON_DEMAND_BROWSER")=="1" and selects(request,purchase=purchase):return await serve(request,response,settings,vault,collection,purchase=purchase)
     return await call(request,response,settings,vault,collection,purchase=purchase)
 
 
@@ -465,4 +475,6 @@ async def card_orders(vault:Identity, request:Request, response:Response, settin
 
 @router.post('/{vault}/card/{collection}/checkout')
 async def open_card(vault:Identity,collection:Identity,body:CardClick,request:Request,response:Response,settings:Settings=Depends(get_settings)):
+    from .vault_card_field.on_demand_route import selects,serve
+    if __import__("os").getenv("SOLSLOT_REGISTER_ON_DEMAND_BROWSER")=="1" and selects(request,click=body):return await serve(request,response,settings,vault,collection,click=body,purchase=request.query_params.get("purchase"))
     return await call(request,response,settings,vault,collection,body)

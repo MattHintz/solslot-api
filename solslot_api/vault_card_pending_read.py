@@ -62,6 +62,11 @@ class ReadLease:
         return self
 
 
+def _private_reader(primary):
+    # The original validator passes its own already-initialized provider to the isolated release package.
+    from solslot_api.generation_primary_reader import PrimaryReadClient as OriginalPrimaryReadClient
+    return isinstance(primary,(PrimaryReadClient,OriginalPrimaryReadClient))
+
 def installed_lease():
     for parent in SCOPE_FILE.parents:
         info = parent.lstat()
@@ -130,7 +135,7 @@ def register(app, provider, slots, *, lease=None, clock=time.time):
 
 
 async def direct_card_coin_pending(primary, coin_id):
-    if isinstance(primary, PrimaryReadClient):
+    if _private_reader(primary):
         raise ValueError("A direct primary is required for the protected sponsor")
     if isinstance(primary, CoinsetClient):
         return await native_coin_pending(primary, coin_id)
@@ -141,7 +146,7 @@ async def direct_card_coin_pending(primary, coin_id):
 
 
 async def private_observation(primary, order, coin_id):
-    if not isinstance(primary, PrimaryReadClient):
+    if not _private_reader(primary):
         raise ValueError("The order's enrolled private reader is required")
     request = {"releaseId": order.release_id, "purchaseId": order.purchase_id, "coinId": coin_id}
     response = await primary.card_pending_read(request)
@@ -166,6 +171,6 @@ async def private_observation(primary, order, coin_id):
 
 
 async def card_coin_pending(primary, order, coin_id):
-    if not isinstance(primary, PrimaryReadClient):
+    if not _private_reader(primary):
         return await direct_card_coin_pending(primary, coin_id)
     return (await private_observation(primary,order,coin_id))["pending"]

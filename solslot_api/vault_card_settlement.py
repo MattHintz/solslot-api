@@ -98,6 +98,7 @@ class CurrentCardSignerProof:
     release: str
     receipt_record: dict | None = None
     bank_reader: dict | None = None
+    stripe_records: tuple | None = None
 
     async def bind_receipt(self, claim, provider):
         from chia_rs.sized_bytes import bytes32

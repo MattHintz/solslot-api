@@ -51,6 +51,7 @@ class VaultCardRecord:
     bank_payment_configuration:str|None=None
     bank_checkout_method:str|None=None
     payment_expires_at:int|None=None
+    buyer_window_ends_at:int|None=None
 
     @property
     def genesis_artifact_hash(self):
@@ -58,6 +59,7 @@ class VaultCardRecord:
         return self.generation_anchor_hash
 
     def check(self):
+        if self.buyer_window_ends_at is not None and (type(self.buyer_window_ends_at)!=int or self.payment_expires_at is None or not 0<self.buyer_window_ends_at<=self.payment_expires_at-1950):raise ValueError("Invalid original authenticated buyer deadline")
         batch=purchase_batch_from_json(self.batch)
         if self.payment_expires_at is not None and (
             type(self.payment_expires_at) is not int or self.network != "testnet11" or self.bank_payment_configuration
@@ -170,6 +172,7 @@ class VaultCardStore:
             del doc["bank_checkout_method"]
         if doc["payment_expires_at"] is None:
             del doc["payment_expires_at"]
+        if doc.get("buyer_window_ends_at") is None:doc.pop("buyer_window_ends_at",None)
         raw=canonical(doc)
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")

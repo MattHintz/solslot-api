@@ -1331,11 +1331,7 @@ def load_stripe_restricted_key(settings: ValidatorSettings, *, current_card=Fals
     return key
 
 
-def _verify_stripe_provider_evidence(
-    settings: ValidatorSettings,
-    claim: StripeSettlementClaim,
-    *, current_order=None,
-) -> None:
+def _checked_stripe_evidence(settings: ValidatorSettings, claim: StripeSettlementClaim):
     evidence = stripe_settlement_evidence_from_json(claim.stripe_evidence)
     if (
         evidence.stripe_account_id != settings.stripe_account_id
@@ -1344,14 +1340,18 @@ def _verify_stripe_provider_evidence(
         raise ValidatorEvidenceError(
             "Stripe evidence does not match this validator's account and mode"
         )
-    from .vault_bank_policy import confirmed_bank_charge, bank_session_matches
-    bank_scope = bool(current_order is not None and getattr(current_order, "bank_payment_configuration", None))
+    return evidence
+
+
+def _read_stripe_records(settings, payment_intent_id, event_id, *, current_card, include_session=False):
+    """Only provider I/O runs off the validator's native program thread."""
+    from .vault_card_provider import VERSION as card_version
+
     sessions = None
-    from .vault_card_provider import VERSION as card_version, metadata as card_metadata
-    secret=(load_stripe_restricted_key(settings,current_card=True) if current_order is not None else load_stripe_restricted_key(settings))
+    secret = load_stripe_restricted_key(settings, current_card=True) if current_card else load_stripe_restricted_key(settings)
     headers = {
         "authorization": f"Bearer {secret}",
-        "stripe-version": card_version if current_order is not None else "2024-06-20",
+        "stripe-version": card_version if current_card else "2024-06-20",
     }
     try:
         with httpx.Client(
@@ -1360,27 +1360,47 @@ def _verify_stripe_provider_evidence(
             timeout=20.0,
         ) as client:
             intent_response = client.get(
-                f"/v1/payment_intents/{evidence.payment_intent_id}",
+                f"/v1/payment_intents/{payment_intent_id}",
                 params={"expand[]": "latest_charge"},
             )
             intent_response.raise_for_status()
-            event_response = client.get(f"/v1/events/{evidence.event_id}")
+            event_response = client.get(f"/v1/events/{event_id}")
             event_response.raise_for_status()
             intent = intent_response.json()
             event = event_response.json()
+            if not isinstance(intent, Mapping):
+                raise ValidatorEvidenceError("Stripe returned malformed payment evidence")
             charge = intent.get("latest_charge")
             if isinstance(charge, str):
                 charge_response = client.get(f"/v1/charges/{charge}")
                 charge_response.raise_for_status()
                 charge = charge_response.json()
-            if bank_scope or getattr(current_order,"payment_expires_at",None) is not None:
-                found = client.get("/v1/checkout/sessions", params={"payment_intent": evidence.payment_intent_id, "limit": 2})
+            if include_session:
+                found = client.get("/v1/checkout/sessions", params={"payment_intent": payment_intent_id, "limit": 2})
                 found.raise_for_status()
                 sessions = found.json()
     except (httpx.HTTPError, ValueError) as exc:
         raise ValidatorEvidenceError(
             "Stripe could not independently verify the paid purchase"
         ) from exc
+    return intent, event, charge, sessions
+
+
+def _order_needs_checkout_session(order):
+    return bool(getattr(order, "bank_payment_configuration", None)) or getattr(order, "payment_expires_at", None) is not None
+
+
+def _verify_stripe_provider_evidence(settings, claim, *, current_order=None, records=None) -> None:
+    from .vault_card_provider import metadata as card_metadata
+    from .vault_bank_policy import confirmed_bank_charge, bank_session_matches
+    bank_scope = bool(getattr(current_order, "bank_payment_configuration", None))
+    evidence = _checked_stripe_evidence(settings, claim)
+    if records is None:
+        records = _read_stripe_records(
+            settings, evidence.payment_intent_id, evidence.event_id,
+            current_card=current_order is not None, include_session=_order_needs_checkout_session(current_order),
+        )
+    intent, event, charge, sessions = records
     if not isinstance(intent, Mapping) or not isinstance(event, Mapping):
         raise ValidatorEvidenceError("Stripe returned malformed payment evidence")
     event_object = event.get("data", {}).get("object") if isinstance(
@@ -1737,7 +1757,7 @@ def verify_stripe_settlement_claim(
         if current is None:
             _verify_stripe_provider_evidence(settings, claim)
         else:
-            _verify_stripe_provider_evidence(settings, claim, current_order=current.evidence.order)
+            _verify_stripe_provider_evidence(settings, claim, current_order=current.evidence.order, records=current.stripe_records)
     else:
         assert claim.base_evidence is not None
         depositor = str(claim.base_evidence.get("depositor") or "").lower()
@@ -1997,6 +2017,31 @@ def verify_stripe_settlement_claim(
         raise ValidatorEvidenceError(
             "Stripe governed deed set cannot be reconstructed"
         ) from exc
+
+
+async def sign_current_stripe_settlement(settings, ledger, claim, claim_hash, *, proof, provider):
+    from dataclasses import replace
+    from starlette.concurrency import run_in_threadpool
+
+    if claim.canonical_hash() != claim_hash.lower():
+        raise ValidatorEvidenceError("Stripe claim hash does not match canonical evidence")
+    proof.require_claim(claim)
+    evidence = _checked_stripe_evidence(settings, claim)
+    records = await run_in_threadpool(
+        _read_stripe_records, settings, evidence.payment_intent_id, evidence.event_id,
+        current_card=True, include_session=_order_needs_checkout_session(proof.evidence.order),
+    )
+    # A provider read may span several blocks. Recheck the vault, its two
+    # reservations and the receipt before using this validator's signing key.
+    from .vault_card_native import VaultCardNative
+
+    stage, height = await VaultCardNative.stage(proof.evidence, provider)
+    if stage != "CONFIRMED" or not height or time.time() >= proof.evidence.order.expires_at:
+        raise ValidatorEvidenceError("Current card reservations are no longer eligible")
+    proof = await proof.bind_receipt(claim, provider)
+    return sign_stripe_settlement_claim(
+        settings, ledger, claim, claim_hash, current=replace(proof, stripe_records=records)
+    )
 
 
 def sign_stripe_settlement_claim(
