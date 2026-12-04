@@ -72,7 +72,7 @@ def main():
             if not data.endswith(b'\n') or set(record)!={'signed'} or not isinstance(record['signed'],str) or not 2<=len(record['signed'])<=16384:raise ValueError('Unexpected private request')
             p=public_json('sender.json');d=os.environ.get('CREDENTIALS_DIRECTORY','')
             if set(p)!={'url','releaseSha','requestPublicKey'} or p['url']!=KOS_URL or p['releaseSha']!=KOS_RELEASE or not Path(d).is_absolute():raise ValueError('Sender installation differs')
-            ex=KeyOfSolomonExactExecutor(url=KOS_URL,private_key_file=str(Path(d)/'card-kos-request'),expected_public_key=p['requestPublicKey'],timeout_seconds=8)
+            ex=KeyOfSolomonExactExecutor(url=KOS_URL,private_key_file=str(Path(d)/'solslot-field-kos-request'),expected_public_key=p['requestPublicKey'],timeout_seconds=8)
             result=asyncio.run(dispatch_exact(bytes.fromhex(record['signed']),profile=public_json('installation.json'),grant=public_json('grant.json'),unsigned=public_json('unsigned.json'),observe=public_observe,executor=ex,clock=time.time))
         except Exception:
             result={'state':'DENIED_OR_UNCERTAIN'}
