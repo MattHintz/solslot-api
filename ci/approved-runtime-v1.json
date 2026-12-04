@@ -126,9 +126,9 @@
   },
   "coordinatedProtocol": {
     "repository": "MattHintz/solslot-protocol",
-    "commit": "6b458074504631bb0b5a5fef40cc3591119740b1",
+    "commit": "6683dbf0e3a8aabb3d258ca463cf8ba3baa29be1",
     "network": "testnet11",
     "actionEnvelope": "AE-SOLSLOT-TESTNET-SOLS-VALUE-20261203-R1",
-    "integrationApiCommit": "7799fa8f0ef7481857fb1debc32e70bdc0a03e58"
+    "integrationApiCommit": "37f0acb5f35a19afd550067248bde57f2e411767"
   }
 }
