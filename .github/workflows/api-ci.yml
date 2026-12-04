@@ -17,7 +17,7 @@ env:
   PROTOCOL_REPOSITORY: MattHintz/solslot-protocol
   # Exact coordinated Testnet11 checkout protocol source.
   # Deployment environment pins remain separately governed.
-  PROTOCOL_REF: 0784e07ca6ad58af54bc58ef146a476d8c8cee1b
+  PROTOCOL_REF: 6b458074504631bb0b5a5fef40cc3591119740b1
 
 jobs:
   test-plan:
@@ -41,6 +41,8 @@ jobs:
             echo "SOLSLOT_PROTOCOL_REF must be an exact protocol commit." >&2
             exit 1
           fi
+
+          test "$(python3 -c 'import json; print(json.load(open("ci/approved-runtime-v1.json"))["coordinatedProtocol"]["commit"])')" = "$PROTOCOL_REF"
 
       - name: Checkout coordinated protocol
         uses: actions/checkout@v4
