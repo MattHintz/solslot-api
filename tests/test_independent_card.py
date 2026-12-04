@@ -92,12 +92,91 @@ async def test_owner_entry_one_prepare_and_session_repeated_and_closed(tmp_path,
         assert a.status_code == b.status_code == 200, (a.text,b.text)
         assert a.json()["checkoutUrl"] == b.json()["checkoutUrl"]
         f.admission[0] = False
-        assert (await c.post(url+"/checkout",json=click)).status_code == 409
-        assert (await c.get(url,params={"purchase":route.purchase})).status_code == 200
+        # Losing operational readiness also closes an already open, unpaid provider action.
+        assert (await c.post(url+"/checkout",json=click)).status_code == 503
+        assert (await c.post(url+"/checkout",json={**click,"intent":"checkout"})).status_code == 503
+        assert (await c.get(url,params={"purchase":route.purchase})).status_code == 503
         assert sum(req.method=="POST" for req in f.x.seen) == 1
     async with httpx.AsyncClient(transport=f.card_transport,base_url=route.origin) as inner:
         inner.cookies.set(auth.VAULT_SESSION_COOKIE,f.x.r.token)
         assert (await inner.get(f.x.url)).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_closed_status_and_click_return_unavailable_without_creating_an_order(tmp_path, monkeypatch):
+    f = await fixture(tmp_path, monkeypatch)
+    f.admission[0] = False
+    async with f.client as c:
+        url, route = f.url, f.route
+        assert (await c.get(url)).status_code == 401
+        c.cookies.set(auth.VAULT_SESSION_COOKIE, f.x.r.token)
+        c.headers["origin"] = route.origin
+        for ref in ({}, {"purchase": route.purchase}):
+            res = await c.get(url, params=ref)
+            assert res.status_code == 503 and res.headers["cache-control"] == "private, no-store"
+            assert "purchaseId" not in res.json() and "checkoutUrl" not in res.json()
+        for intent in ("prepare", "checkout"):
+            res = await c.post(url+"/checkout", json={"purchaseId": route.purchase, "batchHash": route.batch, "intent": intent})
+            assert res.status_code == 503 and "checkoutUrl" not in res.json()
+        assert f.x.store.get(route.purchase) is None and not f.x.seen
+        f.admission[0] = True
+        assert (await c.get(url, params={"purchase": route.purchase})).json()["purchaseId"] == route.purchase
+        assert f.x.store.get(route.purchase) is None and not f.x.seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state,paid,expected", [
+    ("PROCESSING", True, 200), ("DELIVERED", True, 200), ("REFUNDED", True, 200),
+    ("EXPIRED", False, 200), ("REVIEW_REQUIRED", False, 200), ("AWAITING_RESERVATION", False, 200),
+    ("READY", False, 503), ("CHECKOUT_OPEN", False, 503),
+])
+async def test_closed_owner_can_read_original_nonactionable_receipt_only(tmp_path, monkeypatch, state, paid, expected):
+    f = await fixture(tmp_path, monkeypatch)
+    r = f.route
+    async with f.client as c:
+        c.cookies.set(auth.VAULT_SESSION_COOKIE, f.x.r.token)
+        row = (await c.get(f.url)).json()
+    row.update(state=state, paymentReceived=paid, reservationRequested=True)
+    seen = []
+    def saved(req):
+        seen.append((req.method, dict(req.url.params)))
+        return httpx.Response(200, json=row)
+    app = create_facade(r, f.x.s, original_session_transport=f.original_transport,
+                        card_transport=httpx.MockTransport(saved), opening=lambda:False)
+    async with httpx.AsyncClient(base_url=r.origin, transport=httpx.ASGITransport(app=app)) as c:
+        assert (await c.get(f.url)).status_code == 401 and not seen
+        c.cookies.set(auth.VAULT_SESSION_COOKIE, f.x.r.token)
+        reply = await c.get(f.url)
+        assert reply.status_code == expected and seen == [("GET", {"purchase": r.purchase})]
+        if expected == 200:
+            assert reply.json() == row and reply.headers["cache-control"] == "private, no-store"
+            row["batchHash"] = "0x" + "31"*32
+            assert (await c.get(f.url)).status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_quote_is_withheld_if_selection_closes_during_the_read(tmp_path, monkeypatch):
+    f = await fixture(tmp_path, monkeypatch)
+    state = iter([True, False])
+    app = create_facade(f.route, f.x.s, original_session_transport=f.original_transport,
+                        card_transport=f.card_transport, opening=lambda:next(state))
+    async with httpx.AsyncClient(base_url=f.route.origin,transport=httpx.ASGITransport(app=app)) as c:
+        c.cookies.set(auth.VAULT_SESSION_COOKIE,f.x.r.token)
+        reply = await c.get(f.url,params={"purchase":f.route.purchase})
+        assert reply.status_code == 503 and f.x.store.get(f.route.purchase) is None
+
+
+@pytest.mark.asyncio
+async def test_click_withdrawn_before_private_worker_is_not_dispatched(tmp_path, monkeypatch):
+    f = await fixture(tmp_path, monkeypatch)
+    state = iter([True, False])
+    app = create_facade(f.route, f.x.s, original_session_transport=f.original_transport,
+                        card_transport=f.card_transport, opening=lambda:next(state))
+    async with httpx.AsyncClient(base_url=f.route.origin,transport=httpx.ASGITransport(app=app)) as c:
+        c.cookies.set(auth.VAULT_SESSION_COOKIE,f.x.r.token)
+        reply = await c.post(f.url+"/checkout", headers={"origin":f.route.origin}, json={
+            "purchaseId":f.route.purchase,"batchHash":f.route.batch,"intent":"prepare"})
+        assert reply.status_code == 503 and f.x.store.get(f.route.purchase) is None and not f.x.seen
 
 
 @pytest.mark.asyncio
