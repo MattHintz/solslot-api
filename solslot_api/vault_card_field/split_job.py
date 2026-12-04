@@ -21,7 +21,7 @@ CONF=Path('/etc/solslot/independent-card-split')
 STATE=Path('/var/lib/solslot-independent-card-split/split.sqlite')
 
 def public_json(name):
-    if name not in ('installation.json','grant.json','unsigned.json','observation.json','sender.json'):raise ValueError('Unknown public document')
+    if name not in ('installation.json','grant.json','unsigned.json','observation.json','sender.json','custody-control.json','custody-enrollment.json'):raise ValueError('Unknown public document')
     path=CONF/name
     for parent in path.parents:
         s=parent.lstat()
