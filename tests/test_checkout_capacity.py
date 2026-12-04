@@ -49,7 +49,7 @@ async def require_delivery_started(entered, task):
 async def test_slow_delivery_has_deadline_and_no_waiter_queue():
     worker=object.__new__(StripeDeliveryWorker)
     worker.config=StripeDeliveryWorkerConfig(enabled=True,advance_timeout_seconds=.05)
-    worker.settings=SimpleNamespace(vault_card_delivery_enabled=False,
+    worker.settings=SimpleNamespace(network='testnet11', stripe_mode='test', vault_card_delivery_enabled=False,
                                     stripe_settlement_enabled=True, payment_omnichain_enabled=False)
     worker._advance_lock=asyncio.Lock();worker._owner='isolated'
     worker._writes_are_open=lambda:True;worker._rail_is_enabled=lambda _:True
@@ -81,7 +81,7 @@ async def test_slow_delivery_has_deadline_and_no_waiter_queue():
 @pytest.mark.asyncio
 async def test_delivery_cancellation_preserves_recovery_and_unlocks():
     worker=object.__new__(StripeDeliveryWorker);worker.config=StripeDeliveryWorkerConfig(enabled=True)
-    worker.settings=SimpleNamespace(vault_card_delivery_enabled=False,
+    worker.settings=SimpleNamespace(network='testnet11', stripe_mode='test', vault_card_delivery_enabled=False,
                                     stripe_settlement_enabled=True, payment_omnichain_enabled=False)
     worker._advance_lock=asyncio.Lock();worker._owner='isolated';worker._writes_are_open=lambda:True
     worker._rail_is_enabled=lambda _:True;op=SimpleNamespace(purchase_id='retained',state='DELIVERY_PREPARED',last_error=None)
