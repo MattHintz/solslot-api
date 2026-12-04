@@ -98,7 +98,8 @@ class GenesisStore:
     def for_settings(cls, settings: Settings) -> GenesisStore:
         from .generation_storage import generation_path
         return cls(generation_path(settings.genesis_db_path, settings.deployment_generation_id),
-                   generation_id=settings.deployment_generation_id, network=settings.network)
+                   generation_id=settings.deployment_generation_id, network=settings.network,
+                   mainnet_enrollment=getattr(settings, "mainnet_founder_enrollment_only", False))
 
     @staticmethod
     def _configure(connection: sqlite3.Connection) -> None:
@@ -910,6 +911,8 @@ class GenesisStore:
                 )
             if active:
                 selected_id = str(active[0]["ceremony_id"])
+                if self._mainnet_enrollment and selected_id != ceremony_id:
+                    raise GenesisConflict("A different founder ceremony is already active")
                 if str(active[0]["draft_json"]) != encoded:
                     raise GenesisConflict(
                         "active ceremony does not match the protected launch policy; "

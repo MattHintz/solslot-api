@@ -59,7 +59,7 @@ async def prepare_mint_execution(body, *, settings, collections, reviews, journa
             if h(getattr(chain,name).current.coin.name())!=getattr(body.expected_inputs,name):
                 raise ValueError('confirmed mint inputs changed')
         review,edition,_=await revalidate_mint_review(body.source_review_id,settings=settings,
-            collections=collections,store=reviews,chain=chain,provider=provider,publication=False)
+            collections=collections,store=reviews,chain=chain,provider=provider,publication=False,clock=clock)
         expected={review['mintAuthority']['componentId']:review['mintAuthority']['coinId']}
         if body.expected_inputs.components!=expected:raise ValueError('exact mint authority must be reviewed')
         gov=chain.governance.state;proposal=bytes32.from_hexstr(body.proposal_id)
@@ -69,10 +69,10 @@ async def prepare_mint_execution(body, *, settings, collections, reviews, journa
         # Recheck source and parents after the final external await. No new
         # transaction or fee input is selected by this revalidation.
         final,_,_=await revalidate_mint_review(body.source_review_id,settings=settings,
-            collections=collections,store=reviews,chain=chain,provider=provider,publication=False)
+            collections=collections,store=reviews,chain=chain,provider=provider,publication=False,clock=clock)
         if final!=review:raise ValueError('saved mint source changed')
         if not await current_evidence_unchanged(chain,provider=provider):raise ValueError('mint inputs changed before signing')
-        operation=faucet.sign_generation_mint(body.source_review_id,chain=chain,proposal=proposal)
+        operation=faucet.sign_generation_mint(body.source_review_id,chain=chain,proposal=proposal,clock=clock)
         if body.document(review)!=document:raise ValueError('saved source differs from the reviewed execution')
         identity=journal.prepare(operation,key,body.fee_cap_mojos,int(clock()),request_digest=digest,request_document=document)
         # Separate databases may crash between these two durable writes. An

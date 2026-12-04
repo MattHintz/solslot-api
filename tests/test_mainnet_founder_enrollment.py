@@ -15,7 +15,7 @@ TOKEN = "synthetic-only-operator-test-token"
 def h(n): return "0x"+("%02x"%n)*32
 def released(tmp):
     ref="rehearsal-unsigned"; shas={k:"12"*20 for k in SOURCE_KEYS}
-    m=dict(kind="solslot-release-source-manifest",sourceShas=shas,network="mainnet",testOnly=False,releaseId=ref)
+    m=dict(kind="solslot-release-source-manifest",sourceShas=shas,network="mainnet",testOnly=False,releaseId=ref,generationId=h(2),evmChainId=8453)
     m["manifestHash"]=_source_manifest_hash(m)
     e=dict(network="mainnet",testOnly=False,releaseId=ref,releaseTag=ref,completeReleaseManifest=True,
            releaseRefsVerified=True,sourceManifest=m,manifestHash=m["manifestHash"])
@@ -126,3 +126,81 @@ def test_mainnet_enrollment_will_not_adopt_existing_testnet_file(tmp_path):
     # Other services retain their original network policy.
     with pytest.raises(GenerationStorageError):
         connect_generation_sqlite(":memory:",generation_id=h(2),generation_network="mainnet")
+
+
+def test_owner_claim_to_three_verified_invitations(tmp_path, monkeypatch):
+    """Each founder claims their own slot. No genesis spend, unlock or issued asset."""
+    import os
+    # Use an isolated process profile, without the suite-wide Testnet write flags.
+    for name in list(os.environ):
+        if name.startswith("SOLSLOT_"):
+            monkeypatch.delenv(name)
+    from fastapi import Response
+    from solslot_api.genesis_store import GenesisStore
+    from solslot_api.launch_control import (
+        OwnerClaimRequest, claim_owner_link, prepare_launch_invitation, InvitationPrepareRequest,
+        InviteProfileRequest, issue_launch_invitation,
+        resume_challenge, resume_login, ResumeChallengeRequest, ResumeLoginRequest,
+        _decode_session, LAUNCH_COOKIE_NAME,
+    )
+    from solslot_api.config import Settings
+    mock, _, _, _ = released(tmp_path)
+    st = GenesisStore(str(tmp_path/"production.sqlite"),generation_id=h(2),network="mainnet",mainnet_enrollment=True)
+    from secrets import token_urlsafe
+    secret=token_urlsafe(40)
+    mock.launch_source_evidence_path=str(mock.launch_source_evidence_path)
+    production=Settings(_env_file=None,**vars(mock),runtime_environment="test", launch_control_enabled=True,
+        mainnet_founder_enrollment_only=True, launch_cookie_path="/genesis-admin/mainnet/api/admin",
+        genesis_db_path=str(tmp_path/"genesis.sqlite3"),challenge_store_path=str(tmp_path/"challenges.sqlite3"),
+        launch_owner_claim_token=secret,launch_session_secret=token_urlsafe(40),
+        public_artifact_path=str(tmp_path/"artifact"),bootstrap_manifest_path=str(tmp_path/"lock"))
+    call=asyncio.run
+    claimed=call(claim_owner_link(OwnerClaimRequest(token=secret),Response(),production,st))
+    assert claimed["ceremonyId"]==h(2)
+    with pytest.raises(HTTPException) as repeated:
+        call(claim_owner_link(OwnerClaimRequest(token=secret),Response(),production,st))
+    assert repeated.value.status_code==409
+    owner=None
+    with patch("solslot_api.genesis.get_settings",return_value=production):
+        for slot in (1,2,3):
+            key=Account.create()
+            token=(claimed['ownerEnrollmentToken'] if slot==1 else call(issue_launch_invitation(slot,
+                InviteProfileRequest(displayName=f"Test founder {slot}"),production,st,owner))["invitationFragment"].split("=",1)[1])
+            review=call(prepare_launch_invitation(InvitationPrepareRequest(token=token,wallet=key.address),st))
+            assert review["slot"]==slot and review["ceremonyBinding"]==dict(ceremonyId=h(2),evmChainId=8453,generationId=h(2))
+            sign=lambda data:"0x"+key.sign_message(encode_typed_data(full_message=data)).signature.hex()
+            assert call(accept_invitation(InvitationAcceptRequest(token=token,wallet=key.address,signature=sign(review["typedData"])),st))["enrolled"]
+            challenge=call(resume_challenge(ResumeChallengeRequest(wallet=key.address),production,st))
+            result=Response()
+            signed=ResumeLoginRequest(wallet=key.address,nonce=challenge["nonce"],signature=sign(challenge["typedData"]))
+            assert call(resume_login(signed,result,production,st))["slot"]==slot
+            from http.cookies import SimpleCookie
+            cookie=SimpleCookie();cookie.load(result.headers["set-cookie"])
+            session=_decode_session(cookie[LAUNCH_COOKIE_NAME].value,production)
+            if slot==1:
+                owner=session
+            else:
+                with pytest.raises(HTTPException) as denied:
+                    call(issue_launch_invitation(3,InviteProfileRequest(displayName="Another founder"),production,st,session))
+                assert denied.value.status_code==403
+            with pytest.raises(HTTPException):call(resume_login(signed,Response(),production,st))
+    assert st.active()["state"]=="roster_open" and not st.active().get("spend_bundle_id")
+
+
+@pytest.mark.parametrize("field",["evmChainId","generationId","manifestHash"])
+def test_owner_claim_checks_release_before_using_link(tmp_path,field):
+    from fastapi import Response
+    from solslot_api.genesis_store import GenesisStore
+    from solslot_api.launch_control import OwnerClaimRequest,claim_owner_link
+    s,*_=released(tmp_path)
+    s.launch_control_enabled=True;s.launch_owner_claim_token="x"*32
+    evidence=json.loads(s.launch_source_evidence_path.read_bytes()); m=evidence['sourceManifest']
+    m[field]={"generationId":h(3),"evmChainId":11155111,"manifestHash":h(50)}[field]
+    if field!="manifestHash":
+        m['manifestHash']=_source_manifest_hash(m);evidence['manifestHash']=m['manifestHash']
+    data=json.dumps(evidence).encode();s.launch_source_evidence_path.write_bytes(data)
+    s.launch_source_evidence_sha256=hashlib.sha256(data).hexdigest()
+    store=GenesisStore(str(tmp_path/"production.sqlite"),generation_id=h(2),network="mainnet",mainnet_enrollment=True)
+    with pytest.raises(HTTPException) as err:
+        asyncio.run(claim_owner_link(OwnerClaimRequest(token=s.launch_owner_claim_token),Response(),s,store))
+    assert err.value.status_code==409 and store.active() is None

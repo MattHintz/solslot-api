@@ -85,9 +85,9 @@ async def test_pause_new_proposals_preserves_native_holder_reopening_and_24_hour
     assert chain.registry.state.pause_mask==0 and chain.holdings.state[0].root.eligible==30000
 
 
-async def consent(c,built,chain,path,now):
+async def consent(c,built,chain,path,now,**options):
     store=GenerationConsentStore(str(path/'consents.db'),c.prep.generation_id)
-    review=await prepare_consent(consent_request(built.anchor,chain),anchor=built.anchor,provider=c.provider,store=store,clock=lambda:now)
+    review=await prepare_consent(consent_request(built.anchor,chain,**options),anchor=built.anchor,provider=c.provider,store=store,clock=lambda:now)
     for ch in review['challenges']:
         sig=keys.PrivateKey(bytes([ch['slot']+1])*32).sign_msg_hash(bytes32.from_hexstr(ch['digest'])).to_bytes()
         await sign_consent(review['packageId'],ch['slot'],sig,anchor=built.anchor,provider=c.provider,store=store,clock=lambda:now)
@@ -188,9 +188,22 @@ async def test_native_co_sponsors_keep_owners_and_saved_reviews_survive_offline_
 
 
 @pytest.mark.asyncio
-async def test_later_holder_vote_preserves_confirmed_one_hour_window_and_whole_input(core,tmp_path):
-    c=core;built,chain=await initialized(c);now=int(c.sim.timestamp)-1
-    consents,pub=await consent(c,built,chain,tmp_path,now);anchors=preparation_custody_anchors(c.prep)
+@pytest.mark.parametrize(('long_governance', 'period'), [(False, None), (True, None), (True, 5 * 86400)],
+                         ids=['legacy-one-hour', 'default-72-hours', 'longer-five-days'])
+async def test_later_holder_vote_preserves_confirmed_window_and_whole_input(core,tmp_path,long_governance,period):
+    from tests.test_generation_genesis_launch import complete
+    c=core
+    built = complete(c, long_governance=long_governance)[2]
+    assert await c.client.push_tx(built.operation.bundle()) == (MempoolInclusionStatus.SUCCESS, None)
+    await c.sim.farm_block()
+    c.sim.pass_time(uint64(1000))
+    await c.sim.farm_block()
+    chain = await resolve_generation_chain(built.anchor, provider=c.provider)
+    now = int(c.sim.timestamp) - 1
+    options = {'votingSeconds': period} if period is not None else {}
+    consents,pub=await consent(c,built,chain,tmp_path,now,**options);anchors=preparation_custody_anchors(c.prep)
+    expected_duration = period or (259200 if long_governance else 3600)
+    assert pub.get('votingSeconds') == (expected_duration if long_governance else None)
     store=GenerationBallotStore(str(tmp_path/'ballots.db'),c.prep.generation_id);journal=GenerationOperationJournal(str(tmp_path/'operations.db'),c.prep.generation_id)
     review=await prepare_holder_ballot(request(c,chain,pub['proposalId'],[1],consent_id=pub['packageId']),
         anchor=built.anchor,custodies=anchors,provider=c.provider,store=store,consents=consents,clock=lambda:now)
@@ -204,10 +217,18 @@ async def test_later_holder_vote_preserves_confirmed_one_hour_window_and_whole_i
     assert await c.client.push_tx(operation.bundle())==(MempoolInclusionStatus.SUCCESS,None)
     await c.sim.farm_block();chain=await resolve_generation_chain(built.anchor,provider=c.provider)
     deadline=chain.governance.state.active.voting_closes_at;opened_at=chain.governance.state.active.opened_at
+    assert deadline == opened_at + expected_duration
+    status = chain.public_status(now)
+    assert status.get('defaultVotingSeconds') == (259200 if long_governance else None)
+    assert status['proposal'].get('votingSeconds') == (expected_duration if long_governance else None)
+    assert status['proposal']['votingClosesAt'] == deadline
     c.sim.pass_time(uint64(100));await c.sim.farm_block();now=int(c.sim.timestamp)-1
     vote=await prepare_holder_ballot(request(c,chain,pub['proposalId'],[2],key='later-vote'),
         anchor=built.anchor,custodies=anchors,provider=c.provider,store=store,consents=None,clock=lambda:now)
-    assert vote['expiresAt']==deadline and vote['votingClosesAt']==deadline
+    assert vote['expiresAt'] == min(now + 86400, deadline)
+    assert vote['votingClosesAt'] == deadline
+    assert vote['holders'][0]['request']['expiresAt'] == vote['expiresAt']
+    assert vote.get('votingSeconds') == (expected_duration if long_governance else None)
     assert vote['selectedWeight']==10000 and vote['holders'][0]['request']['outputs'][0]['amount']==10000
     await sign_all(c,vote,store,now)
     saved=await assemble_holder_ballot(vote['packageId'],anchor=built.anchor,provider=c.provider,store=store,consents=None,journal=journal,clock=lambda:now)

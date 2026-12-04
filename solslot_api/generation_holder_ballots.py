@@ -205,7 +205,7 @@ def _record(record):return {'coin':record.coin.to_json_dict(),'confirmed_block_i
 def _context_record(record):return {'coin':_coin(record.coin),'confirmedHeight':record.confirmed_height,'spentHeight':record.spent_height}
 
 
-def _publication_bill(document,chain):
+def _publication_bill(document,chain,*,now=None):
     request=ConsentRequest.model_validate(document['request']);proposal=document['review']['proposal']
     if request.proposal_kind=='UPGRADE':return Program.to([b'UPGRADE',proposal['registryNonce'],request.upgrade.plan().program()])
     if request.proposal_kind=='PARAMETERS':
@@ -213,7 +213,7 @@ def _publication_bill(document,chain):
             p.revision,bytes32.from_hexstr(p.previous_values_hash),list(p.values)])
     if request.proposal_kind=='REOPEN':return Program.to([b'REOPEN',proposal['pauseEpoch'],request.scope])
     if request.proposal_kind=='STATUTES' and request.statutes.record_kind=='COLLECTION':
-        bill=reviewed_statutes_bill(request,chain)
+        bill=reviewed_statutes_bill(request,chain,now=now)
         if public_bill(bill)!=proposal:
             raise ValueError('collection valuation differs from the approved publication')
         return bill
@@ -221,7 +221,14 @@ def _publication_bill(document,chain):
         source=document['review'].get('mintSource')
         if (source is None or source['packageId']!=request.mint_review_id or source['generationId']!=request.generation_id):
             raise ValueError('publication requires the exact sealed test mint source')
-        bill=reviewed_mint_edition(source).bill()
+        edition=reviewed_mint_edition(source)
+        from .generation_collection_schedule import mint_valuation, scheduled_governance
+        if scheduled_governance(chain.governance.state):
+            from .test_collection_metadata import TestPropertyDossierV1
+            mint_valuation(chain, TestPropertyDossierV1.model_validate(source['canonicalMetadata']),
+                           now=int(time.time()) if now is None else now,
+                           voting_seconds=getattr(request,'voting_seconds',None),before_vote=True)
+        bill=edition.bill()
         if public_bill(bill)!=proposal:raise ValueError('test mint publication differs from its saved edition')
         return bill
     raise ValueError('holder publication requires a supported typed bill')
@@ -257,8 +264,9 @@ async def prepare_holder_ballot(request,*,anchor,custodies,provider,store,consen
             consent=consents.document(request.consent_package_id)
             if consent['request']['kind']!='PUBLICATION_APPROVAL' or request.fee_cap_mojos>consent['request']['feeCapMojos']:
                 raise ValueError('opening changes the approved action or fee ceiling')
-            await consent_inputs_unchanged(consent,provider);bill=_publication_bill(consent,chain)
-            snapshot=tree;proposal=gov.proposal_id(bill,snapshot);closes=None;expires=consent['expiresAt']
+            await consent_inputs_unchanged(consent,provider);bill=_publication_bill(consent,chain,now=now)
+            duration = gov.proposal_duration(consent['request'].get('votingSeconds'))
+            snapshot=tree;proposal=gov.proposal_id(bill,snapshot,voting_seconds=duration);closes=None;expires=consent['expiresAt']
             if gov.active or (reg.pause_mask&1 and bill.first().as_atom()!=b'REOPEN') or h(proposal)!=consent['review']['proposalId']:
                 raise ValueError('publication differs from the current proposal, pause or snapshot')
         else:
@@ -267,7 +275,8 @@ async def prepare_holder_ballot(request,*,anchor,custodies,provider,store,consen
             snapshot,snapshot_seq=chain.snapshots[proposal]
             if snapshot.root!=gov.active.snapshot or snapshot_seq!=gov.active.ledger_sequence:
                 raise ValueError('confirmed opening snapshot differs from the proposal')
-            expires=closes
+            duration = gov.active.voting_seconds
+            expires = min(closes, now + ADMIN_APPROVAL_SECONDS)
         if request.proposal_id!=h(proposal) or not now<expires<=now+ADMIN_APPROVAL_SECONDS:
             raise ValueError('exact proposal or its original signing deadline changed')
         inputs=await verified_sgt_inputs(tuple(bytes32.from_hexstr(v.coin_id) for v in request.selected),
@@ -316,6 +325,8 @@ async def prepare_holder_ballot(request,*,anchor,custodies,provider,store,consen
             'eligibleSupply':snapshot.root.eligible,'requiredVotes':quorum(snapshot.root.eligible),'selectedWeight':sum(i.coin.amount for i in inputs),
             'snapshotRoot':h(snapshot.root.hash),'votingClosesAt':closes,'feeCapMojos':str(request.fee_cap_mojos),
             'selectionRule':'Lock each complete selected input; retain each owner. Transferred or new outputs are eligible next proposal.'}
+        if duration is not None:
+            review['votingSeconds'] = duration
         doc={'generationId':store.generation_id,'request':request.model_dump(mode='json',by_alias=True),'createdAt':now,'expiresAt':expires,
             'review':review,'holders':rows,'tips':tips,'confirmedInputs':[_record(r) for r in records]}
         if not await current_evidence_unchanged(chain,provider=provider):raise ValueError('chain changed during holder review')
@@ -375,8 +386,9 @@ async def assemble_holder_ballot(identity,*,anchor,provider,store,consents,journ
             consentdoc=consents.document(request.consent_package_id);await consent_inputs_unchanged(consentdoc,provider)
             consent=restore_consent(consentdoc,anchor.administrator)
             publication=complete_administrator_action(consent,{r['slot']:bytes.fromhex(r['signature'][2:]) for r in consents.signatures(request.consent_package_id)})
-            built=open_proposal(gov,govtip,reg,regtip,holdings,_publication_bill(consentdoc,chain),consent.administrator,
-                publication.spends,consentdoc['review']['issuedAt'],auths)
+            built=open_proposal(gov,govtip,reg,regtip,holdings,_publication_bill(consentdoc,chain,now=int(clock())),consent.administrator,
+                publication.spends,consentdoc['review']['issuedAt'],auths,
+                voting_seconds=consentdoc['request'].get('votingSeconds'))
         else:
             if not gov.active or h(gov.active.proposal_id)!=request.proposal_id:raise ValueError('the original vote is no longer open')
             snapshot,_=chain.snapshots[gov.active.proposal_id]

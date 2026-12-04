@@ -95,8 +95,12 @@ def launch_artifact(c):
     return GenerationLaunchArtifact.model_validate(raw)
 
 
-def complete(c):
+def complete(c, *, long_governance=False):
     artifact=launch_artifact(c)
+    if long_governance:
+        artifact = GenerationLaunchArtifact.model_validate({
+            **artifact.model_dump(mode='json', by_alias=True), 'defaultVotingSeconds': 3 * 86400,
+        })
     coins=dict(c.funding,pool=next(coin for coin in c.parents if '0x'+coin.name().hex()==c.prep.coordinates['pool'].funding_coin_id))
     arguments=dict(preparation=c.prep,artifact=artifact,evidence=c.evidence,
         trusted_preparation_hash=c.prep.manifest_hash,trusted_artifact_hash=artifact.artifact_hash)
@@ -133,10 +137,15 @@ async def test_launch_rejects_wallet_treasury_and_mixed_revenue_buckets(core):
 
 
 @pytest.mark.asyncio
-async def test_full_atomic_launch_has_readable_pool_exact_rewards_and_conserved_grants(core,tmp_path):
-    c=core;artifact,requests,built=complete(c);bundle=built.operation.bundle()
+@pytest.mark.parametrize('long_governance', [False, True], ids=['original', '72-hours'])
+async def test_full_atomic_launch_has_readable_pool_exact_rewards_and_conserved_grants(core,tmp_path,long_governance):
+    c=core;artifact,requests,built=complete(c, long_governance=long_governance);bundle=built.operation.bundle()
+    assert built.review().get('defaultVotingSeconds') == (259200 if long_governance else None)
+    assert ('defaultVotingSeconds' in artifact.model_dump(mode='json', by_alias=True)) == long_governance
+    if long_governance:
+        assert artifact.artifact_hash != launch_artifact(c).artifact_hash
     assert len(requests)==8 and [r.name for r in requests][-1]=='pool'
-    assert complete(c)[2].operation.bundle()==bundle
+    assert complete(c, long_governance=long_governance)[2].operation.bundle()==bundle
     initial_pool=built.anchor.economic_components[2];statutes=built.anchor.economic_components[0]
     assert initial_pool.permanent.sgt_rewards_puzzle_hash==RewardCustody(built.anchor.issuance.bindings(),
         statutes.launcher_id,statutes.permanent_rules.sols_tail_hash).inner().get_tree_hash()
@@ -174,6 +183,8 @@ async def test_full_atomic_launch_has_readable_pool_exact_rewards_and_conserved_
     from dataclasses import replace
     from solslot_api.vault_card_native import verified_read_anchor
 
+    assert read.governance.kernel_revision == (2 if long_governance else 1)
+    assert read.governance.inner() == built.anchor.governance.inner()
     reread = verified_read_anchor(settings, read)
     assert reread is not read
     assert reread.governance.inner() == read.governance.inner()

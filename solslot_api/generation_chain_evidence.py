@@ -16,7 +16,6 @@ from chia.wallet.util.compute_additions import compute_additions_with_cost
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint64
 
-from solslot_puzzles import load_puzzle
 from solslot_puzzles.generation_governance import Governance
 from solslot_puzzles.generation_economic_reader import EconomicComponent,reconstruct_economic_successor
 from solslot_puzzles.generation_governance_reader import reconstruct_governance_successor
@@ -51,13 +50,14 @@ def public_bill(bill):
         value['parameters']={'componentId':'0x'+component.as_atom().hex(),'launcherId':'0x'+launcher.as_atom().hex(),
             'revision':revision.as_int(),'previousValuesHash':'0x'+previous.as_atom().hex(),
             'values':[v.as_int() for v in exact_list(values,6)]}
-    elif tag=='MINT_TEST_ONLY':
+    elif tag in ('MINT_TEST_ONLY', 'MINT_MAINNET_EDITION'):
         _,collection,edition,count=exact_list(bill,4)
         collection_id,edition_hash=bytes32(collection.as_atom()),bytes32(edition.as_atom())
         deed_count=uint(count)
         if collection_id==bytes32.zeros or edition_hash==bytes32.zeros or not 1<=deed_count<=100:
-            raise ValueError('test mint requires an exact collection, edition and bounded deed count')
-        value['testMint']={'purpose':'TEST_ONLY','collectionId':'0x'+collection_id.hex(),
+            raise ValueError('mint requires an exact collection, edition and bounded deed count')
+        mainnet = tag == 'MINT_MAINNET_EDITION'
+        value['mainnetMint' if mainnet else 'testMint']={'purpose':'MAINNET' if mainnet else 'TEST_ONLY','collectionId':'0x'+collection_id.hex(),
             'editionHash':'0x'+edition_hash.hex(),'deedCount':deed_count}
     elif tag=='STATUTES':
         from solslot_puzzles.generation_economic_reader import parse_statute_record
@@ -141,11 +141,7 @@ class GenerationChainAnchor:
                 or self.governance.upgrade_reserved):
             raise ValueError('chain anchor must bind the exact initial generation')
         component = next((c for c in self.registry.components if c.component_id == self.governance.component_id), None)
-        if (component is None or component.launcher_id != bindings.governance_launcher_id
-                or component.kernel_hash != load_puzzle('generation_governance_v1.clsp').get_tree_hash()
-                or component.module_hash != self.governance.module_hash
-                or component.version != self.governance.version
-                or component.compatibility != self.governance.compatibility):
+        if component != self.governance.component():
             raise ValueError('governance component differs from the frozen registry')
         if len(self.economic_components)>31 or len({s.component_id for s in self.economic_components})!=len(self.economic_components):
             raise ValueError('economic anchor requires distinct bounded component authorities')
@@ -273,11 +269,13 @@ class GenerationChainEvidence:
                 'yesWeight':active.yes_weight,'ledgerSequence':active.ledger_sequence,
                 'publicationIssuedAt':opening.publication_issued_at,'publicationExpiresAt':opening.publication_expires_at,
                 'openedAt':active.opened_at or None,'votingClosesAt':active.voting_closes_at,
+                **({'votingSeconds': active.voting_seconds} if active.voting_seconds is not None else {}),
                 'stage':'VOTING' if active.opened_at else 'CONFIRMING_OPENING',
                 'selectionRule':'Only complete, unspent holdings from the opening snapshot can vote. '
                     'Transferred, split, merged or newly delivered outputs become eligible at the next proposal.'}
         return {'generationId':h(gov.sgt.generation),'network':'testnet11','checkedAt':checked_at,
             'active':bool(gov.active or registry.pending or registry.reopening),
+            **({'defaultVotingSeconds': gov.proposal_duration()} if gov.kernel_revision in (2, 3, 4) else {}),
             'exchangeFees':fees,
             'statutesWitnesses':statutes_witnesses,
             'rewardAuthorities':reward_authorities,

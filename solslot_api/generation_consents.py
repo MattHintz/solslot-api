@@ -26,7 +26,7 @@ from solslot_puzzles.admin_authority_v3_driver import parse_inner_puzzle
 from solslot_puzzles.eip712_helpers import normalize_eip712_member_signature
 from solslot_puzzles.generation_admin_transactions import (AdministratorIdentityTip,
     PreparedAdministratorAction, scoped_pause)
-from solslot_puzzles.generation_governance import ADMIN_APPROVAL_SECONDS
+from solslot_puzzles.generation_governance import ADMIN_APPROVAL_SECONDS, DEFAULT_MAINNET_VOTING_SECONDS, MAX_VOTING_SECONDS
 from solslot_puzzles.generation_parameters import GenerationParameters
 from solslot_puzzles.generation_transactions import SingletonTip
 from solslot_puzzles.holdings import quorum
@@ -61,6 +61,8 @@ class ConsentRequest(Model):
     fee_cap_mojos:int=Field(alias='feeCapMojos',strict=True,ge=0,le=1_000_000_000)
     proposal_kind:Literal['UPGRADE','PARAMETERS','STATUTES','REOPEN','MINT_TEST_ONLY','FUND_REDEMPTION']|None=Field(default=None,alias='proposalKind')
     mint_review_id:Hash|None=Field(default=None,alias='mintReviewId')
+    voting_seconds: int | None = Field(default=None, alias='votingSeconds', strict=True,
+        ge=DEFAULT_MAINNET_VOTING_SECONDS, le=MAX_VOTING_SECONDS, exclude_if=lambda value: value is None)
     upgrade:UpgradeIntent|None=None
     parameters:ParameterIntent|None=None
     statutes:StatuteIntent|None=None
@@ -83,6 +85,8 @@ class ConsentRequest(Model):
             raise ValueError('scope is required only for pause or reopening')
         if (self.mint_review_id is not None)!=(self.proposal_kind=='MINT_TEST_ONLY'):
             raise ValueError('test mint publication requires its exact saved sealed source')
+        if self.voting_seconds is not None and self.kind != 'PUBLICATION_APPROVAL':
+            raise ValueError('a voting period applies only to proposal publication')
         if self.upgrade:self.upgrade.plan()
         return self
 
@@ -267,13 +271,21 @@ def _challenge(challenge):
         'digest':h(challenge.digest),'publicKey':h(challenge.public_key),'typedData':challenge.typed_data()}
 
 
-def reviewed_statutes_bill(request, chain):
+def reviewed_statutes_bill(request, chain, *, now=None):
     intent = request.statutes
     history = chain.economic_components.get(bytes32.from_hexstr(intent.component_id))
     expected = request.expected_inputs.components.get(intent.component_id)
     if history is None or h(history.current.coin.name()) != expected:
         raise ValueError('statutes input changed before review')
-    return intent.bill(history.state)
+    bill = intent.bill(history.state)
+    if intent.record_kind == 'COLLECTION':
+        from .generation_collection_schedule import scheduled_governance, usable_window
+        gov = chain.governance.state
+        record = intent.replacement()
+        if record.status == 1 and scheduled_governance(gov):
+            duration = gov.proposal_duration(getattr(request, 'voting_seconds', None))
+            usable_window(record, history.state, now=int(time.time()) if now is None else now, voting_seconds=duration)
+    return bill
 
 
 async def consent_inputs_unchanged(document,provider):
@@ -339,7 +351,8 @@ async def prepare_consent(request,*,anchor,provider,store,clock=time.time,settin
             if request.proposal_kind=='MINT_TEST_ONLY':
                 phase('RECHECKING_SEALED_BATCH')
                 mint_source,edition,mint_records=await revalidate_mint_review(request.mint_review_id,
-                    settings=settings,collections=collections,store=mint_reviews,chain=chain,provider=provider)
+                    settings=settings,collections=collections,store=mint_reviews,chain=chain,provider=provider,
+                    clock=clock,voting_seconds=getattr(request,'voting_seconds',None))
                 for transition in chain.governance.transitions:
                     previous=transition.after.active if transition.action=='OPEN' else None
                     if (previous is not None and previous.bill==edition.bill()
@@ -369,7 +382,7 @@ async def prepare_consent(request,*,anchor,provider,store,clock=time.time,settin
                         raise ValueError('parameter intent differs from the current authority')
                     bill=history.state.bill(p.values)
                 elif request.proposal_kind=='STATUTES':
-                    bill=reviewed_statutes_bill(request,chain)
+                    bill=reviewed_statutes_bill(request,chain,now=int(clock()))
                 elif request.proposal_kind=='MINT_TEST_ONLY':
                     bill=edition.bill()
                 elif request.proposal_kind=='FUND_REDEMPTION':
@@ -391,7 +404,7 @@ async def prepare_consent(request,*,anchor,provider,store,clock=time.time,settin
             identities=tuple(e.verified_tip(policy,current.launcher_id)
                 for e,policy in zip(admins.identities,policies,strict=True))
             now=int(clock());issued=now if bill is not None else 0
-            subject=gov.proposal_id(bill,chain.holdings.state[0]) if bill is not None else (registry.pause_epoch,request.scope)
+            subject=gov.proposal_id(bill,chain.holdings.state[0],voting_seconds=request.voting_seconds) if bill is not None else (registry.pause_epoch,request.scope)
             target=chain.governance.current.coin.puzzle_hash if bill is not None else chain.registry.current.coin.puzzle_hash
             prepared=PreparedAdministratorAction(anchor.issuance.generation,anchor.administrator,current,identities,
                 target,request.kind,subject,issued,request.coadministrator_slot).validate()
@@ -417,6 +430,8 @@ async def prepare_consent(request,*,anchor,provider,store,clock=time.time,settin
                 'requiredVotes':quorum(chain.holdings.state[0].root.eligible) if bill is not None else None,
                 'holdingsRoot':h(chain.holdings.state[0].root.hash),'pauseEpoch':registry.pause_epoch,
                 'scope':request.scope,'expectedInputs':request.expected_inputs.model_dump(mode='json',by_alias=True)}
+            if bill is not None and gov.kernel_revision == 2:
+                review['votingSeconds'] = gov.proposal_duration(request.voting_seconds)
             if mint_source:review['mintSource']=mint_source
             records=(*chain.current_records,*admins.current_records,*mint_records,*redemption_records[:1])
             def raw_record(record):

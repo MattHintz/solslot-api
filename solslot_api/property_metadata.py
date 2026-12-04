@@ -460,6 +460,23 @@ class DraftProjectTeamV1(ContractModel):
     builder: Optional[DraftProjectPartyV1] = None
 
 
+class CollectionSwapValuation(ContractModel):
+    """Terms committed to the sealed edition's metadata; monetary values are integer micro-USD."""
+    nav_micro_usd: Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]{0,19}$")]
+    allocation_ceiling_micro_usd: Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]{0,19}$")]
+    nav_version: int = Field(strict=True, ge=1, le=2**53-1)
+    valid_after: int = Field(strict=True, ge=1, le=253402300799)
+    valid_until: int = Field(strict=True, ge=1, le=253402300799)
+
+    @model_validator(mode="after")
+    def valid_window_and_cap(self):
+        if not int(self.nav_micro_usd) <= int(self.allocation_ceiling_micro_usd) < 2**53:
+            raise ValueError("swap valuation exceeds its approved cap or the committee’s exact JSON integer range")
+        if self.valid_until <= self.valid_after:
+            raise ValueError("swap valuation must end after its effective date")
+        return self
+
+
 class PropertyDossierV1(ContractModel):
     schema_version: Literal[PROPERTY_DOSSIER_SCHEMA]
     collection_id: str = Field(min_length=1, max_length=120)
@@ -471,6 +488,7 @@ class PropertyDossierV1(ContractModel):
     property: PropertyIdentityV1
     media: list[MediaAssetV1] = Field(min_length=1, max_length=40)
     valuation: ValuationV1
+    sols_swap_valuation: CollectionSwapValuation | None = Field(default=None, exclude_if=lambda value: value is None)
     offering: OfferingV1
     operations: OperationsV1
     capital: CapitalV1
@@ -537,6 +555,7 @@ class PropertyDossierDraftV1(ContractModel):
     property: Optional[DraftPropertyIdentityV1] = None
     media: list[DraftMediaAssetV1] = Field(default_factory=list, max_length=40)
     valuation: Optional[DraftValuationV1] = None
+    sols_swap_valuation: CollectionSwapValuation | None = Field(default=None, exclude_if=lambda value: value is None)
     offering: Optional[DraftOfferingV1] = None
     operations: Optional[DraftOperationsV1] = None
     capital: Optional[DraftCapitalV1] = None

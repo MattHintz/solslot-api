@@ -16,6 +16,7 @@ which is the first wallet address (address index 0).
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Optional
@@ -225,7 +226,7 @@ class Faucet:
         self._generation_mint_reservations=store.reserved_input_coin_ids
         self.add_coin_reservation_source(self._generation_mint_reservations)
 
-    def sign_generation_mint(self, identity, *, chain, proposal):
+    def sign_generation_mint(self, identity, *, chain, proposal, clock=time.time):
         """Build/sign only the voted source's fixed one-mojo launcher funding.
 
         There is no reserved-coin bypass or arbitrary condition argument. The
@@ -244,6 +245,11 @@ class Faucet:
         if self.network!='testnet11' or self._generation_mint_reviews is None:
             raise FaucetSelectionRestricted('reviewed Testnet11 mint source is not bound')
         review=self._generation_mint_reviews.status(identity);edition=reviewed_mint_edition(review)
+        from .generation_collection_schedule import mint_valuation
+        from .test_collection_metadata import TestPropertyDossierV1
+        from chia.types.condition_opcodes import ConditionOpcode
+        dossier = TestPropertyDossierV1.model_validate(review['canonicalMetadata'])
+        valuation = mint_valuation(chain, dossier, now=int(clock()), before_vote=False)
         gov,reg=chain.governance.state,chain.registry.state
         history=chain.economic_components.get(bytes32.from_hexstr(review['mintAuthority']['componentId']))
         if (history is None or not isinstance(history.state,GenerationMint) or reg.pause_mask&2 or reg.pending
@@ -268,6 +274,8 @@ class Faucet:
             if coin.name() in other_holds:raise FaucetSelectionRestricted('mint parent belongs to another retained execution')
             outputs=[[51,inventory.launcher_spend.coin.puzzle_hash,1]]
             if coin.amount>1:outputs.append([51,coin.puzzle_hash,int(coin.amount)-1])
+            if valuation is not None:
+                outputs.append([ConditionOpcode.ASSERT_BEFORE_SECONDS_ABSOLUTE, valuation.valid_until])
             exact=Program.to(outputs);conditions.append((coin,exact))
             funding.append(make_spend(coin,self.key.puzzle,Program.to([0,Program.to((1,exact)),0])))
         operation,_,_,_=mint_collection(gov,chain.governance.verified_tip(reg.governance_id,gov.inner()),

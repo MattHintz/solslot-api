@@ -387,7 +387,7 @@ def validate_server_hardening_at_startup(settings: "Settings") -> None:
             "SOLSLOT_CEREMONY_MODE_ENABLED requires SOLSLOT_ALPHA_WRITES_ENABLED."
         )
     if settings.launch_control_enabled:
-        if settings.network != "testnet11":
+        if settings.network != "testnet11" and not settings.mainnet_founder_enrollment_only:
             raise RuntimeError("Guided alpha launch control is restricted to Testnet11.")
         if not settings.launch_source_evidence_path:
             raise RuntimeError(
@@ -734,6 +734,8 @@ def validate_server_hardening_at_startup(settings: "Settings") -> None:
 
     expected_evm_chain_id = 1 if settings.network == "mainnet" else 11155111
     expected_evm_chain_ids = {expected_evm_chain_id}
+    if settings.mainnet_founder_enrollment_only:
+        expected_evm_chain_ids = {1, 8453}  # exact founder chain is bound by the independently selected manifest
     permit_metadata = (settings.enrollment_permit_release_identity,
         settings.enrollment_permit_issuer_key_ref, settings.enrollment_permit_identity_client_id)
     if any(permit_metadata):
@@ -1014,6 +1016,7 @@ class Settings(BaseSettings):
     # remains closed. It exposes preparation and signed review only; dynamic
     # operation windows never override the hard environment flags above.
     launch_control_enabled: bool = False
+    mainnet_founder_enrollment_only: bool = False
     release_metadata_path: str = "./release.json"
 
     # ── Auth / challenges ────────────────────────────────────────────────
@@ -1719,6 +1722,9 @@ class Settings(BaseSettings):
                 or (self.generation_customer_purchase_funding_enabled
                     and not self.generation_customer_purchase_fee_signer_key_path)):
             raise ValueError('current checkout requires exact Testnet custody and finite policy files')
+        if self.mainnet_founder_enrollment_only:
+            from .mainnet_founder_enrollment import validate_founder_profile
+            validate_founder_profile(self)
         if self.deployment_generation_id is None:
             if self.generation_customer_enabled:
                 raise ValueError('customer registration requires a separate Testnet generation')
@@ -1732,7 +1738,7 @@ class Settings(BaseSettings):
         from .generation_storage import generation_path
         from .generation_context import generation_bytes
         generation_bytes(self.deployment_generation_id)
-        if self.network!='testnet11':
+        if self.network!='testnet11' and not self.mainnet_founder_enrollment_only:
             raise ValueError('replacement generations require Chia Testnet11')
         # Explicit owned outputs only. Do not rewrite source evidence, keys,
         # private documents, recovery locations or the read-only old archive.

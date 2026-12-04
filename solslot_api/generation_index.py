@@ -18,7 +18,7 @@ from typing import Literal
 from chia_rs.sized_bytes import bytes32
 
 from solslot_puzzles import load_puzzle
-from solslot_puzzles.generation_governance import Governance
+from solslot_puzzles.generation_governance import Governance, governance_kernel_revision
 from solslot_puzzles.generation_economic_reader import decode_initial_economic_inner
 from solslot_puzzles.generation_registry_reader import decode_registry_inner
 from solslot_puzzles.generation_sgt import GenesisIssuancePlan
@@ -77,8 +77,13 @@ def load_generation_read_anchor(settings) -> GenerationChainAnchor:
         tuple(b(a.sgt_owner_puzzle_hash) for a in preparation.administrators),b(preparation.manifest_hash))
     registry=decode_registry_inner(_program(document.registry_inner),generation=issuance.generation,
         launcher_id=coordinate('registry'),governance_id=coordinate('governance'),administrator_id=coordinate('authority'))
+    governance_id = b(document.governance_component_id)
+    component = next((row for row in registry.components if row.component_id == governance_id), None)
+    if component is None:
+        raise ValueError('governance component is absent from the frozen registry')
     governance=Governance(issuance.bindings(),coordinate('registry'),coordinate('authority'),coordinate('mint'),
-        b(document.governance_component_id),load_puzzle('generation_extension_v1.clsp').get_tree_hash())
+        governance_id,load_puzzle('generation_extension_v1.clsp').get_tree_hash(),
+        kernel_revision=governance_kernel_revision(component.kernel_hash))
     states=[]
     for name,raw_inner in document.economic_inners.items():
         if name not in ('parameters','mint','pool'):raise ValueError('unsupported economic authority in frozen anchor')
