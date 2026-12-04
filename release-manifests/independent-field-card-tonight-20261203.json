@@ -1,0 +1,80 @@
+{
+  "actionEnvelope": "AE-SOLSLOT-EASTMORELAND-INDEPENDENT-CARD-20261203-R1",
+  "environment": "Stripe sandbox / Chia Testnet11",
+  "role": "validators",
+  "schedule": "tonight",
+  "exclusiveDecision": "AE-SOLSLOT-EASTMORELAND-INDEPENDENT-CARD-20261203-R1",
+  "conditionalAlternative": "Tomorrow may be selected only on independent zero-order, zero-reservation and zero-dispatch evidence for tonight. Never run both.",
+  "workerParent": "cfe62dd5045937396eba6a0a4e97492ad6402193",
+  "validatorParent": "e7cc5d020cdcd91e6a0d620324ea4ecb6d6e5e6c",
+  "activeAuthApi": "5530ba641079db4469e42ea279b6dacd80fe416b",
+  "existingWebsite": "951c9e9a1d53650ba6ad9d970b63e09e0ac52dde",
+  "nativeDependency": "9ea37807ecedf7271779051b67b0d72871bacf8b",
+  "terms": {
+    "action": "AE-SOLSLOT-EASTMORELAND-INDEPENDENT-CARD-20261203-R1",
+    "network": "testnet11",
+    "source": "0x934a2d1456737d95c02c1e520a488522f2c84973b8974f4636e317132f8fa827",
+    "release": "0x79ccf8528ae6d2844149a1a0d6f1567c1d0134cc6fa012056e2f5d46d79ec17a",
+    "privateFrom": 1796352300,
+    "validFrom": 1796355000,
+    "latestBuyerStart": 1796358600,
+    "lastAdmission": 1796359500,
+    "paymentEnd": 1796362200,
+    "nativeEnd": 1796376600,
+    "accessEnd": 1796383800,
+    "walletIntakeSeconds": 900,
+    "amountUsdTestMinor": 606000,
+    "realChargeUsd": 0,
+    "maxOrders": 1,
+    "maximumSplitMojos": 200000000,
+    "maxNativeMojos": 1715447032,
+    "maxCombinedMojos": 1915447032,
+    "cardRoots": [
+      "0xd325d3862afefbb5d2a9f499a8cf7fdf98f5067321fd2a62c88ac8fb08a6ac1f",
+      "0x59f6c3d54ce7483916058a4f9d2a5b42d3cef1c51e0f221dbb2ad8bb3b24c4a6",
+      "0xa5b46ed4e3259186278583f784be738d8f7ce769094c125f03b6b77a03d7534f",
+      "0x69235c93157c9425ec7d2b2c0578ff30ae9676df205865d79a47108694674cd7",
+      "0x0aea4935d95400f87fffcfe06e674cc364e9879cf79284c8f01fa17ede504008",
+      "0xa256cb9c68877a70bba2220069727115b8b4919dbf1e4020f127cb2c15193280"
+    ]
+  },
+  "purchaseId": "0x94d09c9430f55c24203092678c1d1d55f23199bf53b55259718ae689ab44e12f",
+  "batchHash": "0x3ea5f8c849d5c58a34fb23e28466d0bb6d756408267afea750c9c56b3da29d3e",
+  "releaseDocument": {
+    "accountId": "acct_1PxCSJ01pkGGFwXD",
+    "authorizationNonce": "0x98fc693e9a94265766d5359bc8d7ea8bb9057ff347bcb033387528f590069d69",
+    "batchNonce": "0xd36bbfdfe5fa5e28a76d778119aca6a465bbde59b572f1fe0168878f0438ad5b",
+    "collectionId": "0x2186273445db018251c1d046f09f48f9a1d978aa373bac4bea126ebe5fd98653",
+    "credentialPolicyVersion": 2,
+    "deedLauncherIds": [
+      "0x3b4798d99c17f7309e6fa7d07588ad62d296198fe281a9cecb59989a5a4b878d",
+      "0x6fb06c06b31466f45dde0a52ae9e1a5ad407b560a955503da11ec54a64e21f67"
+    ],
+    "editionId": "0xc1568fc3d2bbe4d2d19dc21359d12df15974baa49c239ef5aecedbcadcfdade6",
+    "expiresAt": 1796376600,
+    "generationAnchorHash": "0xdab695b2acfe04394a44381f392a933133bfae902286bd922b1b79132617c0b3",
+    "generationId": "0x2219d1e2dba64ceb4df84e70ce14b6b2d8d94b0e99350664dd3371c2f3234d57",
+    "maximumFeePerStageMojos": 343089406,
+    "maximumTotalFeeMojos": 1715447032,
+    "metadataRoot": "0x86570ba629b3c4e2cd9f35b081cbba7963f1a0b9a62830d92d2460b8d4bbf74d",
+    "mode": "test",
+    "network": "testnet11",
+    "originalCoinIds": [
+      "0x86a0f283dec469d116d7d8f320c51bcb5c80074e9072b493fee4b2d921a2cb58",
+      "0x3b9b964f1c333a511877ef5560da7c2af89d83ca2f9366be3005fc5c4f966976"
+    ],
+    "paymentExpiresAt": 1796362200,
+    "primaryProceedsPuzzleHash": "0x436a8de10b4cd2618b99f673d1688b3c7317f5372756ce32a01f84aa625d2a85",
+    "schemaVersion": "solslot.vault-card-release.v3",
+    "senderSourceCommit": "8c7d9f78c173ac2e4f38115592c6158173d20534",
+    "signerIndices": [
+      0,
+      1
+    ],
+    "technologyFeePuzzleHash": "0x7ea99cba05fa4fd81abffdb2b2501d5b1b8c116d88e8e18c0c4ed2b0a80e8ad3",
+    "validFrom": 1796355000,
+    "vaultLauncherId": "0xee7fc9daeb6b72a140439557ca1bf3cdfa4d946bad3f7afe050ede41a9e26eca"
+  },
+  "buyerOrdersMaximum": 1,
+  "realCharge": 0
+}
