@@ -22,6 +22,12 @@ def metadata(order):
         batch_hash=order.batch_hash,purchase_artifact_hash=order.batch_hash,generation_id=order.generation_id,
         collection_id=order.collection_id,vault_launcher_id=order.vault_launcher_id,destination_puzzle_hash=order.destination_puzzle_hash,
         deed_launcher_ids=",".join(order.deed_launcher_ids),network=order.network)
+    if len(values["deed_launcher_ids"]) > 500:
+        # The existing batch hash commits to every ordered deed and its terms.
+        if (order.network, order.mode) != ("mainnet", "live") or getattr(order, "bank_payment_configuration", None):
+            raise ValueError("Invalid card checkout order")
+        del values["deed_launcher_ids"]
+        values["deed_count"] = str(len(order.deed_launcher_ids))
     if getattr(order, "payment_expires_at", None) is not None:
         values["payment_expires_at"] = str(order.payment_expires_at)
     if getattr(order, "bank_checkout_method", None):
@@ -32,7 +38,7 @@ def metadata(order):
 
 def session_params(order,origin,now):
     u=urlsplit(origin)
-    if (u.scheme!="https" or not u.hostname or u.username or u.password or origin!="https://"+u.netloc or len(",".join(order.deed_launcher_ids))>500):
+    if (u.scheme!="https" or not u.hostname or u.username or u.password or origin!="https://"+u.netloc):
         raise ValueError("Invalid card checkout origin or order")
     from .vault_card_field import authorization as field
     page = "/checkout/eastmoreland-test-card" if getattr(order, "release_id", None) == field.RELEASE else "/checkout/card-return"

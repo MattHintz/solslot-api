@@ -26,8 +26,12 @@ EVENT = "evt_Synthetic123"
 
 @pytest.fixture(scope="module")
 def order():
+    return make_order()
+
+
+def make_order(quantity=2, unit_price=300000):
     keys = [AugSchemeMPL.key_gen(token_bytes(32)) for _ in range(3)]
-    items = originals(keys, 2)
+    items = originals(keys, 2, quantity, unit_price)
     batch = build_purchase_batch_v1(batch_nonce=digest("reader nonce"), artifacts=tuple(i.purchase for i in items))
     return VaultCardRecord(
         purchase_id=hex_id(batch.purchase_id), batch_hash=hex_id(batch.batch_hash), generation_id=GENERATION,
@@ -41,7 +45,7 @@ def order():
         credential_root=hex_id(batch.zkpassport_root), owner_key="0x"+bytes(keys[0].get_g1()).hex(),owner_auth_type=1,
         policy_version=2, bridge_policy_hash=hex_id(digest("bridge")), generation_anchor_hash=ANCHOR,
         technology_fee_puzzle_hash=hex_id(batch.artifacts[0].protocol_treasury_puzzle_hash),
-        primary_proceeds_puzzle_hash=hex_id(digest("proceeds")), session_id=SESSION,
+        primary_proceeds_puzzle_hash=hex_id(digest("proceeds")), maximum_total_fee_mojos=max(5,quantity+3)*400_000_000, session_id=SESSION,
         payment_intent_id=INTENT, session_expires_at=batch.quote_expires_at - 600).check()
 
 
