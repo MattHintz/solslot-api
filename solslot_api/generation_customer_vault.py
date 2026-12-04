@@ -53,7 +53,7 @@ class CurrentCustomerVault:
             'bridgeCoinId':h(self.bridge_coin_id) if self.bridge_coin_id else None,'stampHeight':self.stamp_height}
 
 
-async def trace_current_customer_vault(*,bindings,launcher,owner_pubkey,auth_type,initial_coin,provider):
+async def trace_current_customer_vault(*,bindings,launcher,owner_pubkey,auth_type,initial_coin,provider,inner_factory=vault_inner):
     """Internal primitive: caller first proves this registration's creation."""
     bindings.validate()
     if (await provider.get_network_info_primary()).get('network_name')!='testnet11':
@@ -61,7 +61,7 @@ async def trace_current_customer_vault(*,bindings,launcher,owner_pubkey,auth_typ
     if not isinstance(launcher,bytes32) or initial_coin.parent_coin_info!=launcher:
         raise ValueError('CURRENT_CUSTOMER_VAULT_ORIGIN_CHANGED')
     def inner(root):
-        return vault_inner(vault_launcher_id=launcher,owner_pubkey=owner_pubkey,
+        return inner_factory(vault_launcher_id=launcher,owner_pubkey=owner_pubkey,
             auth_type=auth_type,members_merkle_root=one_leaf_merkle_root(owner_pubkey),
             pool_launcher_id=bindings.pool_launcher,identity_attest_root=root,
             zkpassport_bridge_policy_hash=bindings.bridge_policy)
@@ -136,7 +136,7 @@ async def resolve_registered_customer_vault(identity,*,store,journal,settings,in
         owner_pubkey=owner,auth_type=auth,initial_coin=initial,provider=provider)
 
 
-async def resolve_native_identity_vault(*,bindings,launcher,provider):
+async def resolve_native_identity_vault(*,bindings,launcher,provider,inner_factory=vault_inner):
     """Independent validator proof; imports no API registry or saved receipt.
 
     A stamped vault reveals its original native custody preimage on chain.
@@ -173,13 +173,13 @@ async def resolve_native_identity_vault(*,bindings,launcher,provider):
         if module.get_tree_hash()!=bindings.vault_module or len(fields)!=9:
             raise ValueError('CURRENT_ID_NATIVE_VAULT_MODULE_CHANGED')
         owner,auth=fields[1].as_atom(),fields[2].as_int()
-        expected=vault_inner(vault_launcher_id=launcher,owner_pubkey=owner,auth_type=auth,
+        expected=inner_factory(vault_launcher_id=launcher,owner_pubkey=owner,auth_type=auth,
             members_merkle_root=one_leaf_merkle_root(owner),pool_launcher_id=bindings.pool_launcher,
             zkpassport_bridge_policy_hash=bindings.bridge_policy)
         if bytes(revealed.puzzle_reveal)!=bytes(puzzle_for_singleton(launcher,expected)):
             raise ValueError('CURRENT_ID_NATIVE_VAULT_BINDINGS_CHANGED')
         result=await trace_current_customer_vault(bindings=bindings,launcher=launcher,owner_pubkey=owner,
-            auth_type=auth,initial_coin=initial.coin,provider=provider)
+            auth_type=auth,initial_coin=initial.coin,provider=provider,inner_factory=inner_factory)
         if not result.identity_verified or await read(launcher)!=origin:
             raise ValueError('CURRENT_ID_NATIVE_VAULT_PROOF_UNAVAILABLE')
         return result

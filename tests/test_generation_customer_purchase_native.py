@@ -576,7 +576,7 @@ async def test_native_current_checkout_delivery_and_fee_boundaries(core,tmp_path
     c.provider.get_coin_records_by_parent_ids_primary = primary_parents
     portfolio = await read_current_portfolio(
         snapshot={'generationId':h(bindings.generation),'network':'testnet11','authType':'chia_bls',
-            'vault':vault.public()},
+            'owner':h(owner_pk),'ownerPublicKey':h(owner_pk),'vault':vault.public()},
         evidence=await resolve_generation_chain(built.anchor,provider=c.provider),
         sgt_bindings=built.anchor.issuance.bindings(),provider=c.provider,
         metadata_for_edition=lambda found: source['canonicalMetadata'] if found.commitment==edition.commitment else None)

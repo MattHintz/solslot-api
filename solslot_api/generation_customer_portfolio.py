@@ -25,6 +25,8 @@ from solslot_puzzles.generation_vault import sgt_owner
 from solslot_puzzles.holdings import HoldingKind
 from solslot_puzzles.vault_driver import puzzle_for_p2_vault
 from solslot_puzzles.vault_sols_v1 import puzzle_for_vault_sols_cat
+from solslot_puzzles.vault_token_transfers import token_receive_inner, token_full_puzzle
+from .vault_token_custody import native_token_vault
 
 from .generation_chain_evidence import current_evidence_unchanged
 from .generation_coin_evidence import read_confirmed_coin
@@ -96,9 +98,10 @@ async def _unspent(provider, puzzle_hash):
     return records
 
 
-async def _sols_balance(provider, config, launcher, observed):
-    puzzle = puzzle_for_vault_sols_cat(config=config, vault_launcher_id=launcher)
-    records = await _unspent(provider, puzzle.get_tree_hash())
+async def _sols_balance(provider, config, launcher, observed, *, custody_hash=None):
+    if custody_hash is None:
+        custody_hash = puzzle_for_vault_sols_cat(config=config, vault_launcher_id=launcher).get_tree_hash()
+    records = await _unspent(provider, custody_hash)
     total, rejected = 0, 0
     for record in records:
         if record.coin.amount == 0:
@@ -130,8 +133,22 @@ async def _sols_balance(provider, config, launcher, observed):
     return total, rejected
 
 
+async def _dashboard_sols(provider, config, snapshot, launcher, record, observed):
+    """Count each custody form once. Pending/reserved coins stay out of send quotes."""
+    restricted, ignored = await _sols_balance(provider, config, launcher, observed)
+    tip = await native_token_vault(snapshot, launcher, record, provider, config.pool_launcher_id,
+                                  config.permanent_rules.zkpassport_policy_hash, pinned_module=config.vault_v2_mod_hash)
+    if tip is None:
+        return 0, restricted, ignored
+    portable = token_full_puzzle(token_receive_inner(tip), config.permanent_rules.sols_tail_hash).get_tree_hash()
+    if portable == puzzle_for_vault_sols_cat(config=config, vault_launcher_id=launcher).get_tree_hash():
+        raise ValueError("Two custody forms resolve to the same address")
+    transferable, skipped = await _sols_balance(provider, config, launcher, observed, custody_hash=portable)
+    return transferable, restricted, ignored+skipped
+
+
 async def read_current_portfolio(*, snapshot, evidence, sgt_bindings, provider,
-                                 metadata_for_edition, checked_at=None):
+                                 metadata_for_edition, checked_at=None, companion=None):
     generation = bytes32.from_hexstr(snapshot['generationId'])
     launcher = bytes32.from_hexstr(snapshot['vault']['vaultLauncherId'])
     if (snapshot['network'] != 'testnet11' or sgt_bindings.generation != generation
@@ -154,7 +171,8 @@ async def read_current_portfolio(*, snapshot, evidence, sgt_bindings, provider,
             or vault_record.confirmed_height != snapshot['vault']['confirmedHeight']):
         raise ValueError('portfolio vault changed since its native observation')
     observed = [vault_record]
-    sols, rejected = await _sols_balance(provider, pool.config(), launcher, observed)
+    transferable, restricted, rejected = await _dashboard_sols(
+        provider, pool.config(), snapshot, launcher, vault_record, observed)
     tree, _ = evidence.holdings.state
     owner = sgt_owner(generation, launcher).get_tree_hash()
     sgt = locked = 0
@@ -183,6 +201,12 @@ async def read_current_portfolio(*, snapshot, evidence, sgt_bindings, provider,
     if (len(originals) != mint.state.issued_count or len(originals) > MAX_DEEDS
             or len({item.terms.deed_launcher_id for _, _, item in originals}) != len(originals)):
         raise ValueError('portfolio minted universe exceeds its bound or duplicates a deed')
+    companion_ids = set()
+    if companion:
+        companion_ids = {item.terms.deed_launcher_id for _, _, item in companion.entries}
+        if any(item.terms.deed_launcher_id in companion_ids for _, _, item in originals):
+            raise ValueError('The current and companion issuers claim the same deed')
+        originals.extend(companion.entries)
     limit = asyncio.Semaphore(4)
     primary = PrimarySingletonReader(provider)
 
@@ -205,7 +229,8 @@ async def read_current_portfolio(*, snapshot, evidence, sgt_bindings, provider,
             if len(matching) != 1 or tip.live.puzzle_hash != h(expected) or matching[0].coin.amount != 1:
                 raise ValueError('portfolio singleton custody differs')
             observed.append(matching[0])
-            metadata = metadata_for_edition(edition)
+            is_companion = terms.deed_launcher_id in companion_ids
+            metadata = companion.metadata if is_companion else metadata_for_edition(edition)
             allocation = metadata['deedAllocation'][offset]
             if (allocation['sharePpm'] != terms.share_ppm
                     or int(allocation['parValueMojos']) != edition.rows[offset].sealed_par_mojos):
@@ -217,6 +242,8 @@ async def read_current_portfolio(*, snapshot, evidence, sgt_bindings, provider,
                 'collectionSummary': metadata.get('summary'), 'metadataRoot': h(edition.metadata_root),
                 'collectionImage': collection_thumbnail(metadata), 'deedNumber': offset + 1,
                 'sharePpm': terms.share_ppm, 'parValueMojos': str(edition.rows[offset].sealed_par_mojos),
+                **({'issuerGenerationId': h(companion.mint.generation), 'issuerLauncherId': h(companion.mint.launcher_id),
+                    'canPreviewDeedSwap': False} if is_companion else {}),
                 'assetClass': edition.asset_class, 'chainVerified': True,
                 'confirmedHeight': tip.live.confirmed_height, 'custody': 'P2_VAULT'}
 
@@ -228,6 +255,8 @@ async def read_current_portfolio(*, snapshot, evidence, sgt_bindings, provider,
             raise ValueError('portfolio changed during observation')
     if not await current_evidence_unchanged(evidence, provider=provider):
         raise ValueError('portfolio generation authority changed during observation')
+    if companion:
+        await companion.require_same_tip(provider)
     closed = {'available': False, 'state': 'NOT_YET_AVAILABLE',
         'reason': 'This action is not enabled for the current Testnet release.', 'path': '/'}
     verified = snapshot['vault']['identityVerified']
@@ -242,7 +271,8 @@ async def read_current_portfolio(*, snapshot, evidence, sgt_bindings, provider,
             reason = 'The Testnet exchange is paused. Your SmartDeeds remain in your vault.'
         else:
             for item in holdings:
-                item['canPreviewDeedSwap'] = verified and by_deed[item['deedLauncherId']] in current_values
+                item['canPreviewDeedSwap'] = (verified and 'issuerGenerationId' not in item
+                    and by_deed[item['deedLauncherId']] in current_values)
             if any(item['canPreviewDeedSwap'] for item in holdings):
                 capabilities['deedToSols']['state'] = 'PREVIEW'
                 reason = 'Preview the payout and check wallet availability.'
@@ -254,7 +284,8 @@ async def read_current_portfolio(*, snapshot, evidence, sgt_bindings, provider,
     return {'schemaVersion': 1, 'network': 'testnet11',
         'vault': {'launcherId': h(launcher), 'authType': snapshot['authType'],
             'identityConfirmed': verified, 'eligibilityReason': None if verified else 'FRESH_ID_REQUIRED'},
-        'balances': {'solsMojos': str(sols), 'solsCoverage': 'CURRENT_GENERATION_VAULT',
+        'balances': {'solsMojos': str(transferable+restricted), 'solsCoverage': 'CURRENT_GENERATION_VAULT',
+            'solsTransferableCustodyMojos': str(transferable), 'solsRestrictedMojos': str(restricted),
             'sgtMojos': str(sgt), 'sgtLockedMojos': str(locked), 'sgtCoverage': 'CURRENT_GENERATION_LEDGER'},
         'holdings': holdings, 'vouchers': [], 'pendingOperations': [], 'recentActivity': [],
         'opportunities': [], 'capabilities': capabilities,

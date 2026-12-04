@@ -150,7 +150,7 @@ class TimeoutItem:
     successor: Coin
 
 
-def timeout_items(store: PaymentPurchaseStore, purchase_id: str) -> tuple[TimeoutItem, ...]:
+def timeout_items(store: PaymentPurchaseStore, purchase_id: str, *, reviewed_sepolia_pair=False) -> tuple[TimeoutItem, ...]:
     """Rebuild releases from retained signed reservation evidence, never a quote refresh."""
     stored = store.get(purchase_id)
     rows = store.inventory_items(purchase_id)
@@ -173,7 +173,10 @@ def timeout_items(store: PaymentPurchaseStore, purchase_id: str) -> tuple[Timeou
             card_v4 = (len(args) == 24 and stored.rail == 'stripe'
                        and stored.purchase_intent_id == 'vault-card-'+purchase_id.removeprefix('0x')
                        and isinstance(stored.offer_artifact.get('vaultCardReleaseId'),str))
-            if len(args) != 23 and not card_v4:
+            # The refund review is read-only and reconstructs the exact V5 spend.
+            # It cannot authorize the generic timeout broadcaster or free inventory.
+            sepolia_v5 = reviewed_sepolia_pair and len(args) == 24
+            if len(args) != 23 and not (card_v4 or sepolia_v5):
                 raise ValueError("unsupported inventory puzzle")
             terms = PrimaryMintTermsV3.for_artifact(
                 artifact=purchase, smart_deed_inner_hash=bytes32(args[2].as_atom()),
@@ -182,10 +185,10 @@ def timeout_items(store: PaymentPurchaseStore, purchase_id: str) -> tuple[Timeou
                 validator_pubkeys=tuple(value.as_atom() for value in args[21].as_iter()),
                 provider_id=bytes32(args[22].as_atom()),
             )
-            if card_v4:
-                terms = replace(terms,inventory_version=4,generation_batch_bindings=bytes(args[23]))
+            if card_v4 or sepolia_v5:
+                terms = replace(terms,inventory_version=5 if sepolia_v5 else 4,generation_batch_bindings=bytes(args[23]))
             terms = inventory_terms_for_puzzle_hash(terms, struct, spend.coin.puzzle_hash)
-            if card_v4 and terms.inventory_version != 4:
+            if (card_v4 and terms.inventory_version != 4) or (sepolia_v5 and terms.inventory_version != 5):
                 raise ValueError('generation inventory shape changed')
             if (mod != SINGLETON_MOD or inner != make_inventory_available_inner(terms)
                     or deed_launcher_puzzle_hash_from_struct(struct, purchase.deed_launcher_id) != terms.deed_launcher_puzzle_hash
@@ -245,7 +248,16 @@ async def reconcile_timeout_release(store: PaymentPurchaseStore, node: Any,
         from .inventory_status import validated_recovery_receipt
         validated_recovery_receipt(snapshot, network=network)
         return stored
-    items = timeout_items(SimpleNamespace(get=lambda _: stored, inventory_items=lambda _: rows), purchase_id)
+    evidence = await observe_timeout_batch(node, network, stored, rows)
+    if authorize is not None:
+        authorize()
+    return store.record_inventory_released(purchase_id, evidence=evidence, expected_snapshot=stored, expected_items=rows)
+
+
+async def observe_timeout_batch(node, network, stored, rows, *, reviewed_sepolia_pair=False):
+    """Read the complete atomic return without releasing inventory or granting payment authority."""
+    items = timeout_items(SimpleNamespace(get=lambda _: stored, inventory_items=lambda _: rows), stored.purchase_id,
+                          reviewed_sepolia_pair=reviewed_sepolia_pair)
     if any(p.network != network for p in (purchase_batch_from_json(stored.purchase_artifact).artifacts
            if stored.purchase_artifact.get("schema") == "solslot.purchase-batch.v1"
            else (purchase_artifact_v3_from_json(stored.purchase_artifact),))):
@@ -278,9 +290,5 @@ async def reconcile_timeout_release(store: PaymentPurchaseStore, node: Any,
             releaseSpend=canonical.to_json_dict()))
     if await release_peak(node, network) != peak:
         raise PaymentPurchaseConflict("chain tip changed during inventory recovery; retry reconciliation")
-    if authorize is not None:
-        authorize()
-    return store.record_inventory_released(purchase_id, evidence={
-        "schema": "solslot.inventory-timeout-release.v1", "network": network,
-        "peakHeight": peak[0], "peakHash": peak[1], "items": evidence,
-    }, expected_snapshot=stored, expected_items=rows)
+    return {"schema": "solslot.inventory-timeout-release.v1", "network": network,
+            "peakHeight": peak[0], "peakHash": peak[1], "items": evidence}

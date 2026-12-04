@@ -303,6 +303,16 @@ class ChiaProvider:
             lambda client: client.get_coin_records_by_puzzle_hash(puzzle_hash, include_spent=include_spent),
         )
 
+    async def get_recent_coin_records_primary(self, puzzle_hash: str, *, start: int, end: int):
+        """Read confirmed incoming outputs over a bounded block range on the primary only."""
+        if type(start) is not int or type(end) is not int or not 0 <= start < end <= start+4608:
+            raise ValueError("The recent coin range is invalid.")
+        return await self._primary_read(
+            'recent vault token deposits',
+            lambda client: client.get_coin_records_by_puzzle_hash(
+                puzzle_hash, include_spent=True, start_height=start, end_height=end),
+        )
+
     async def get_coin_records_by_parent_ids(
         self, parent_ids: list[str], *, include_spent: bool = False
     ) -> list[dict[str, Any]]:
@@ -373,6 +383,12 @@ class ChiaProvider:
             "genesis coin-spend proof",
             lambda client: client.get_puzzle_and_solution(coin_id, height),
         )
+
+    async def get_block_record_primary(self, header_hash: str):
+        return await self._primary_read("reserve ancestry", lambda client: client.get_block_record(header_hash))
+
+    async def get_pending_spends_primary(self, coin_id: str):
+        return await self._primary_read("reserve pending input",lambda client: client.has_pending_spends(coin_id))
 
     async def get_blockchain_state_primary(self) -> dict[str, Any]:
         return await self._primary_read(

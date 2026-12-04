@@ -45,13 +45,15 @@ class NativeDeedSwapScope:
     ends: int
     allow_wallet: bool = False
     sponsor: CompanySwapGrant | None = None
+    allow_transferable_payout: bool = False
 
     def __post_init__(self):
         if not all(isinstance(key, str) and re.fullmatch(HASH, key)
                    for key in (self.generation, self.vault, self.deed, self.custody_coin)):
             raise ValueError('Invalid native Testnet deed scope')
         if (type(self.begins) is not int or type(self.ends) is not int or not 0 < self.begins < self.ends
-                or type(self.allow_wallet) is not bool):
+                or type(self.allow_wallet) is not bool or type(self.allow_transferable_payout) is not bool
+                or (self.allow_transferable_payout and self.sponsor is not None)):
             raise ValueError('Invalid native Testnet exchange window')
         if self.sponsor is not None and not isinstance(self.sponsor, CompanySwapGrant):
             raise ValueError('Invalid sponsor authority')
@@ -103,7 +105,9 @@ class NativeDeedSwapGate:
             reply = 'sponsor-return' if permit.sponsor is not None else 'wallet-return'
             saved_read = operation and method == 'GET' and suffix in (None, review) and not query
             preview = action == 'preview' and method == 'GET' and (
-                not query or re.fullmatch(rb'expiresAt=[1-9][0-9]{0,11}', query))
+                not query or re.fullmatch(rb'expiresAt=[1-9][0-9]{0,11}', query) or
+                (permit.allow_transferable_payout and re.fullmatch(
+                    rb'(?:expiresAt=[1-9][0-9]{0,11}&)?payoutMode=transferable_v1',query)))
             write = method == 'POST' and not query and (
                 (action == 'fee-coins' and permit.sponsor is None) or suffix in (review, reply, 'submit'))
             if saved_read or (permit.is_open(self.clock()) and (preview or (permit.allow_wallet and write))):

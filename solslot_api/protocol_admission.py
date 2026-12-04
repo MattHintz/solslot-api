@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 
+from chia.consensus.constants import replace_str_to_bytes
 from chia.consensus.default_constants import DEFAULT_CONSTANTS
 from chia_rs import MEMPOOL_MODE, get_flags_for_height_and_constants, validate_clvm_and_signature
 
@@ -35,7 +36,8 @@ def primary_admission_state(response):
 def admission_conditions(bundle, height, network):
     if network != 'testnet11':
         raise ProtocolSubmissionError('Native admission repair is restricted to Testnet11')
-    constants = DEFAULT_CONSTANTS.replace(AGG_SIG_ME_ADDITIONAL_DATA=AGG_SIG_ME_DATA[network])
+    # Chia derives all six other replay-protected AGG_SIG domains from the network ME suffix.
+    constants = replace_str_to_bytes(DEFAULT_CONSTANTS, AGG_SIG_ME_ADDITIONAL_DATA=AGG_SIG_ME_DATA[network])
     flags = MEMPOOL_MODE | get_flags_for_height_and_constants(height, constants)
     try:
         conditions, _, _ = validate_clvm_and_signature(bundle, constants.MAX_BLOCK_COST_CLVM, constants, flags)

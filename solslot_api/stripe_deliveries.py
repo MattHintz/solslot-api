@@ -11,6 +11,7 @@ from web3.logs import DISCARD
 from .config import Settings, get_settings
 from .credential_auth import require_minting_writes
 from .launch_gates import require_operation_gate
+from .ethereum_order_receipt import ReceiptHints
 from .governed_output_index import (
     GovernedOutputRecord,
     get_governed_output_index,
@@ -90,6 +91,72 @@ async def reconcile_stripe_delivery(
     return serialize_stripe_delivery(operation, governed_outputs=outputs)
 
 
+@router.post("/ethereum-sepolia/by-payment/{global_payment_id}/confirm")
+async def confirm_ethereum_order(global_payment_id: str, body: ReceiptHints, request: Request,
+                                 settings: Annotated[Settings, Depends(get_settings)],
+                                 authorization: Annotated[str | None, Header()] = None):
+    from .ethereum_order_receipt import (load_profile, make_clients, purchase_inputs, verify_chains, must,
+                                         confirm_native_receipt, ReceiptUnavailable)
+    from .escrow_deposit import EscrowProviderUnavailable
+    from .payment_purchase_store import get_payment_purchase_store, PaymentPurchaseConflict, PaymentPurchaseNotFound
+    from .stripe_delivery_store import StripeDeliveryConflict
+    from web3.exceptions import Web3Exception
+    _require_ingest(settings, authorization)
+    key=normalize_purchase_id(global_payment_id)
+    try:
+        profile=load_profile(settings)
+        if profile.paymentId != key:
+            raise HTTPException(404, detail="Unknown scoped Ethereum payment")
+        worker=getattr(request.app.state,"stripe_delivery_worker",None)
+        if not isinstance(worker,StripeDeliveryWorker):
+            raise ReceiptUnavailable("Native delivery observer unavailable")
+        operations=get_stripe_delivery_store(settings.stripe_delivery_db_path)
+        purchases=get_payment_purchase_store(settings.payment_purchase_db_path)
+        op=operations.get_by_external_payment_id(key)
+        stored=purchases.get(op.purchase_id)
+        batch=purchase_inputs(profile,op,stored)
+        async with asyncio.timeout(45):
+            receipt=await asyncio.to_thread(verify_chains,profile,make_clients(settings),op.evidence,
+                                            batch,body,settings.ethereum_sepolia_receipt_rpc_url)
+            native=await confirm_native_receipt(purchases,worker,batch,op,body.outcome)
+        receipt["chia"]=native
+        must(load_profile(settings)==profile and purchases.get(op.purchase_id)==stored,"Order changed during verification")
+        if op.external_settlement_evidence is not None:
+            must(op.external_settlement_evidence==receipt,"Conflicting terminal evidence")
+        elif body.outcome=="DELIVERED":
+            op=operations.record_external_settlement_finalized(op.purchase_id,evidence=receipt)
+        else:
+            op=operations.record_direct_ethereum_refund(op.purchase_id,receipt,op)
+        return {"purchaseId":op.purchase_id,"state":op.state,"externalSettlementEvidence":op.external_settlement_evidence}
+    except (ReceiptUnavailable,EscrowProviderUnavailable,TimeoutError,OSError,ConnectionError,Web3Exception) as exc:
+        raise HTTPException(503,detail="Ethereum order observation is temporarily unavailable") from exc
+    except (PaymentPurchaseNotFound,StripeDeliveryNotFound) as exc:
+        raise HTTPException(404,detail="Unknown Ethereum order") from exc
+    except (ValueError,KeyError,TypeError,PaymentPurchaseConflict,StripeDeliveryConflict) as exc:
+        raise HTTPException(409,detail="The payment and both original Chia deeds need matching confirmed receipts") from exc
+
+
+@router.get("/base-settlements/by-payment/{global_payment_id}/refund-review")
+async def direct_refund_review(global_payment_id: str, request: Request,
+                               settings: Annotated[Settings, Depends(get_settings)],
+                               authorization: Annotated[str | None, Header()] = None):
+    from .direct_refund_review import review_direct_returns
+    from .payment_purchase_store import PaymentPurchaseConflict, get_payment_purchase_store
+    _require_ingest(settings, authorization)
+    worker = getattr(request.app.state, "stripe_delivery_worker", None)
+    if settings.network != 'testnet11' or not isinstance(worker, StripeDeliveryWorker):
+        raise HTTPException(503, detail="The Testnet delivery observer is unavailable")
+    try:
+        operation = get_stripe_delivery_store(settings.stripe_delivery_db_path).get_by_external_payment_id(
+            normalize_purchase_id(global_payment_id))
+        return await review_direct_returns(get_payment_purchase_store(settings.payment_purchase_db_path),
+                                           worker.provider, operation)
+    except StripeDeliveryNotFound as exc:
+        raise HTTPException(404, detail="Unknown payment") from exc
+    except PaymentPurchaseConflict as exc:
+        raise HTTPException(409, detail="Both original Chia returns must be confirmed for a refund review") from exc
+
+
 @router.get("/base-settlements/by-payment/{global_payment_id}")
 async def base_direct_settlement_by_payment(
     global_payment_id: str,
@@ -149,6 +216,8 @@ async def acknowledge_base_direct_settlement(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     if operation.settlement_authorization is None:
         raise HTTPException(status_code=409, detail="settlement authorization is missing")
+    if operation.settlement_authorization.get("payment",{}).get("chainId") == 11155111:
+        raise HTTPException(409,detail="This order requires its original Ethereum settlement receipt")
     try:
         await asyncio.to_thread(
             _verify_direct_base_relay_evidence,

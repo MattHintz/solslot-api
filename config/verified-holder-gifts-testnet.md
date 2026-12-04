@@ -1,0 +1,19 @@
+# Send a SmartDeed to another verified holder
+
+This private Testnet11 candidate lets the current native Chia holder send a whole SmartDeed to a second verified native Chia vault as a gift. Both people review the same deed, destination and expiry. The recipient can decline before signing. Nothing moves with only one signature.
+
+## What the chain checks
+
+The existing generation-one transfer program spends the current sender vault, recipient vault and deed together. It recreates the two vaults, keeps the original deed launcher and mint ancestry, and gives the deed to the recipient's vault. The native signatures bind the current vault coins and the signed transfer conditions. Price and network fee are exactly zero in this version. It never uses the project's treasury, a payment receipt or an extra funding coin. A local node may decline zero-fee transactions. There is no fee fallback. The signed review expires after 120 seconds.
+
+The authenticated service reads both current verified vaults, keys, configured identity policy and issuer lineage using the primary Testnet node. It rejects a self-transfer, unverified wallet or unknown deed. The sender enters the recipient's vault launcher. An ordinary wallet address is not a supported destination. Fiat payment history is off-chain. Both the current purchase journal and all applicable separately maintained bank/card recovery journals must be made available to the service. This native-only candidate declines deeds with any matching fiat checkout record, including refunded, pending and delivered records. It cannot provide assurances about an undisclosed journal.
+
+The website checks the three native spends before sending the one applicable vault consent to Sage. Neither party receives a request to sign for the other. After both sign, each can export a fully signed Chia offer file and relay it with an independent node before expiry. The file contains the completed gift. It cannot be filled by a third party or redirected. The service's reported confirmation requires the exact three inputs spent and the three expected successors created at the same block height.
+
+## Private service and recovery
+
+The default remains closed. Registration requires a native Testnet runtime. To enable writes in an explicitly configured private run, existing purchase/write gates must be open, `verified_holder_gifts_enabled` must be enabled, and `verified_holder_gift_purchase_journals` must list all relevant generation-bound journals including the configured primary purchase journal. No deployed settings are changed by this candidate. The gift journal sits beside the configured admin database and must be included in any future recovery rehearsal. Closed gates do not erase stored signed transfers.
+
+The authenticated resource is `/customer/vaults/{launcher}/deed-gifts` under the current customer API prefix. GET lists only this owner's operations. POST accepts `recipientVaultId` and `deedId`. GET on a returned operation ID shows that holder's review. Individual replies use `/{operation}/signatures`; explicit actions are `/decline` and `/submit`. GET `/{operation}/export` returns the original fully signed bundle and completed offer file when both approvals exist. The UI route is `/holder/send`. Use the UI's shareable private review link or open the transfer from the receiving vault's history. A different wallet cannot read the review by following a link.
+
+The native regression is `tests/test_verified_holder_gift_http.py`. It uses two separately authenticated enrolled test owners, a genuinely unstamped third vault, actual Chia SpendSim, a synthetic issuer index and Testnet11 BLS domain. Both the API and independent offer relay paths are exercised. This does not prove that physical customer wallets signed a public Testnet transaction, that off-chain agreements permit a transfer, or that this application is configured for Mainnet.

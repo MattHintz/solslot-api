@@ -142,11 +142,19 @@ class GenerationChainAnchor:
             raise ValueError('chain anchor must bind the exact initial generation')
         component = next((c for c in self.registry.components if c.component_id == self.governance.component_id), None)
         if (component is None or component.launcher_id != bindings.governance_launcher_id
-                or component.kernel_hash != load_puzzle('generation_governance_v1.clsp').get_tree_hash()
+                or component.kernel_hash != load_puzzle(self.governance.kernel_name).get_tree_hash()
                 or component.module_hash != self.governance.module_hash
                 or component.version != self.governance.version
                 or component.compatibility != self.governance.compatibility):
             raise ValueError('governance component differs from the frozen registry')
+        # Match the two immutable genesis programs in the frozen registry. No
+        # operation flag, upgraded metadata or new client can retrofit an old pool.
+        guarded_pool_hash = load_puzzle('generation_pool_reserve_sale_v5.clsp').get_tree_hash()
+        guarded = [c for c in self.registry.components if c.kernel_hash == guarded_pool_hash]
+        if len(guarded) != int(self.governance.reserve_status):
+            raise ValueError('reserve sale pool and governance genesis programs disagree')
+        if guarded and not any(state.component() == guarded[0] for state in self.economic_components):
+            raise ValueError('reserve sale pool genesis evidence is incomplete')
         if len(self.economic_components)>31 or len({s.component_id for s in self.economic_components})!=len(self.economic_components):
             raise ValueError('economic anchor requires distinct bounded component authorities')
         for state in self.economic_components:

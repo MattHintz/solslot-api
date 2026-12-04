@@ -96,6 +96,7 @@ from .stripe_delivery_store import (
     DELIVERY_CONFIRMING,
     EXTERNAL_SETTLEMENT_PENDING,
     FINALIZED,
+    REFUNDED,
     PAYMENT_VERIFIED,
     RECEIPT_CONFIRMED,
     RECEIPT_FUNDING_PREPARED,
@@ -241,7 +242,7 @@ class StripeDeliveryWorker:
                     scoped_card=scoped_card, current_card_id=current_card_id,
                 )
             )
-            if operation is None or operation.state == FINALIZED:
+            if operation is None or operation.state in (FINALIZED, REFUNDED):
                 if polling and (not scoped_card or current_card_id is not None):
                     self._last_healthy_queue_pass = time.monotonic()
                 return operation

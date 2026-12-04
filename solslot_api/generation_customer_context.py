@@ -18,7 +18,7 @@ class CustomerRegistrationUnavailable(ValueError):
     pass
 
 
-def current_customer_launch_bindings(settings, index, *, now: int) -> CustomerLaunchBindings:
+def current_customer_launch_bindings(settings, index, *, now: int, paid_sale: bool=False, holder_read: bool=False) -> CustomerLaunchBindings:
     """Derive custody pins from the current confirmed pool, not an API payload.
 
     A process restart, stale chain, changed preparation or incompatible module
@@ -44,7 +44,7 @@ def current_customer_launch_bindings(settings, index, *, now: int) -> CustomerLa
             or {type(v) for v in anchor.economic_components}
             != {GenerationPool, GenerationStatutes, GenerationMint}):
         raise CustomerRegistrationUnavailable('current complete generation authority is unavailable')
-    result = customer_bindings_from_evidence(preparation, anchor, evidence)
+    result = customer_bindings_from_evidence(preparation, anchor, evidence, paid_sale=paid_sale, holder_read=holder_read)
     snapshot = status.get('snapshot') or {}
     recorded = (snapshot.get('chainEvidence') or {}).get('registry') or {}
     if recorded.get('coinId') != '0x' + evidence.registry.current.coin.name().hex():
@@ -56,7 +56,7 @@ def current_customer_launch_bindings(settings, index, *, now: int) -> CustomerLa
     return result
 
 
-def customer_bindings_from_evidence(preparation, anchor, evidence) -> CustomerLaunchBindings:
+def customer_bindings_from_evidence(preparation, anchor, evidence, *, paid_sale: bool=False, holder_read: bool=False) -> CustomerLaunchBindings:
     """Share custody checks with an independent signer that has read the chain.
 
     This primitive consumes reconstructed native evidence, never a browser or
@@ -86,7 +86,19 @@ def customer_bindings_from_evidence(preparation, anchor, evidence) -> CustomerLa
         raise CustomerRegistrationUnavailable('one current confirmed pool is required')
     history, = pools
     pool = history.state
-    module = load_puzzle('vault_singleton_inner_generation_v1.clsp').get_tree_hash()
+    binding_type=CustomerLaunchBindings
+    module_name='vault_singleton_inner_generation_v1.clsp'
+    if paid_sale:
+        from .secondary_chain import SaleBindings, MODULE
+        module_name,binding_type=MODULE,SaleBindings
+    module=load_puzzle(module_name).get_tree_hash()
+    if holder_read:
+        if paid_sale:
+            raise CustomerRegistrationUnavailable('conflicting custody scope')
+        from .vault_token_custody import HolderReadBindings, factory_for_vault_module
+        module = pool.permanent.vault_v2_mod_hash
+        factory_for_vault_module(module)
+        binding_type = HolderReadBindings
     if (pool.generation != generation or pool.launcher_id != coordinate('pool')
             or pool.registry_id != registry.launcher_id or pool.governance_id != registry.governance_id
             or pool.component() not in registry.components
@@ -103,5 +115,5 @@ def customer_bindings_from_evidence(preparation, anchor, evidence) -> CustomerLa
         if (record.spent_height or record.confirmed_height <= 0 or record.coin.amount != 1
                 or record.coin.puzzle_hash != puzzle_for_singleton(launcher, inner).get_tree_hash()):
             raise CustomerRegistrationUnavailable('registration custody pins do not match confirmed native outputs')
-    return CustomerLaunchBindings(generation, manifest, pool.launcher_id,
+    return binding_type(generation, manifest, pool.launcher_id,
         pool.permanent.permanent_rules.zkpassport_policy_hash, module).validate()

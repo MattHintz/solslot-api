@@ -248,6 +248,42 @@ def customer_stage_receipt(service, identity, phase, binding, stage):
     return {**stage, 'feeCapMojos': quoted_cap}
 
 
+@router.get('/{launcher}/evm-orders')
+def evm_orders(launcher: Identity, request: Request, response: Response, settings: Configured,
+               before: Hash | None = None):
+    return customer_evm_receipts(launcher, request, response, settings, before=before)
+
+
+@router.get('/{launcher}/evm-orders/{purchase}')
+def evm_order(launcher: Identity, purchase: Identity, request: Request, response: Response, settings: Configured):
+    return customer_evm_receipts(launcher, request, response, settings, purchase=purchase)
+
+
+def customer_evm_receipts(launcher, request, response, settings, *, purchase=None, before=None):
+    """Read the terminal receipts for this original receiving vault owner."""
+    from .customer_evm_receipts import read_customer_receipts
+    private = {'Cache-Control': 'private, no-store', 'Vary': 'Cookie, Authorization'}
+    response.headers.update(private)
+    try:
+        from .credential_auth import verify_vault_session
+        verified = verify_vault_session(settings, request, launcher)
+        from .generation_customer_routes import _runtime
+        snapshot = _runtime(request, settings).current_vault_snapshot(launcher)
+        if (snapshot['authType'] != verified.auth_type
+                or snapshot['owner'].lower() != verified.owner_key.lower()):
+            raise HTTPException(403, 'The receiving vault owner changed')
+        return read_customer_receipts(settings, launcher, verified.vault_record, purchase, before)
+    except HTTPException as exc:
+        exc.headers = {**(exc.headers or {}), **private}
+        raise
+    except LookupError as exc:
+        if isinstance(exc, KeyError):
+            raise HTTPException(503, 'Order history is temporarily unavailable', headers=private) from None
+        raise HTTPException(404, 'Order receipt unavailable', headers=private) from None
+    except (ValueError, TypeError, OSError, sqlite3.Error):
+        raise HTTPException(503, 'Order history is temporarily unavailable', headers=private) from None
+
+
 @router.get('/{launcher}/native-orders')
 def native_orders(launcher: Identity, request: Request, response: Response, settings: Configured,
                   before: Hash | None = None):

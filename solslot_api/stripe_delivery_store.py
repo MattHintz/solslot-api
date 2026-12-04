@@ -21,6 +21,7 @@ DELIVERY_PREPARED = "DELIVERY_PREPARED"
 DELIVERY_SUBMITTED = "DELIVERY_SUBMITTED"
 DELIVERY_CONFIRMING = "DELIVERY_CONFIRMING"
 FINALIZED = "FINALIZED"
+REFUNDED = "REFUNDED"
 EXTERNAL_SETTLEMENT_PENDING = "EXTERNAL_SETTLEMENT_PENDING"
 MANUAL_REVIEW = "MANUAL_REVIEW"
 PAYMENT_RAIL_STRIPE = "stripe"
@@ -548,7 +549,7 @@ class StripeDeliveryStore:
                 raise StripeDeliveryNotFound(
                     "Stripe delivery operation was not found"
                 )
-            if str(row["state"]) in {FINALIZED, MANUAL_REVIEW}:
+            if str(row["state"]) in {FINALIZED, MANUAL_REVIEW, REFUNDED}:
                 connection.execute("COMMIT")
                 return _record(row)
             lease_owner = row["lease_owner"]
@@ -820,6 +821,20 @@ class StripeDeliveryStore:
             state=EXTERNAL_SETTLEMENT_PENDING,
             values={"confirmation_height": confirmation_height},
         )
+
+    def record_direct_ethereum_refund(self, purchase_id, evidence, expected):
+        # A borrower of the worker lease cannot replace, clear or reverse a
+        # confirmed receipt. The original evidence check binds the read snapshot.
+        if (expected.purchase_id != purchase_id or expected.payment_rail != PAYMENT_RAIL_BASE_USDC
+                or expected.evidence.get('source',{}).get('chainId') != 11155111
+                or expected.confirmation_height is not None or expected.settlement_authorization_id is not None):
+            raise StripeDeliveryConflict('Refund does not match an unresolved Ethereum delivery')
+        allowed = {PAYMENT_VERIFIED, RECEIPT_FUNDING_PREPARED, RECEIPT_FUNDING_SUBMITTED,
+                   RECEIPT_CONFIRMED, DELIVERY_PREPARED, DELIVERY_SUBMITTED, MANUAL_REVIEW, REFUNDED}
+        if expected.state not in allowed:
+            raise StripeDeliveryConflict('Ethereum delivery already closed')
+        return self._transition(purchase_id, allowed={expected.state,REFUNDED}, state=REFUNDED,
+                                values={'external_settlement_evidence_json':_canonical_json(evidence)})
 
     def record_external_settlement_finalized(
         self,
@@ -1152,6 +1167,7 @@ __all__ = [
     "DELIVERY_SMARTDEED",
     "EXTERNAL_SETTLEMENT_PENDING",
     "FINALIZED",
+    "REFUNDED",
     "MANUAL_REVIEW",
     "PAYMENT_VERIFIED",
     "PAYMENT_RAIL_BASE_USDC",

@@ -29,6 +29,14 @@ from solslot_puzzles.vault_driver import puzzle_for_p2_vault
 from solslot_puzzles.vault_sols_v1 import puzzle_for_vault_sols_inner
 
 
+def reserve_kernel_version(pool_puzzle_version):
+    # The sealed pool determines the sole permitted reserve address.
+    versions = {6: 1, 7: 2, 8: 4, 9: 9}
+    if type(pool_puzzle_version) is not int or pool_puzzle_version not in versions:
+        raise ValueError('Unrecognized reserve custody version')
+    return versions[pool_puzzle_version]
+
+
 def _latest_witness(history, field, predicate):
     for event in reversed(history.transitions):
         if predicate(event):
@@ -44,7 +52,7 @@ def current_collections(history):
 
 
 def prepare_native_deposit(*, evidence, vault, held, mint_history, edition, mint_row,
-                           reserve_coin, reserve_parent, now, expires):
+                           reserve_coin, reserve_parent, now, expires, payout_mode=None):
     pool_history, = (c for c in evidence.economic_components.values() if isinstance(c.state, GenerationPool))
     statutes_history, = (c for c in evidence.economic_components.values() if isinstance(c.state, GenerationStatutes))
     pool, statutes, registry = pool_history.state, statutes_history.state, evidence.registry.state
@@ -81,15 +89,23 @@ def prepare_native_deposit(*, evidence, vault, held, mint_history, edition, mint
     transfer = Coin(held.coin.name(), held.full(minted.smart_deed).get_tree_hash(), uint64(1))
     destination = Coin(transfer.name(), held.full(pool_custody).get_tree_hash(), uint64(1))
     inventory = _latest_witness(pool_history, 'inventory', lambda event: event.inventory is not None)
+    if payout_mode is None:
+        payout_inner=puzzle_for_vault_sols_inner(config=config,vault_launcher_id=vault.launcher).get_tree_hash()
+    else:
+        from solslot_puzzles.generation_transactions import SingletonTip
+        from solslot_puzzles.vault_token_swap_payout_v1 import MODE, swap_payout_inner
+        if payout_mode != MODE:
+            raise ValueError('Unknown swap payout mode')
+        payout_inner=swap_payout_inner(SingletonTip(vault.launcher,vault.inner,vault.coin,vault.parent_spend),config)
     receipt = prepare_deed_to_sols(pool_coin_id=pool_history.current.coin.name(), state=pool.economics,
         inventory=inventory, deed_launcher_id=held.launcher_id, custody_coin_id=destination.name(),
         deed_commitment=commitment, collection=collection, share_ppm=row.share_ppm,
         parameters=statutes.economic_parameters(), statutes_state=statutes.economic_view(), pause=None,
         vault_launcher_id=vault.launcher, vault_coin_id=vault.coin.name(),
-        seller_sols_puzzle_hash=puzzle_for_vault_sols_inner(config=config,vault_launcher_id=vault.launcher).get_tree_hash(),
+        seller_sols_puzzle_hash=payout_inner,
         quote_expires_at=expires)
     reserve = reserve_inner(generation=pool.generation, registry_id=registry.launcher_id, pool_id=pool.launcher_id,
-        component_id=pool.component_id, pool_kernel_version=2 if config.pool_puzzle_version==7 else 1)
+        component_id=pool.component_id, pool_kernel_version=reserve_kernel_version(config.pool_puzzle_version))
     tail = config.permanent_rules.sols_tail_hash
     parent_puzzle = Program.from_bytes(bytes(reserve_parent.puzzle_reveal))
     mod, args = parent_puzzle.uncurry()
@@ -119,6 +135,11 @@ def prepare_native_deposit(*, evidence, vault, held, mint_history, edition, mint
         property_id=edition.property_id,reserve_cat_coin=reserve_coin, reserve_inner_puzzle=reserve,
         reserve_cat_lineage_proof=LineageProof(reserve_parent.coin.parent_coin_info,fields[2].get_tree_hash(),reserve_parent.coin.amount),
         quote_expires_at=expires)
+    if payout_mode is not None:
+        from solslot_puzzles.vault_token_swap_payout_v1 import payout_from_settlement
+        checked_asset,_=payout_from_settlement(receipt,candidate)
+        if checked_asset != tail:
+            raise ValueError('wrong transferable SOLS asset')
     return receipt, candidate
 
 

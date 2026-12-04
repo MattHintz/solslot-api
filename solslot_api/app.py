@@ -708,6 +708,10 @@ async def lifespan(app: FastAPI):
         index=app.state.generation_index,provider=app.state.coinset,
         journal=app.state.generation_operations,
         registry=get_registry() if getattr(settings,'generation_customer_enabled',False) else None)
+    from .secondary_routes import configure_market
+    app.state.secondary_market = configure_market(settings,app.state.generation_customers)
+    from .verified_holder_gift_routes import configure_gifts
+    app.state.verified_holder_gifts = configure_gifts(settings,app.state.generation_customers)
     generation_customer_task = (
         asyncio.create_task(app.state.generation_customers.run(),name='generation-customer-observer')
         if app.state.generation_customers is not None else None)
@@ -977,6 +981,14 @@ app.include_router(generation_customer_router)
 app.include_router(generation_customer_session_router)
 from .generation_customer_portfolio_routes import router as generation_customer_portfolio_router
 app.include_router(generation_customer_portfolio_router)
+from .secondary_routes import router as verified_secondary_router
+app.include_router(verified_secondary_router)
+from .verified_holder_gift_routes import router as verified_gift_router
+app.include_router(verified_gift_router)
+from .holder_cash_routes import router as holder_cash_router
+app.include_router(holder_cash_router)
+from .holder_reserve_collect_routes import router as holder_reserve_collect_router
+app.include_router(holder_reserve_collect_router)
 from .generation_verified_transfer_routes import router as generation_verified_transfer_router
 app.include_router(generation_verified_transfer_router)
 from .generation_customer_identity_routes import router as current_customer_identity_router
@@ -1870,3 +1882,15 @@ def _spend_bundle_to_json(bundle) -> dict[str, Any]:
 
 
 __all__ = ["app"]
+from .holder_evm_checkout import router as holder_evm_checkout_router
+app.include_router(holder_evm_checkout_router)
+
+from .holder_reserve_sale_routes import router as holder_reserve_sale_router
+app.include_router(holder_reserve_sale_router)
+from .reserve_exchange_routes import router as reserve_exchange_router
+app.include_router(reserve_exchange_router)
+from .owner_funded_claims_routes import router as owner_funded_claims_router
+app.include_router(owner_funded_claims_router)
+
+from .vault_token_routes import router as vault_token_router
+app.include_router(vault_token_router)

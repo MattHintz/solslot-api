@@ -97,6 +97,10 @@ class GenerationCoreArtifact(PreparationModel):
 class GenerationLaunchArtifact(GenerationCoreArtifact):
     """Full economic assembly intent, still separate from release approval."""
     price_oracle_public_keys: tuple[str,str,str] = Field(alias='priceOraclePublicKeys')
+    # Older ceremony hashes serialized this field as absent. A new signed
+    # artifact must opt in before genesis can bind alternate inventory modules.
+    primary_payment_profile: Literal['SEPOLIA_CIRCLE_USDC_V1'] | None = Field(
+        default=None, alias='primaryPaymentProfile', exclude_if=lambda value: value is None)
     purpose: Literal['GENERATION_LAUNCH_PREPARATION'] = 'GENERATION_LAUNCH_PREPARATION'
     custody_policy: Literal['SEGREGATED_COMPANY_REVENUE_V1'] = Field(alias='custodyPolicy')
     company_revenue_puzzle_hash: str = Field(alias='companyRevenuePuzzleHash', pattern=r'^0x[0-9a-f]{64}$')
@@ -127,6 +131,7 @@ class GenerationCoreAssembly:
     complete_assembly: bool = False
 
     def review(self) -> dict:
+        from solslot_puzzles.sepolia_primary_payment import USDC_TEST_ASSETS
         root = self.issuance.holdings.root
         parameters = self.anchor.economic_components[0].economic_parameters()
         return {
@@ -146,6 +151,11 @@ class GenerationCoreAssembly:
             'exchangeFees': {'totalBps': parameters.exchange_fee_bps,
                             'protocolBps': parameters.protocol_fee_bps,
                             'sgtRewardsBps': parameters.sgt_rewards_fee_bps},
+            **({'primaryPaymentProfile': {
+                'name':'SEPOLIA_CIRCLE_USDC_V1', 'network':'testnet11', 'decimals':6,
+                'sourceAssets':[{'chainId':chain, 'token':'0x'+asset.hex()[-40:]}
+                                for chain, asset in USDC_TEST_ASSETS.items()]}}
+               if self.anchor.economic_components[1].inventory_version == 5 else {}),
             'custody': self._custody_review(),
             'readAnchor': {
                 'schemaVersion': 1, 'purpose': 'GENERATION_CHAIN_READ_ANCHOR',
@@ -238,7 +248,7 @@ def _graph(preparation, artifact, evidence, *, trusted_preparation_hash, trusted
         tuple(bytes.fromhex(v[2:]) for v in art.delivery_validator_public_keys), b(art.delivery_provider_id))
     if complete:
         from solslot_puzzles.generation_primary_inventory import batch_bindings
-        mint = replace(mint, primary_batch_bindings=batch_bindings(generation=plan.generation,
+        mint = replace(mint, inventory_version=5 if art.primary_payment_profile else 4, primary_batch_bindings=batch_bindings(generation=plan.generation,
             pool_id=coordinate('pool'), sgt=plan.bindings(), statutes_id=coordinate('parameters'),
             treasury=revenue.inner().get_tree_hash(),oracle_pubkeys=tuple(bytes.fromhex(v[2:]) for v in art.price_oracle_public_keys),pool_kernel_version=2))
     gov_component = Component(gov.component_id, coordinate('governance'),
