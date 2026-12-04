@@ -134,3 +134,31 @@ async def test_exact_retained_deed_funding_and_confirmation_survive_a_closed_sal
  assert await nread.call(args(b,'fee_outputs'))==[] and not ran
  with pytest.raises(ValueError):await nread.call(args(b,'coin',h(72)))
  assert ran
+
+@pytest.mark.parametrize('source',['primary','coinset-advisory',None])
+@pytest.mark.asyncio
+async def test_cost_advice_preserves_original_provider_source_and_optional_absence(source):
+ from decimal import Decimal
+ from solslot_api.cost_fees import CostFeeAdvice,CostFeeTier
+ from solslot_api.vault_card_runtime import CardPrimary
+ b,now=selected();p=Original();x=n.NativeSurface(lambda:b,lambda:(p,{},None),witness,lambda:now)
+ price=CostFeeAdvice(100,CostFeeTier('standard',81,Decimal('0.81'),240),source,1700000000.) if source else None
+ p.get_cost_fee_advice=AsyncMock(return_value=price);z=n.FieldNativeReader(b,clock=lambda:now)
+ async def req(op,*v):return await x.call(args(b,op,*v))
+ z.req=req
+ assert await z.get_cost_fee_advice(cost=100,target_seconds=300)==price;p.get_cost_fee_advice.assert_awaited_once_with(cost=100,target_seconds=300)
+ wrapper=CardPrimary(z,external_advice_limit=80)
+ assert await wrapper.get_cost_fee_advice(cost=100,target_seconds=300)==(None if source=='coinset-advisory' else price)
+
+@pytest.mark.asyncio
+async def test_real_reader_errors_and_mandatory_native_estimate_never_become_optional():
+ from solslot_api.chia_provider import ChiaProviderError
+ b,now=selected();p=Original();x=n.NativeSurface(lambda:b,lambda:(p,{},None),witness,lambda:now)
+ p.get_cost_fee_advice=AsyncMock(side_effect=ChiaProviderError('Original primary unavailable'))
+ with pytest.raises(ChiaProviderError):await x.call(args(b,'advice',100,300))
+ p.get_fee_estimate=AsyncMock(return_value={'success':True,'target_times':[300]})
+ with pytest.raises((ValueError,RuntimeError)):await x.call(args(b,'estimate',100,300))
+ p.get_cost_fee_advice.assert_awaited_once()
+ base=dict(cost=100,source='primary',receivedAt=1.,tier='standard',fee=10,rate='0.1',target=300)
+ for ch in ({'cost':99},{'source':'interpolated'},{'rate':'NaN'},{'target':False},{'tier':'urgent'},{'receivedAt':float('inf')}):
+  with pytest.raises(ValueError):n.advice_value({**base,**ch},100,300)

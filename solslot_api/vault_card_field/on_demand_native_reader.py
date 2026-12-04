@@ -1,7 +1,7 @@
 """Selected Testnet field worker reads, answered inside the original authenticated primary application. No signing, provider proxy or submission."""
 from __future__ import annotations
 import asyncio,contextvars,http.client,json,socket,struct,time
-from decimal import Decimal
+from decimal import Decimal,InvalidOperation
 from pathlib import Path
 from types import SimpleNamespace
 from chia_rs import Coin,CoinSpend,SpendBundle
@@ -15,6 +15,17 @@ from ..generation_registry_evidence import _spend
 from chia.wallet.util.compute_additions import compute_additions
 NATIVE_PATH=owners._SNAPSHOT+'/native-read';PRIVATE={'Cache-Control':'private, no-store'}
 SZ=8*1024*1024
+def advice_value(raw,cost,seconds):
+ from math import isfinite
+ from ..cost_fees import CostFeeAdvice,CostFeeTier,integer,tier_for_target
+ if raw is None:return None
+ check(type(raw) is dict and set(raw)=={'cost','source','receivedAt','tier','fee','rate','target'} and type(raw['cost']) is int and raw['cost']==cost)
+ check(raw['source'] in ('primary','coinset-advisory') and raw['tier']==tier_for_target(seconds))
+ check(type(raw['receivedAt']) in (int,float) and isfinite(raw['receivedAt']) and raw['receivedAt']>0 and type(raw['rate']) is str and 0<len(raw['rate'])<=64)
+ try:rate=Decimal(raw['rate'])
+ except InvalidOperation:raise ValueError('Invalid original cost rate') from None
+ check(rate.is_finite() and rate>=0);fee=integer(raw['fee'],'fee',minimum=0 if raw['tier']=='economy' else 1);target=integer(raw['target'],'target time',minimum=1,maximum=86400)
+ return CostFeeAdvice(cost,CostFeeTier(raw['tier'],fee,rate,target),raw['source'],raw['receivedAt'])
 def check(v):
  if not v:raise ValueError('Unavailable selected native observation')
 def hx(v):return '0x'+bytes(v).hex()
@@ -131,9 +142,10 @@ class NativeSurface:
     reply=await p.get_fee_estimate(target_times=[seconds],cost=cost,require_primary=True)
     from ..protocol_admission import primary_admission_state
     primary_admission_state(reply);check(reply.get('target_times')==[seconds]);return reply
-   from ..cost_fees import parse_tiers
-   original=await p.primary.get_fee_tiers_by_cost(cost=cost)
-   parse_tiers(original,cost=cost,target_seconds=seconds,source='primary');return original
+   original=await p.get_cost_fee_advice(cost=cost,target_seconds=seconds)
+   if original is None:return None  # The ordinary optional adapter found no eligible cost advice.
+   q={'cost':original.cost,'source':original.source,'receivedAt':original.received_at,'tier':original.tier.name,'fee':original.tier.fee_mojos,'rate':str(original.tier.fee_rate),'target':original.tier.target_seconds}
+   advice_value(q,cost,seconds);return q
   if op=='fee_outputs':
    async def one(c):
     id=hx(c.name());r=valid_coin(await p.get_coin_record_by_name_primary(id),id)
@@ -260,8 +272,7 @@ class FieldNativeReader:
  async def get_block_record(self,hash):return await self.req('header_hash',hash)
  async def get_additions_and_removals(self,hash):return await self.req('changes',hash)
  async def get_cost_fee_advice(self,*,cost,target_seconds):
-  from ..cost_fees import parse_tiers
-  return parse_tiers(await self.req('advice',cost,target_seconds),cost=cost,target_seconds=target_seconds,source='primary')
+  return advice_value(await self.req('advice',cost,target_seconds),cost,target_seconds)
  async def get_fee_estimate(self,*,target_times,spend_bundle=None,cost=None,require_primary=False):
   check(type(target_times) is list and len(target_times)==1 and type(target_times[0]) is int and 0<target_times[0]<=3600 and ((spend_bundle is None)!=(cost is None)))
   if spend_bundle is not None:
