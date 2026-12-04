@@ -11,6 +11,7 @@ from ..config import get_settings
 from ..faucet import Faucet
 from ..vault_card_native import VaultCardNative
 from . import authorization as terms
+from .dated_selection import SELECTION_FILE, accepted as dated_choice_accepted
 from .isolated_checkout import CardRoute, create_facade
 from .journal_read import JournalView
 from .private_fee_policy import FeeAuthority, FeeScope, SignerSocket
@@ -51,12 +52,13 @@ def facade_app():
         try:
             # The independent operator refreshes this root-owned file after checking both rails.
             filename = Path(conf['liveReadiness'])
+            if filename != Path(SELECTION_FILE):return False
             with os.fdopen(os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
                 info = os.fstat(stream.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022 or info.st_size > 4096:
                     return False
                 record = json.load(stream)
-            return (record['state'] == 'READY' and record['release'] == terms.RELEASE
+            return (dated_choice_accepted(record,terms.RELEASE,terms.PURCHASE) and record['state'] == 'READY' and record['release'] == terms.RELEASE
                     and record['purchaseId'] == terms.PURCHASE and record['bankRecoveryHealthy'] is True
                     and type(record['checkedAt']) is int and 0 <= time.time() - record['checkedAt'] < 90)
         except (KeyError, OSError, ValueError, TypeError):
