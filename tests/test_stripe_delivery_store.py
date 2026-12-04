@@ -307,3 +307,54 @@ def test_base_delivery_requires_terminal_external_settlement(tmp_path) -> None:
     )
     assert finalized.state == FINALIZED
     assert store.list_pending_external_settlements() == []
+
+
+@pytest.mark.parametrize("stripe_on,base_on,expected", [
+    (True, False, "stripe"),
+    (False, True, PAYMENT_RAIL_BASE_USDC),
+    (False, False, None),
+    (True, True, PAYMENT_RAIL_BASE_USDC),
+])
+def test_restart_skips_orders_for_a_paused_payment_rail(tmp_path, stripe_on, base_on, expected):
+    db = StripeDeliveryStore(str(tmp_path / "delivery.db"))
+    base = db.queue(purchase_id=_hex("12"), evidence={"globalPaymentId": _hex("16")},
+                    receipt_hash=_hex("19"), payment_rail=PAYMENT_RAIL_BASE_USDC, now=10)
+    card = db.queue(purchase_id=_hex("13"), evidence={"paymentIntentId": "pi_example"},
+                    receipt_hash=_hex("20"), now=11)
+    restored = StripeDeliveryStore(db.path)
+    claimed = restored.claim_next(owner="after-restart", lease_seconds=60, now=20,
+                                  stripe_enabled=stripe_on, base_enabled=base_on)
+    assert (claimed.payment_rail if claimed else None) == expected
+    for order in (base, card):
+        assert restored.get(order.purchase_id).attempt_count == int(order.payment_rail == expected)
+
+
+def test_scoped_card_worker_cannot_lease_an_unrelated_paid_card(tmp_path):
+    db = StripeDeliveryStore(str(tmp_path / "private.db"))
+    for i in (1, 2):
+        db.queue(purchase_id=_hex("0" + str(i)), evidence={"paymentIntentId": f"pi_local{i}"},
+                 receipt_hash=_hex("a" + str(i)), now=i)
+    claimed = db.claim_next(owner="isolated", lease_seconds=60, now=4, scoped_card=True,
+                            current_card_id=_hex("02"), stripe_enabled=True, base_enabled=False)
+    assert claimed.purchase_id == _hex("02")
+    assert db.get(_hex("01")).attempt_count == 0
+
+
+def test_next_day_recovers_paid_card_after_lease_without_recharging(tmp_path):
+    path = str(tmp_path / "paid.db")
+    store = StripeDeliveryStore(path)
+    purchase, receipt = _hex("44"), _hex("45")
+    midnight = 1796428800
+    order = dict(purchase_id=purchase, receipt_hash=receipt, evidence={"paymentIntentId": "pi_example"})
+    store.queue(**order, now=midnight-10)
+    original = store.claim_next(owner="before-restart", lease_seconds=60, now=midnight-3,
+                                stripe_enabled=True, base_enabled=False)
+    assert original.purchase_id == purchase
+    resumed = StripeDeliveryStore(path)
+    assert resumed.claim_next(owner="after-restart", lease_seconds=60, now=midnight+1,
+                              stripe_enabled=True, base_enabled=False) is None
+    assert resumed.queue(**order, now=midnight+86400).attempt_count == 1
+    retried = resumed.claim_next(owner="after-restart", lease_seconds=60, now=midnight+86400,
+                                 stripe_enabled=True, base_enabled=False)
+    assert (retried.purchase_id, retried.external_payment_id, retried.receipt_hash, retried.attempt_count) == (
+        original.purchase_id, original.external_payment_id, original.receipt_hash, 2)

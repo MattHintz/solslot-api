@@ -102,8 +102,11 @@ class VaultCardProvider:
         if settings.stripe_api_url!="https://api.stripe.com":raise ValueError("Unrecognized Stripe API origin")
         self.settings,self.transport=settings,transport
 
+    def _credential(self):
+        return _stripe_restricted_key(self.settings)
+
     async def _api(self,method,path,*,params=None,data=None,key=None):
-        headers={"Authorization":"Bearer "+_stripe_restricted_key(self.settings),"Stripe-Version":VERSION}
+        headers={"Authorization":"Bearer "+self._credential(),"Stripe-Version":VERSION}
         if key:headers["Idempotency-Key"]=key
         async with httpx.AsyncClient(base_url="https://api.stripe.com",timeout=12,follow_redirects=False,trust_env=False,transport=self.transport) as client:
             reply=await client.request(method,path,params=params,data=data,headers=headers)
