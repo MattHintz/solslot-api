@@ -79,18 +79,36 @@ def sign_split_owned(journal,*,public_till,request=split_call,clock=time.time):
             sig=request(req);require(set(sig)=={'signature'},'Private custody declined')
             return bytes.fromhex(sig['signature'])
     return grants.sign_once(profile=p,grant=g,unsigned=u,control_reader=lambda:public_json('custody-control.json'),observe=public_observe,journal=journal,original_signer=SplitTill,clock=clock)
-def original_wallet():
-    # Keep the original escrowed credential and its ownership boundary unchanged.
-    from ..generation_customer_factory import protected_customer_faucet
-    principal(GUEST_UNIT,'solslot-govfee');require(Path(os.environ['CREDENTIALS_DIRECTORY'])==CREDENTIAL.parent,'Wrong original custody directory')
-    m=CREDENTIAL.lstat();require(stat.S_ISREG(m.st_mode) and m.st_nlink==1 and not m.st_mode&0o077,'Original signer credential not protected')
-    wallet=protected_customer_faucet(CREDENTIAL)
-    require(wallet.network=='testnet11' and wallet.address_hex==rules.PUZZLE,'Different treasury')
-    return wallet
 def connection_dir(path):
     m=path.parent.lstat()
     require(stat.S_ISDIR(m.st_mode) and m.st_uid==os.geteuid() and not m.st_mode&0o022,'Different enrolled financial socket directory')
+def owner_card_signature(owner_wallet,b,public_till,coin,conditions,*,clock=time.time):
+    """Use the public wallet signer, retaining its own purpose and reservation policy."""
+    from chia_rs import Coin,AugSchemeMPL
+    from chia.types.blockchain_format.program import Program
+    binding.check(b)
+    now=clock()
+    require(b['scope']['validFrom']<=now<b['recoveryExpiresAt'] and b['fundingSource']==rules.SOURCE,'Different or expired custody lease')
+    source=bytes.fromhex(rules.SOURCE[2:])
+    require(coin.puzzle_hash==public_till.address_puzzle_hash and '0x'+bytes(coin.puzzle_hash).hex()==rules.PUZZLE,'Outside custody puzzle')
+    permitted={source,*(bytes(Coin(source,coin.puzzle_hash,n).name()) for n in rules.CHILDREN)}
+    require(bytes(coin.name()) in permitted,'Outside the single input and six original card outputs')
+    if bytes(coin.name())==source:
+        require(now<b['scope']['paymentExpiresAt'],'Original source window closed')
+    # The caller has just reconstructed and qualified the native card operation.
+    # The custody owner retains its independent purpose and reservation checks.
+    wallet=owner_wallet()
+    require(wallet.network=='testnet11' and wallet.address_puzzle_hash==public_till.address_puzzle_hash and wallet.key.wallet_pk==public_till.key.wallet_pk,'Different custody owner wallet')
+    sig=wallet.sign_delegated_spend(coin,conditions)
+    msg=bytes(Program.to((1,conditions)).get_tree_hash())+bytes(coin.name())+public_till.agg_sig_me_data
+    require(AugSchemeMPL.verify(public_till.key.wallet_pk,msg,G2Element.from_bytes(sig)),'Different owner signature')
+    return bytes(sig)
+
 def original_guest():
+    raise ValueError('This entry requires registration by the actual custody owner; no automatic key lookup')
+
+def serve_card_from_owner(owner_wallet):
+    """Serve only inside the original custodian, using its enrolled signer's handle."""
     from . import authorization as terms
     from ..faucet import AGG_SIG_ME_DATA,_puzzle_for_pk_threadsafe
     from chia_rs import G1Element
@@ -104,7 +122,7 @@ def original_guest():
     require('0x'+pub.address_puzzle_hash.hex()==rules.PUZZLE,'Unregistered treasury public key')
     def sign(coin,conditions):
         require(time.time()<limit,'Fee connection access expired')
-        return original_wallet()._delegated_signature(coin,conditions)
+        return owner_card_signature(owner_wallet,b,pub,coin,conditions)
     fees=conn.GuestFees(binding.load_binding,lambda b:conn.scope_for(b,terms),pub,sign,lambda b:current(UNIT_FEES))
     split=GuestSplit(public_inputs,public_observe,binding.load_binding,pub,sign)
     connection_dir(GUEST_SOCK)
