@@ -74,6 +74,7 @@ def exercise():
         assert c.get(base + "/public").json()["network"] == "mainnet"
         assert c.get(base + "/workspace").status_code == 401
         assert c.get(base + "/recipient-review").status_code == 401
+        assert post("/recipient-review/prepare", {}).status_code == 401
         for path in ("/chia/push_tx", "/admin/launch/roster/freeze", "/admin/launch/progress",
                      "/admin/genesis", "/admin/launch/gates", "/customer/purchases", "/docs"):
             assert c.post(prefix + path, json={}).status_code == 404
@@ -84,6 +85,7 @@ def exercise():
         assert "Path=/genesis-admin/mainnet/api/admin" in claim.headers["set-cookie"]
         assert c.get(base + "/workspace").json()["session"]["setup"] is True
         assert c.get(base + "/recipient-review").status_code == 403
+        assert post("/recipient-review/prepare", {}).status_code == 403
         assert post("/invitations/2", {"displayName":"Founder two"}).status_code == 401
         owner = Account.create()
         request = {"token":claim.json()["ownerEnrollmentToken"], "wallet":owner.address}
@@ -98,6 +100,8 @@ def exercise():
         assert preview.status_code == 200 and "no-store" in {v.strip() for v in preview.headers["cache-control"].split(",")}
         assert preview.json()["proposedReceivingVault"] is None and preview.json()["canSubmit"] is False
         assert post("/recipient-review", {}).status_code == 404
+        assert post("/recipient-review/prepare", {}).status_code == 409
+        assert post("/recipient-review/check", {}).status_code == 404
         desk = c.get(base + "/workspace").json()
         assert desk["session"]["wallet"].lower() == owner.address.lower() and desk["launch"]["network"] == "mainnet"
         assert post("/invitations/2", {"displayName":"Founder two"}).json()["slot"] == 2

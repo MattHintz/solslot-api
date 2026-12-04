@@ -80,7 +80,8 @@ FOUNDER_ROUTES = {
     "GET": frozenset({"public", "workspace", "audit", "recipient-review"}),
     "POST": frozenset({"claim", "invitations/prepare", "invitations/accept",
                        "invitations/2", "invitations/3", "owner/enrollment",
-                       "auth/challenge", "auth/login", "auth/logout"}),
+                       "auth/challenge", "auth/login", "auth/logout",
+                       "recipient-review/prepare", "recipient-review/acknowledge"}),
 }
 
 
