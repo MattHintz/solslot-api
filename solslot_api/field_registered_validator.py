@@ -76,9 +76,14 @@ async def report_original_native(ordinary,settings):
             provider=ordinary.state.generation_provider
             observe=library('on-demand')('vault_card_field.on_demand_order').native_observation
             async with asyncio.timeout(120):
-                pending=bounds.BINDING_FILE.exists()
+                try:
+                    pre=f.document(f.protected('/etc/solslot/independent-field-validator/ready-to-check-native.json',1024))
+                except FileNotFoundError:pre=None
+                pending=pre is not None
+                if pending and (set(pre)!={'scope','bindingSha256'} or pre.get('scope')!=release):
+                    raise ValueError('Different provisional native registration')
                 b=await observe(settings,provider,check_pending=pending)
-            if (b['releaseId'],b['scope'])!=(release,scope):raise ValueError('Unconfirmed original scope')
+            if (pending and pre['bindingSha256']!=bounds.check(b)) or (b['releaseId'],b['scope'])!=(release,scope):raise ValueError('Unconfirmed original scope')
             evidence=dict(state=('ORIGINAL_VALIDATOR_PENDING_AND_NATIVE_VERIFIED' if pending else 'ORIGINAL_VALIDATOR_CONFIRMED_NATIVE_REFERENCE'),action=f.ACTION,release=release,
                           bindingSha256=bounds.check(b),signerIndex=settings.signer_index,
                           source=f.code_enrollment()['head'],checkedAt=int(time.time()),

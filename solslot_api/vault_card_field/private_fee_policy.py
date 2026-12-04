@@ -53,6 +53,7 @@ class NativeStage:
     receipt_hash: bytes | None = None
     paid_at: int | None = None
     buyer_window_live: bool = False
+    receipt_program: bytes | None = None
 
 
 class FeePolicy:

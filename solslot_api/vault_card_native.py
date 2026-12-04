@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 
 from chia.wallet.util.compute_additions import compute_additions
 from chia_rs.sized_bytes import bytes32
-from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_serializer, model_validator
 from solslot_puzzles.payment_artifacts_v3 import build_purchase_batch_v1, purchase_batch_to_json
 from solslot_puzzles.vault_driver import puzzle_hash_for_p2_vault
 
@@ -44,7 +44,19 @@ EASTMORELAND_SEPARATE_CARD_RELEASE = '0xae1f20637eeecd59138a1654f6e336c5ff24b692
 from .vault_card_window import INDEPENDENT_EVENING_RELEASE as EASTMORELAND_INDEPENDENT_CARD_RELEASE
 
 
+_READ_ONLY_ORIGINAL_SCOPE = object()
+
+
 class VaultCardRelease(BaseModel):
+    @classmethod
+    def for_original_native_read(cls, retained):
+        from .vault_card_field import on_demand_binding as binding
+        digest = binding.check(retained)
+        if digest != binding.check(binding.load_binding()):
+            raise ValueError('Original selected native read changed')
+        # Pydantic validation context is not a request field. Write handlers never supply it.
+        return cls.model_validate(retained['scope'], context=(_READ_ONLY_ORIGINAL_SCOPE, retained['releaseId']))
+
     model_config = ConfigDict(extra='forbid', frozen=True)
     schemaVersion: Literal['solslot.vault-card-release.v2', 'solslot.vault-card-release.v3', 'solslot.vault-bank-release.v1', 'solslot.vault-bank-release.v2']
     bankPaymentConfiguration: Annotated[str, Field(pattern=r'^pmc_[A-Za-z0-9]{1,128}$')] | None = None
@@ -80,7 +92,7 @@ class VaultCardRelease(BaseModel):
         return document
 
     @model_validator(mode='after')
-    def check(self):
+    def check(self, info: ValidationInfo):
         hashes = (self.generationId,self.generationAnchorHash,self.technologyFeePuzzleHash,self.primaryProceedsPuzzleHash,self.collectionId,self.editionId,self.metadataRoot,
                   self.vaultLauncherId,self.authorizationNonce,self.batchNonce,*self.originalCoinIds,*self.deedLauncherIds)
         if (any(int(v,16)==0 for v in hashes) or len(set(self.originalCoinIds)) != 2
@@ -101,8 +113,9 @@ class VaultCardRelease(BaseModel):
             canonical = json.dumps(document, sort_keys=True, separators=(',', ':')).encode()
             if (self.network != 'testnet11' or self.senderSourceCommit != R3_SENDER
                     or self.paymentExpiresAt - self.validFrom != V3_PAYMENT_WINDOW_SECONDS or self.expiresAt - self.paymentExpiresAt != V3_DELIVERY_GRACE_SECONDS
-                    or '0x' + hashlib.sha256(canonical).hexdigest() not in (
-                        EASTMORELAND_SEPARATE_CARD_RELEASE, EASTMORELAND_INDEPENDENT_CARD_RELEASE)):
+                    or ('0x' + hashlib.sha256(canonical).hexdigest() not in (
+                        EASTMORELAND_SEPARATE_CARD_RELEASE, EASTMORELAND_INDEPENDENT_CARD_RELEASE)
+                        and info.context != (_READ_ONLY_ORIGINAL_SCOPE, '0x' + hashlib.sha256(canonical).hexdigest()))):
                 raise ValueError('Separated card window differs from the reviewed Testnet order')
             return self
         if bank:

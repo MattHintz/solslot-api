@@ -16,6 +16,10 @@ def fixture_recipient(ready,address,secret,scope,sources,role,database,now):
     # Matches the upstream simulator only. The test cannot validate a live binding or see company material.
     b={'purchase':sc.purchase,'release':sc.release,'batch':sc.batch}
     wire.binding.check=lambda value:hashlib.sha256(wire.canonical(value)).hexdigest() if value==b else (_ for _ in ()).throw(ValueError())
+    from solslot_api.vault_card_field.journal_read import ReadPurchases
+    from solslot_puzzles.payment_artifacts_v3 import purchase_batch_from_json
+    batch=purchase_batch_from_json(ReadPurchases(sources[0][0]).get(sc.purchase).purchase_artifact)
+    b['scope']={'deedLauncherIds':['0x'+x.deed_launcher_id.hex() for x in batch.artifacts],'collectionId':'0x'+batch.artifacts[0].collection_id.hex()}
     calls=[]
     def owner(coin,conditions):
         calls.append(coin.name());return till._delegated_signature(coin,conditions)
@@ -25,6 +29,12 @@ def fixture_recipient(ready,address,secret,scope,sources,role,database,now):
             nonce=secrets.token_hex(32);packet=make(nonce)
             for changed in (dict(challenge='0'*64),dict(kind='generic-wallet'),dict(at=now-13),dict(binding='0'*64),dict(commitment='0'*64),dict(stage={**packet['stage'],'batch':'wrong'}),dict(request={**packet['request'],'fee':sc.amount_per_stage+1})):
                 with pytest.raises(ValueError):g.respond(dict(packet,**changed),nonce)
+            if packet['request']['role']=='receipt_parent':
+                with pytest.raises(ValueError):g.respond({**packet,'stage':{**packet['stage'],'receipt_program':None}},nonce)
+                d=b['scope']['deedLauncherIds'];b['scope']['deedLauncherIds']=d[::-1]
+                altered={**packet,'binding':wire.binding.check(b)}
+                with pytest.raises(ValueError):g.respond(altered,nonce)
+                b['scope']['deedLauncherIds']=d
             prior=len(calls);out=g.respond(packet,nonce)
             assert len(calls)==prior+1 and set(out)=={'signature'}
             return out

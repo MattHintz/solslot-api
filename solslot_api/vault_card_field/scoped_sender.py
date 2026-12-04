@@ -1,4 +1,8 @@
 """Authorize only the retained two-deed card receipt or delivery at the private sender."""
+from dataclasses import replace
+from hashlib import sha256
+
+from chia_rs.sized_bytes import bytes32
 from solslot_api.kos_exact_execution import ExactExecutionAction
 from solslot_api.stripe_delivery_worker import _bound_outputs, _operation_output_ids
 
@@ -51,4 +55,14 @@ class ScopedSender:
         if (exact != prepared.to_json() or not bundle
                 or _bound_outputs(bundle, ids) != request.expected_outputs):
             raise ValueError('The handoff differs from the retained exact native spend')
+        # The original sender journals claim_hash globally. Both phases concern
+        # the same Stripe receipt, but each signed execution needs its own ID.
+        # Keep the receipt phase unchanged. Map only the validated delivery;
+        # the same receipt always maps to the same delivery claim across orders.
+        if request.action == ExactExecutionAction.DELIVER:
+            request = replace(request, claim_hash=delivery_execution_claim(request.claim_hash))
         return await self.delegate.dispatch(request, prepared)
+
+
+def delivery_execution_claim(receipt_hash: bytes32) -> bytes32:
+    return bytes32(sha256(b"SOLSLOT_FIELD_CARD_KOS_DELIVERY_V1\x00" + bytes(receipt_hash)).digest())

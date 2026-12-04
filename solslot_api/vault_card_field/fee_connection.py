@@ -22,7 +22,7 @@ def scope_for(b,terms):
     return FeeScope('testnet11',b['purchaseId'],b['releaseId'],b['batchHash'],s['vaultLauncherId'],terms.funding_coins(),tuple(b['originalCoinIds']),tuple(b['reservedCoinIds']),s['maximumFeePerStageMojos'],s['maximumTotalFeeMojos'],s['validFrom'],s['paymentExpiresAt']-1950,s['paymentExpiresAt'],s['expiresAt'],b['recoveryExpiresAt'])
 def encode_stage(stage):
     d=asdict(stage)
-    for k in ('receipt_hash','receipt_puzzle'):
+    for k in ('receipt_hash','receipt_puzzle','receipt_program'):
         if d[k] is not None:d[k]=d[k].hex()
     if d['protocol'] is not None:
         native=SpendBundle.from_json_dict(d['protocol'])
@@ -31,12 +31,22 @@ def encode_stage(stage):
 def decode_stage(d):
     require(isinstance(d,dict) and set(d)==set(NativeStage.__dataclass_fields__),'Malformed stage')
     d=dict(d)
-    for k in ('receipt_hash','receipt_puzzle'):
+    for k in ('receipt_hash','receipt_puzzle','receipt_program'):
         if d[k] is not None:
-            require(type(d[k]) is str and len(d[k])==64,'Malformed receipt');d[k]=bytes.fromhex(d[k])
+            require(type(d[k]) is str and (0<len(d[k])<=262144 if k=='receipt_program' else len(d[k])==64),'Malformed receipt');d[k]=bytes.fromhex(d[k])
     if d['protocol'] is not None:require(SpendBundle.from_json_dict(d['protocol']).aggregated_signature==G2Element(),'Signed protocol material is disallowed')
     require(type(d['buyer_window_live']) is bool and (d['paid_at'] is None or type(d['paid_at']) is int),'Malformed stage timing')
     return NativeStage(**d)
+def check_receipt_puzzle(b,scope,stage):
+    from solslot_puzzles.stripe_settlement_v1_driver import purchase_batch_settlement_receipt_v1_mod_hash
+    from solslot_puzzles.payment_artifacts_v2 import PaymentRail
+    require(stage.receipt_program is not None and 0<len(stage.receipt_program)<=131072,'Missing original public receipt puzzle')
+    puzzle=Program.from_bytes(stage.receipt_program);mod,args=puzzle.uncurry();parts=list(args.as_iter())
+    require(bytes(puzzle.get_tree_hash())==stage.receipt_puzzle and mod.get_tree_hash()==purchase_batch_settlement_receipt_v1_mod_hash() and len(parts)==21,'Different native receipt module or puzzle')
+    hx=lambda arg:'0x'+arg.as_atom().hex()
+    require(hx(parts[0])==scope.batch and hx(parts[1])==scope.purchase and parts[2].as_atom()==stage.receipt_hash and parts[5].as_int()==int(PaymentRail.STRIPE) and parts[6].as_int()==2 and hx(parts[7])==scope.vault and parts[15].as_int()==stage.paid_at,'Receipt is for a different native purchase or time')
+    rows=[list(item.as_iter()) for item in parts[18].as_iter()]
+    require(len(rows)==2 and all(len(row)==4 for row in rows) and [hx(row[2]) for row in rows]==b['scope']['deedLauncherIds'] and all(hx(row[3])==b['scope']['collectionId'] for row in rows),'Receipt does not bind both original deeds')
 def journal_init(path):
     with sqlite3.connect(path) as db:db.execute('CREATE TABLE IF NOT EXISTS signed_shape (coin TEXT PRIMARY KEY, scope TEXT NOT NULL, role TEXT NOT NULL, commitment TEXT NOT NULL)')
 def journal_bind(path,coin,release,role,commitment):
@@ -103,6 +113,8 @@ class GuestFees:
         b=self.load_b();require(binding.check(b)==packet['binding'],'Different original native binding')
         self.qualify(b);sc=self.scope_for_binding(b)
         stage=decode_stage(packet['stage'])
+        if packet['request'].get('role')=='receipt_parent':check_receipt_puzzle(b,sc,stage)
+        elif stage.receipt_program is not None:raise ValueError('Unexpected receipt material')
         coin,conditions,identity=FeePolicy(sc,self.till,lambda _:stage,clock=self.clock).prepare(packet['request'])
         require(hmac.compare_digest(packet['commitment'],commitment(coin,conditions,identity)),'Different original fee commitment')
         self.qualify(b);sig=self.original_sign(coin,conditions)

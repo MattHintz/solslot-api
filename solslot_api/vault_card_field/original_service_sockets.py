@@ -157,7 +157,11 @@ class WorkerCurrentVault:
   require(binding.check(binding.load_binding())==self.pin)
   return enrolled_snapshot(vault,self.binding)
 def scoped_app(original,role,*,load=binding.load_binding,settings=None,current_customers=None):
- require(role in ('session','worker','snapshot'));session=role=='session';canonical='/customer/purchases/'+VAULT+'/card/'+COLLECTION
+ require(role in ('session','worker','snapshot'));session=role=='session';native_reader=None
+ if role=='snapshot':
+  from . import on_demand_native_reader
+  native_reader=on_demand_native_reader.app(load=load)
+ canonical='/customer/purchases/'+VAULT+'/card/'+COLLECTION
  async def app(scope,receive,send):
   async def reject(code):return await JSONResponse({'detail':'Original service is unavailable.'},status_code=code,headers=PRIVATE)(scope,receive,send)
   if scope['type']!='http':return await reject(404)
@@ -173,6 +177,7 @@ def scoped_app(original,role,*,load=binding.load_binding,settings=None,current_c
   except (OSError,ValueError,KeyError,TypeError):return await reject(503)
   if (b['scope']['vaultLauncherId'],b['scope']['collectionId'])!=(VAULT,COLLECTION):return await reject(503)
   if role=='snapshot':
+   if p==on_demand_native_reader.NATIVE_PATH:return await native_reader(scope,receive,send)
    if (method,p,q)!=('GET',_SNAPSHOT,b'') or vals(b'cookie') or vals(b'authorization'):return await reject(404)
    try:
     if current_customers is None:

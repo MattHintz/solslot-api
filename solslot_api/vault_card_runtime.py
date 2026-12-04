@@ -250,7 +250,7 @@ def build_worker(app, settings, executor):
                                 order_store=VaultCardStore(settings.payment_purchase_db_path),
                                 release=field.RELEASE, purchase=field.PURCHASE, batch=field.BATCH,
                                 max_fee=cap, allow_until=field.NATIVE_END, clock=time.time)
-    return StripeDeliveryWorker(
+    worker = StripeDeliveryWorker(
         settings=settings,
         faucet=till,
         provider=primary,
@@ -259,3 +259,11 @@ def build_worker(app, settings, executor):
         store=deliveries,
         config=config,
     )
+
+    if os.getenv('SOLSLOT_ONE_NATIVE_CARD')=='1' and native.release_id==EASTMORELAND_INDEPENDENT_CARD_RELEASE:
+        from .kos_exact_execution import KeyOfSolomonExactExecutor
+        from .vault_card_field.inventory_sender import BoundInventorySender
+        if not isinstance(executor.delegate,KeyOfSolomonExactExecutor) or executor.delegate.url!='http://127.0.0.1:8794':
+            raise ValueError('Exact inventory sender must be the enrolled separate field Key of Solomon')
+        primary.inventory_sender=BoundInventorySender(worker,executor.delegate)
+    return worker

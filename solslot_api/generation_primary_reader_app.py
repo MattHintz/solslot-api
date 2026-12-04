@@ -30,6 +30,7 @@ def create_primary_reader_app(*, provider):
     active = asyncio.Semaphore(8)
     from .vault_card_pending_read import register
     register(app, provider, active)
+    app.state.field_pending_slots=active
 
     @app.get('/health')
     async def health(request: Request):
@@ -71,4 +72,7 @@ def create_primary_reader_app(*, provider):
             return JSONResponse(result, headers={'Cache-Control': 'no-store'})
         except Exception:
             raise HTTPException(503, detail='PRIVATE_PRIMARY_NODE_UNAVAILABLE') from None
+    if __import__('os').environ.get('SOLSLOT_ONE_ORDER_PENDING_READER')=='1':
+        from .field_registered_pending import in_original
+        return in_original(app,provider)
     return app
