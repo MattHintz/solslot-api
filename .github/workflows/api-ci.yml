@@ -17,7 +17,7 @@ env:
   PROTOCOL_REPOSITORY: MattHintz/solslot-protocol
   # Exact protocol source for the integrated founder and reserve candidate.
   # Deployment environment pins remain separately governed.
-  PROTOCOL_REF: 3cc1fe3ef71b281f34168777cc07bf11e7c546a7
+  PROTOCOL_REF: 685ae0ba3cc10e2a2bc74b2300b86a918a1667f2
 
 jobs:
   test-plan:
