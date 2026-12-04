@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Literal, Optional
 
 from pydantic import Field, field_validator, model_validator
+from .generation_sols_batch_assets import BatchCatPolicy
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .service_urls import (
@@ -1546,6 +1547,7 @@ class Settings(BaseSettings):
     # Only a separately approved, verified generation deployment may enable
     # native operation dispatch. Preparation/status never imply this consent.
     generation_sols_batch_enabled: bool=False
+    generation_sols_batch_cat_policy: BatchCatPolicy | None = None
     generation_sols_orders_db_path: str='./state/generation-sols-orders.sqlite3'
     generation_execution_enabled: bool = False
     generation_customer_enabled: bool = False

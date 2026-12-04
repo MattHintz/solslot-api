@@ -11,6 +11,8 @@ from .validator_service import load_validator_private_key
 
 def generation_settings(settings):
     return SimpleNamespace(network=settings.network,deployment_generation_id=settings.deployment_generation_id,
+        generation_sols_batch_cat_policy=getattr(settings,"generation_sols_batch_cat_policy",None),
+        payment_oracle_allowed_cat_asset_ids=getattr(settings,"payment_oracle_allowed_cat_asset_ids",()),
         generation_preparation_path=settings.generation_preparation_path,generation_preparation_hash=settings.generation_preparation_hash,
         generation_chain_anchor_path=settings.generation_chain_anchor_path,generation_chain_anchor_hash=settings.generation_chain_anchor_hash)
 

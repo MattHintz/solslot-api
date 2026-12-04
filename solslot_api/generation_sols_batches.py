@@ -330,6 +330,11 @@ class GenerationSolsOrderBook:
                 'paymentAmount':str(o.payment_amount),'minimumSolsAmount':str(o.sols_amount)} for o in settlement.batch.orders],
             'issuanceBackingMojos':str(sum(r.deed_to_sols_quote.fresh_sols_mojos_minted for r in settlement.receipts)),
             'feeAllocations':[str(sum(r.allocations()[i] for r in settlement.routings)) for i in range(3)]}
+        if any(settlement.buyer_change):
+            document['paymentDecimals'] = source_args.at('r'*8+'f').as_int()
+            for buyer, order, change in zip(document['buyers'], settlement.batch.orders, settlement.buyer_change, strict=True):
+                buyer['changeAmount'] = str(change)
+                buyer['netPaymentAmount'] = str(order.payment_amount - change)
         digest='0x'+sha256(canonical(document).encode()).hexdigest()
         # Hold the order-book write claim through the local journal commit.
         # A concurrent matcher cannot prepare another operation for these

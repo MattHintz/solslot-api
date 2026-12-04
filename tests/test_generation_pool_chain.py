@@ -32,3 +32,26 @@ async def test_pool_reader_tracks_current_native_output_and_rejects_wrong_initia
         wrong=replace(initial,**{field:type(initial.generation)(b'X'*32)})
         with pytest.raises(ValueError):
             replace(anchor,economic_components=(*anchor.economic_components[:2],wrong))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('generation_chain', ['pool'], indirect=True)
+async def test_reserve_reference_uses_pool_economics_and_never_asserts_redeemable_cash(generation_chain):
+    from solslot_puzzles.sols_economics_v3 import SolsEconomicState
+    _, _, provider, anchor, _ = generation_chain
+    chain = await resolve_generation_chain(anchor, provider=provider)
+    pool = anchor.economic_components[2]
+    history = chain.economic_components[pool.component_id]
+    assert chain.public_status(123)['solsReserveValue'] is None  # The single bootstrap anchor has no price.
+    economics = SolsEconomicState(True, 3000000000, 0, 0, 1, 900901, 1)
+    state = replace(pool, economics=replace(pool.economics, economics=economics))
+    projected = replace(chain, economic_components={pool.component_id: replace(history, state=state)})
+    public = projected.public_status(123)
+    r = public['solsReserveValue']
+    assert (r['testUsdDeedValueMicros'], r['testUsdTreasuryMicros'], r['testUsdLiabilitiesMicros']) == ('3000000000','0','0')
+    assert (r['circulatingAtomic'], r['reserveAtomic'], r['deedCount']) == ('900900','1',1)
+    assert (r['coinId'], r['block'], r['stateHash']) == tuple(
+        public['componentEvidence'][r['componentId']][k] for k in ('coinId','confirmedHeight','stateHash'))
+    assert r['solsAssetId'] == '0x' + pool.permanent.permanent_rules.sols_tail_hash.hex()
+    assert 'availableMojos' not in r
+    assert replace(chain, economic_components={}).public_status(123)['solsReserveValue'] is None
