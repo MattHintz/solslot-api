@@ -96,7 +96,7 @@ def sender_review_spend(args):
     # its signature. Use the shared context and compare this sender spend to the
     # driver's complete operation before sealing.
     from solslot_puzzles.generation_vault_migration import _transfer_context
-    module, _, destination, *_ = _transfer_context(**args)
+    module, _, destination, *_ = _transfer_context(network="testnet11", **args)
     sender, recipient, deed = args["sender"], args["recipient"], args["deed"]
     return sender.spend(Program.to([sender.coin.name(), sender.inner.get_tree_hash(), sender.coin.amount, b"m",
         [deed.launcher_id, deed.coin.name(), args["timestamp"], b"", module.get_tree_hash(),

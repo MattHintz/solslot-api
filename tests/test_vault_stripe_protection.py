@@ -809,6 +809,7 @@ async def test_private_worker_construction_leaves_legacy_fee_and_queue_closed(
         httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(remote))
     )
     executor = object.__new__(KeyOfSolomonExactExecutor)
+    executor.generation = None  # This readiness probe uses the original Testnet sender.
     executor.url = "https://exact.invalid"
     executor.timeout_seconds = 1
     executor.verify = True
