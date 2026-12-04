@@ -338,7 +338,7 @@ def _set_session_cookie(
 
 def _clear_legacy_session_cookie(response: Response, settings: Settings) -> None:
     legacy_path = "/protocol-api/admin/launch"
-    if settings.launch_cookie_path != legacy_path:
+    if settings.network != "mainnet" and settings.launch_cookie_path != legacy_path:
         response.delete_cookie(
             LAUNCH_COOKIE_NAME,
             path=legacy_path,
@@ -645,6 +645,11 @@ def _claim_selection(settings: Settings) -> dict[str, Any] | None:
 
 
 def _ceremony_chain(record: Mapping[str, Any]) -> int:
+    if record["draft"].get("network") == "mainnet":
+        chain = record["draft"].get("evmChainId")
+        if type(chain) is not int or chain not in (1, 8453):
+            raise GenesisConflict("unsupported production signing chain")
+        return chain
     chain = record["draft"].get("evmChainId", 11155111)
     if type(chain) is not int or chain not in (11155111, 84532, 8453):
         raise GenesisConflict("unsupported ceremony signing chain")
@@ -1787,6 +1792,11 @@ def _public_ceremony(record: Mapping[str, Any], store: GenesisStore) -> dict[str
 async def public_launch_status(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> dict[str, Any]:
+    if settings.network == "mainnet":
+        return {
+            "enabled": settings.launch_control_enabled, "network":"mainnet",
+            "title":"Mainnet Genesis", "notice":"Administrator enrollment only. Customer purchases are closed.",
+        }
     return {
         "enabled": settings.launch_control_enabled,
         "network": "testnet11",
@@ -1809,29 +1819,40 @@ async def claim_owner_link(
     ):
         raise HTTPException(status_code=403, detail="Owner launch link is invalid.")
     try:
-        release = _load_release_evidence(settings)
-        selection = _claim_selection(settings)
-        active = store.claim_or_create_draft(
-            token_hash=_token_hash(body.token),
-            ceremony_id=selection["enrollmentActivation"]["deploymentId"] if selection else "0x" + secrets.token_hex(32),
-            draft={
-                "schemaVersion": 2,
-                "sourceManifestVersion": SOURCE_MANIFEST_VERSION,
-                "network": "testnet11",
-                "evmChainId": 11155111,
-                **(selection or {}),
-                "reviewClass": settings.launch_genesis_review_class,
-                "releaseTag": release["releaseTag"],
-                "releaseEvidenceHash": release["fileSha256"],
-                "sourceShas": release["sourceShas"],
-            },
-        )
-        if selection and (active["ceremony_id"] != selection["enrollmentActivation"]["deploymentId"]
-                or any(active["draft"].get(k) != v for k,v in selection.items())
-                or active["draft"].get("releaseEvidenceHash") != release["fileSha256"]):
-            raise GenesisConflict("existing ceremony differs from protected selected launch")
-        if not selection and _ceremony_chain(active) != 11155111:
-            raise GenesisConflict("selected ceremony cannot resume as a legacy claim")
+        if settings.network == "mainnet":
+            from .mainnet_founder_enrollment import selected_mainnet_founder_release
+            selection, _ = selected_mainnet_founder_release(settings, store)
+            active = store.claim_or_create_draft(
+                token_hash=_token_hash(body.token), ceremony_id=store.generation_id,
+                draft={"schemaVersion":2, "sourceManifestVersion":SOURCE_MANIFEST_VERSION,
+                       **selection},
+            )
+        elif settings.network == "testnet11" and store.network == "testnet11":
+            release = _load_release_evidence(settings)
+            selection = _claim_selection(settings)
+            active = store.claim_or_create_draft(
+                token_hash=_token_hash(body.token),
+                ceremony_id=selection["enrollmentActivation"]["deploymentId"] if selection else "0x" + secrets.token_hex(32),
+                draft={
+                    "schemaVersion": 2,
+                    "sourceManifestVersion": SOURCE_MANIFEST_VERSION,
+                    "network": "testnet11",
+                    "evmChainId": 11155111,
+                    **(selection or {}),
+                    "reviewClass": settings.launch_genesis_review_class,
+                    "releaseTag": release["releaseTag"],
+                    "releaseEvidenceHash": release["fileSha256"],
+                    "sourceShas": release["sourceShas"],
+                },
+            )
+            if selection and (active["ceremony_id"] != selection["enrollmentActivation"]["deploymentId"]
+                    or any(active["draft"].get(k) != v for k,v in selection.items())
+                    or active["draft"].get("releaseEvidenceHash") != release["fileSha256"]):
+                raise GenesisConflict("existing ceremony differs from protected selected launch")
+            if not selection and _ceremony_chain(active) != 11155111:
+                raise GenesisConflict("selected ceremony cannot resume as a legacy claim")
+        else:
+            raise GenesisConflict("Owner claim belongs to another network")
         ceremony_id = str(active["ceremony_id"])
         token = secrets.token_urlsafe(32)
         expires_at = int(time.time()) + settings.genesis_invitation_ttl_seconds
@@ -2056,6 +2077,19 @@ async def launch_workspace(
         response, settings, request.cookies[LAUNCH_COOKIE_NAME], session.expires_at
     )
     record = store.get(session.ceremony_id)
+    if getattr(settings, "mainnet_founder_enrollment_only", False):
+        from .mainnet_founder_enrollment import selected_mainnet_founder_release
+        selection, _ = selected_mainnet_founder_release(settings, store)
+        if session.ceremony_id != store.generation_id or any(record["draft"].get(k) != v for k, v in selection.items()):
+            raise HTTPException(status_code=409, detail="Release changed. Reopen your reviewed mainnet ceremony.")
+        return {
+            "session": {"slot": session.slot, "role": "owner" if session.slot == 1 else "coadmin",
+                        "wallet": session.wallet, "setup": session.setup, "expiresAt": session.expires_at},
+            "launch": _public_ceremony(record, store), "readiness": [],
+            "nextTask": {"title": "Review founder enrollment", "action": "enrollment"},
+            "gates": {}, "voucherRailControls": {}, "actionApprovals": {},
+            "notice": "Mainnet founder enrollment. Each administrator chooses their own wallet. No SGT has been issued.",
+        }
     if settings.deployment_generation_id and settings.generation_preparation_path:
         return {
             'session':{'slot':session.slot,'role':'owner' if session.slot==1 else 'coadmin',

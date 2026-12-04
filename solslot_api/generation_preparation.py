@@ -173,7 +173,7 @@ class GenerationPreparation(PreparationModel):
 
     def custody_inner(self, admin: PreparationAdministrator):
         owner=bytes.fromhex(admin.custody_owner_public_key[2:])
-        return vault_inner(vault_launcher_id=bytes32.from_hexstr(admin.custody.launcher_id),
+        return vault_inner(network=self.network, vault_launcher_id=bytes32.from_hexstr(admin.custody.launcher_id),
             owner_pubkey=owner,auth_type=admin.custody_auth_type,members_merkle_root=one_leaf_merkle_root(owner),
             pool_launcher_id=bytes32.from_hexstr(self.coordinates['pool'].launcher_id),
             zkpassport_bridge_policy_hash=bytes32.from_hexstr(self.bridge_policy_hash))
@@ -221,3 +221,12 @@ class GenerationPreparation(PreparationModel):
                 'identityAuthority':a.identity_authority_launcher,'recipientVault':a.custody.launcher_id,
                 'recipientPuzzle':a.sgt_owner_puzzle_hash,'fundingCoinId':a.custody.funding_coin_id,
                 'amount':a.initial_sgt} for a in self.administrators]}
+
+class MainnetGenerationPreparation(GenerationPreparation):
+    """Offline Mainnet configuration. The hosted preparation and funding routes accept only Testnet11."""
+    network: Literal['mainnet']
+
+
+def detached_preparation(source: GenerationPreparation) -> GenerationPreparation:
+    model = MainnetGenerationPreparation if type(source) is MainnetGenerationPreparation else GenerationPreparation
+    return model.model_validate_json(source.model_dump_json(by_alias=True))

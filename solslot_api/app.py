@@ -294,6 +294,19 @@ async def lifespan(app: FastAPI):
             raise RuntimeError('automatic checkout lifecycle requires isolated testnet11')
     validate_server_hardening_at_startup(settings)
     preflight_challenge_storage(settings)
+    if settings.mainnet_founder_enrollment_only:
+        if not _server_settings.mainnet_founder_enrollment_only:
+            raise RuntimeError("Founder profile changed after the HTTP service was constructed.")
+        from .mainnet_founder_enrollment import selected_mainnet_founder_release
+        validate_admin_config_at_startup(settings)
+        founder_store = get_genesis_store(settings)
+        selected_mainnet_founder_release(settings, founder_store)
+        if any(Path(item).exists() or Path(item).is_symlink() for item in
+               (settings.public_artifact_path, settings.bootstrap_manifest_path)):
+            raise RuntimeError("Enrollment-only startup requires a pre-genesis release.")
+        app.state.settings = settings
+        yield
+        return
     genesis_store = _load_genesis_store_for_runtime(settings)
 
     # POP-CANON-016: fail fast at boot if the admin desk is enabled but
@@ -914,6 +927,9 @@ async def faucet_selection_restricted_handler(
 # production accept exact HTTPS origins from SOLSLOT_CORS_ORIGINS.
 from .generation_admission import GenerationAdmissionMiddleware
 app.add_middleware(GenerationAdmissionMiddleware)
+if _server_settings.mainnet_founder_enrollment_only:
+    from .mainnet_founder_enrollment import FounderRoutes
+    app.add_middleware(FounderRoutes)
 app.add_middleware(
     CORSMiddleware,
     **cors_middleware_options(_server_settings),

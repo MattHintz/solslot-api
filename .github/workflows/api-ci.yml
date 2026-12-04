@@ -15,9 +15,9 @@ concurrency:
 env:
   CI_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
   PROTOCOL_REPOSITORY: MattHintz/solslot-protocol
-  # Exact protocol source for this mainnet founder enrollment candidate.
+  # Exact protocol source for the integrated founder and reserve candidate.
   # Deployment environment pins remain separately governed.
-  PROTOCOL_REF: f2be2ef704acd69f5d53b0ad52751687a2cb2359
+  PROTOCOL_REF: 3cc1fe3ef71b281f34168777cc07bf11e7c546a7
 
 jobs:
   test-plan:

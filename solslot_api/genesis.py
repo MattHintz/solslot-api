@@ -189,8 +189,8 @@ class AbandonRequest(ApiModel):
 
 
 @lru_cache(maxsize=8)
-def _store_for_path(path: str, generation_id: str | None = None, network: str = "testnet11") -> GenesisStore:
-    return GenesisStore(path, generation_id=generation_id, network=network)
+def _store_for_path(path: str, generation_id: str | None = None, network: str = "testnet11", mainnet_enrollment: bool = False) -> GenesisStore:
+    return GenesisStore(path, generation_id=generation_id, network=network, mainnet_enrollment=mainnet_enrollment)
 
 
 def get_genesis_store(
@@ -198,7 +198,7 @@ def get_genesis_store(
 ) -> GenesisStore:
     from .generation_storage import generation_path
     return _store_for_path(generation_path(settings.genesis_db_path, settings.deployment_generation_id),
-                           settings.deployment_generation_id, settings.network)
+                           settings.deployment_generation_id, settings.network, getattr(settings, "mainnet_founder_enrollment_only", False))
 
 
 def _coinset() -> CoinsetClient:

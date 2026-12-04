@@ -36,12 +36,12 @@ from solslot_puzzles.generation_mint import GenerationMint
 from solslot_puzzles.generation_statutes import GenerationStatutes
 from solslot_puzzles.protocol_statutes_v1 import PermanentRules
 from solslot_puzzles.generation_sols_tail import pool_token_tail_hash
-from solslot_puzzles.generation_registry import Component, Registry
+from solslot_puzzles.generation_registry import Registry
 from solslot_puzzles.generation_sgt import TOTAL_SGT, InitialIssuance, build_initial_issuance, ledger_inner
 from solslot_puzzles.generation_transactions import NativeOperation, SingletonTip
 from solslot_puzzles.holdings import quorum
 from .generation_chain_evidence import GenerationChainAnchor
-from .generation_preparation import PreparationModel, GenerationPreparation, commitment
+from .generation_preparation import PreparationModel, GenerationPreparation, commitment, detached_preparation
 from .generation_recipient_evidence import RecipientEvidence, issuance_plan_from_recipients
 
 CORE_FUNDING_NAMES = ('authority', 'registry', 'governance', 'holdings', 'parameters', 'mint', 'sgt')
@@ -97,9 +97,32 @@ class GenerationCoreArtifact(PreparationModel):
 class GenerationLaunchArtifact(GenerationCoreArtifact):
     """Full economic assembly intent, still separate from release approval."""
     price_oracle_public_keys: tuple[str,str,str] = Field(alias='priceOraclePublicKeys')
+    # Older ceremony hashes serialized this field as absent. A new signed
+    # artifact must opt in before genesis can bind alternate inventory modules.
+    primary_payment_profile: Literal['SEPOLIA_CIRCLE_USDC_V1'] | None = Field(
+        default=None, alias='primaryPaymentProfile', exclude_if=lambda value: value is None)
     purpose: Literal['GENERATION_LAUNCH_PREPARATION'] = 'GENERATION_LAUNCH_PREPARATION'
+    default_voting_seconds: Literal[259200] | None = Field(
+        default=None, alias='defaultVotingSeconds', exclude_if=lambda value: value is None
+    )
     custody_policy: Literal['SEGREGATED_COMPANY_REVENUE_V1'] = Field(alias='custodyPolicy')
     company_revenue_puzzle_hash: str = Field(alias='companyRevenuePuzzleHash', pattern=r'^0x[0-9a-f]{64}$')
+
+
+class MainnetGenerationLaunchArtifact(GenerationLaunchArtifact):
+    """Typed offline assembly using a new Mainnet preparation and reviewed 72-hour governance."""
+    network: Literal['mainnet']
+    default_voting_seconds: Literal[259200] = Field(alias='defaultVotingSeconds')
+    primary_payment_profile: Literal['mainnet-cash-base-usdc-v1'] | None = Field(default=None, alias='primaryPaymentProfile', exclude_if=lambda value: value is None)
+    reserve_settlement_asset: str | None = Field(default=None, alias='reserveSettlementAsset', pattern=r'^0x[0-9a-f]{64}$', exclude_if=lambda value: value is None)
+
+    @model_validator(mode='after')
+    def validate_reserve_settlement(self):
+        from . import mainnet_reserve_identity as identity
+        expected = identity.CHIA_CAT if self.primary_payment_profile == identity.PROFILE else None
+        if self.reserve_settlement_asset != expected:
+            raise ValueError('Reserve settlement asset differs from the selected mainnet profile')
+        return self
 
 
 def component_id(generation: bytes32, label: str) -> bytes32:
@@ -125,14 +148,22 @@ class GenerationCoreAssembly:
     preparation_manifest: str
     artifact_hash: str
     complete_assembly: bool = False
+    consent_issued_at: int | None = None
 
     def review(self) -> dict:
+        from solslot_puzzles.sepolia_primary_payment import USDC_TEST_ASSETS
+        from solslot_puzzles.mainnet_primary_payment import MAINNET_STABLECOINS
         root = self.issuance.holdings.root
         parameters = self.anchor.economic_components[0].economic_parameters()
         return {
             'purpose': 'GENERATION_LAUNCH_PREPARATION' if self.complete_assembly else 'GENERATION_CORE_PREPARATION', 'launchComplete': False,
             'assemblyComplete':self.complete_assembly,
-            'generationId': '0x'+self.operation.generation.hex(), 'network': 'testnet11',
+            **({'defaultVotingSeconds': self.anchor.governance.proposal_duration()}
+               if self.anchor.governance.kernel_revision in (2, 3, 4) else {}),
+            'generationId': '0x'+self.operation.generation.hex(), 'network': self.authority.identity_vaults[0].network,
+            **({'reviewOnly': True, 'supportedRelease': False,
+                'custodyModuleHash': '0x'+self.anchor.economic_components[2].permanent.vault_v2_mod_hash.hex()}
+               if self.authority.identity_vaults[0].network == 'mainnet' else {}),
             'preparationManifest': self.preparation_manifest, 'artifactHash': self.artifact_hash,
             'coreCommitment': '0x'+self.core_commitment.hex(),
             'remainingAssembly': ['FINAL_RELEASE_RECOVERY_AND_CONSENT'] if self.complete_assembly else ['POOL_AND_ECONOMIC_BINDINGS', 'FINAL_RELEASE_RECOVERY_AND_CONSENT'],
@@ -146,6 +177,15 @@ class GenerationCoreAssembly:
             'exchangeFees': {'totalBps': parameters.exchange_fee_bps,
                             'protocolBps': parameters.protocol_fee_bps,
                             'sgtRewardsBps': parameters.sgt_rewards_fee_bps},
+            **({'primaryPaymentProfile': {
+                'name':'SEPOLIA_CIRCLE_USDC_V1', 'network':'testnet11', 'decimals':6,
+                'sourceAssets':[{'chainId':chain, 'token':'0x'+asset.hex()[-40:]}
+                                for chain, asset in USDC_TEST_ASSETS.items()]}}
+               if self.anchor.economic_components[1].inventory_version == 5 else {}),
+            **({'primaryPaymentProfile': {'name':'mainnet-cash-base-usdc-v1','network':'mainnet',
+                 'inventoryVersion':6,'poolKernelVersion':10, 'reserveAsset':'0x'+self.anchor.economic_components[2].cash_asset.hex(), 'sourceAssets':[{'chainId':chain,'token':'0x'+asset.hex()[-40:],'decimals':6}
+                    for chain,asset in sorted(MAINNET_STABLECOINS)], 'mintKernel':'0x'+self.anchor.economic_components[1].kernel().get_tree_hash().hex(),
+                 'valuationRequired':True}} if self.anchor.economic_components[1].inventory_version == 6 else {}),
             'custody': self._custody_review(),
             'readAnchor': {
                 'schemaVersion': 1, 'purpose': 'GENERATION_CHAIN_READ_ANCHOR',
@@ -187,8 +227,13 @@ class _CoreGraph:
 
 def _graph(preparation, artifact, evidence, *, trusted_preparation_hash, trusted_artifact_hash, complete=False):
     # Copy maps before constructing any tree or accepting caller-owned objects.
-    prep = GenerationPreparation.model_validate_json(preparation.model_dump_json(by_alias=True))
-    art = (GenerationLaunchArtifact if complete else GenerationCoreArtifact).model_validate_json(artifact.model_dump_json(by_alias=True))
+    prep = detached_preparation(preparation)
+    model = GenerationLaunchArtifact if complete else GenerationCoreArtifact
+    if prep.network == 'mainnet':
+        if not complete or type(artifact) is not MainnetGenerationLaunchArtifact:
+            raise ValueError('Mainnet assembly requires an explicit Mainnet launch artifact')
+        model = MainnetGenerationLaunchArtifact
+    art = model.model_validate_json(artifact.model_dump_json(by_alias=True))
     if (prep.manifest_hash != trusted_preparation_hash or art.artifact_hash != trusted_artifact_hash
             or art.preparation_manifest != prep.manifest_hash or art.generation_id != prep.generation_id):
         raise ValueError('genesis core requires the exact separately reviewed preparation and artifact')
@@ -218,7 +263,7 @@ def _graph(preparation, artifact, evidence, *, trusted_preparation_hash, trusted
                 or b(art.protocol_puzzle_hash) in (backing.inner().get_tree_hash(), revenue.inner().get_tree_hash())):
             raise ValueError('launch requires exact segregated backing/revenue custody and separate primary proceeds')
     authority = build_genesis_admin_authority_v3(
-        parent_coin_id=b(prep.coordinates['authority'].funding_coin_id), network='testnet11',
+        parent_coin_id=b(prep.coordinates['authority'].funding_coin_id), network=prep.network,
         daily_compressed_pubkeys=tuple(bytes.fromhex(v[2:]) for v in art.daily_public_keys),
         recovery_bls_pubkeys=tuple(bytes.fromhex(v[2:]) for v in art.recovery_public_keys),
         source_manifest_hash=b(art.artifact_hash), authority_puzzle_version=4)
@@ -226,23 +271,28 @@ def _graph(preparation, artifact, evidence, *, trusted_preparation_hash, trusted
             or tuple('0x'+i.launcher_id.hex() for i in authority.identity_vaults)
             != tuple(a.identity_authority_launcher for a in prep.administrators)):
         raise ValueError('administrator authority differs from the reserved identities')
+    mainnet_edition = (isinstance(art, MainnetGenerationLaunchArtifact)
+                       and art.primary_payment_profile == 'mainnet-cash-base-usdc-v1')
+    from solslot_puzzles.generation_available_cash import backing
+    asset=b(art.reserve_settlement_asset) if mainnet_edition else None
+    pool_kernel_version = 10 if mainnet_edition else 2
     gov = Governance(plan.bindings(), coordinate('registry'), coordinate('authority'), coordinate('mint'),
-        component_id(plan.generation, 'governance'), load_puzzle('generation_extension_v1.clsp').get_tree_hash())
+        component_id(plan.generation, 'governance'), load_puzzle('generation_extension_v1.clsp').get_tree_hash(),
+        kernel_revision=4 if mainnet_edition else 2 if complete and art.default_voting_seconds is not None else 1)
     params = GenerationStatutes(plan.generation, coordinate('registry'), coordinate('governance'),
         coordinate('parameters'), component_id(plan.generation, 'parameters'), pool_id=coordinate('pool'),
         permanent_rules=PermanentRules(plan.bindings().tail_hash,TOTAL_SGT,pool_token_tail_hash(coordinate('pool')),
-            b(prep.bridge_policy_hash),b(art.treasury_puzzle_hash),plan.generation))
+            b(prep.bridge_policy_hash),backing(plan.generation,coordinate("pool"),asset).get_tree_hash() if mainnet_edition else b(art.treasury_puzzle_hash),plan.generation))
     mint = GenerationMint(plan.generation, coordinate('registry'), coordinate('governance'),
         coordinate('mint'), component_id(plan.generation, 'mint'), coordinate('pool'),
         PrimaryFeeSplitter(plan.bindings(),coordinate('parameters'),revenue).inner().get_tree_hash() if complete else b(art.treasury_puzzle_hash), b(art.protocol_puzzle_hash),
         tuple(bytes.fromhex(v[2:]) for v in art.delivery_validator_public_keys), b(art.delivery_provider_id))
     if complete:
         from solslot_puzzles.generation_primary_inventory import batch_bindings
-        mint = replace(mint, primary_batch_bindings=batch_bindings(generation=plan.generation,
+        mint = replace(mint, inventory_version=6 if mainnet_edition else 5 if art.primary_payment_profile else 4, primary_batch_bindings=batch_bindings(generation=plan.generation,
             pool_id=coordinate('pool'), sgt=plan.bindings(), statutes_id=coordinate('parameters'),
-            treasury=revenue.inner().get_tree_hash(),oracle_pubkeys=tuple(bytes.fromhex(v[2:]) for v in art.price_oracle_public_keys),pool_kernel_version=2))
-    gov_component = Component(gov.component_id, coordinate('governance'),
-        load_puzzle('generation_governance_v1.clsp').get_tree_hash(), gov.module_hash, 1, 1)
+            treasury=revenue.inner().get_tree_hash(),oracle_pubkeys=tuple(bytes.fromhex(v[2:]) for v in art.price_oracle_public_keys),pool_kernel_version=pool_kernel_version))
+    gov_component = gov.component()
     economic=(params,mint)
     if complete:
         from chia.wallet.cat_wallet.cat_utils import CAT_MOD
@@ -251,21 +301,24 @@ def _graph(preparation, artifact, evidence, *, trusted_preparation_hash, trusted
         from solslot_puzzles.generation_registry import singleton_struct
         from solslot_puzzles.generation_sols_reserve import reserve_inner
         from solslot_puzzles.generation_rewards import RewardCustody
+        from solslot_puzzles.generation_vault import vault_module
         from solslot_puzzles.pool_v4_driver import PoolV4Config
         from solslot_puzzles.sols_pool_v4 import SolsPoolStateV4
         from solslot_puzzles.sols_economics_v3 import SolsEconomicState
         pool_component=component_id(plan.generation,'pool')
-        reserve=reserve_inner(generation=plan.generation,registry_id=coordinate('registry'),pool_id=coordinate('pool'),component_id=pool_component,pool_kernel_version=2)
+        reserve=reserve_inner(generation=plan.generation,registry_id=coordinate('registry'),pool_id=coordinate('pool'),component_id=pool_component,pool_kernel_version=pool_kernel_version)
         reward=RewardCustody(plan.bindings(),params.launcher_id,params.permanent_rules.sols_tail_hash)
         permanent=PoolV4Config(coordinate('pool'),load_puzzle('generation_statutes_v1.clsp').get_tree_hash(),
             singleton_struct(params.launcher_id),singleton_struct(coordinate('governance')),params.permanent_rules,
             CAT_MOD.get_tree_hash(),OFFER_MOD_HASH,load_puzzle('p2_vault.clsp').get_tree_hash(),
-            load_puzzle('vault_singleton_inner_generation_v1.clsp').get_tree_hash(),load_puzzle('p2_pool_v2.clsp').get_tree_hash(),
+            vault_module(prep.network).get_tree_hash(),load_puzzle('p2_pool_v2.clsp').get_tree_hash(),
             load_puzzle('singleton_launcher_with_did.clsp').curry(singleton_struct(mint.launcher_id)).get_tree_hash(),
             reserve.get_tree_hash(),reward.inner().get_tree_hash())
         pool=GenerationPool(plan.generation,coordinate('registry'),pool_component,permanent,
             SolsPoolStateV4(Program.to([]).get_tree_hash(),SolsEconomicState(False,0,0,0,0,1,1),1),
-            company_revenue_puzzle_hash=revenue.inner().get_tree_hash())
+            company_revenue_puzzle_hash=revenue.inner().get_tree_hash(), cash_asset=asset,
+            cash_rewards=RewardCustody(plan.bindings(),params.launcher_id,asset).inner().get_tree_hash() if mainnet_edition else None,
+            module_hash=load_puzzle('generation_reserve_sale_policy_v1.clsp').get_tree_hash() if mainnet_edition else None)
         economic=(*economic,pool)
     registry = Registry(plan.generation, coordinate('registry'), coordinate('governance'),
         coordinate('authority'), (gov_component, *(s.component() for s in economic)))
@@ -419,4 +472,4 @@ def _assemble(preparation,artifact,evidence,funding_spends,*,trusted_preparation
     if sum(c.amount for c in bundle.removals()) != sum(c.amount for c in bundle.additions()):
         raise ValueError('genesis core cannot hide an implicit fee or create value')
     return GenerationCoreAssembly(operation, graph.anchor, graph.authority, graph.issuance,
-        graph.commitment, graph.preparation.manifest_hash, graph.artifact.artifact_hash,complete)
+        graph.commitment, graph.preparation.manifest_hash, graph.artifact.artifact_hash,complete,consent_issued_at)

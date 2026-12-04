@@ -8,6 +8,7 @@ from pydantic import Field
 from .admin_auth import AdminClaims, require_admin_jwt
 from .config import Settings, get_settings
 from .generation_consents import ConsentRequest, prepare_consent, sign_consent, prepare_scoped_pause, MintConsentTimeout
+from .generation_collection_schedule import scheduled_governance
 from .generation_execution import Model
 from .generation_storage import GenerationRetentionFull
 from .collection_store import get_collection_store, CollectionStoreError
@@ -70,7 +71,12 @@ async def prepare_collection_valuation(body:ConsentRequest,request:Request,
     if claims.generation_id!=body.generation_id or claims.authority_slot not in (0,body.coadministrator_slot):
         raise HTTPException(403,detail={'code':'VALUATION_ADMINISTRATOR_REQUIRED'})
     record=body.statutes.replacement()
-    if not record.valid_after<=int(time.time())<record.valid_until:
+    now = int(time.time())
+    anchor = getattr(getattr(request.app.state, 'generation_index', None), 'anchor', None)
+    governance = getattr(anchor, 'governance', None)
+    future_record = record.valid_after > now
+    if now >= record.valid_until or (future_record and
+            (record.status != 1 or not scheduled_governance(governance))):
         raise HTTPException(409,detail={'code':'VALUATION_OUTSIDE_REVIEW_WINDOW'})
     return await prepare_review(body,request,settings)
 

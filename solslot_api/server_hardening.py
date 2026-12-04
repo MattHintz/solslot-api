@@ -89,7 +89,9 @@ class ServerHardeningMiddleware:
                 )
                 return
 
-        if self._is_public_challenge_request(scope):
+        if (self._is_public_challenge_request(scope)
+                or (getattr(self.settings, "mainnet_founder_enrollment_only", False)
+                    and scope["method"] == "POST" and scope["path"].startswith("/admin/launch/"))):
             source_ip = self._source_ip(scope)
             try:
                 allowed = self._get_challenge_limiter().allow(source_ip)

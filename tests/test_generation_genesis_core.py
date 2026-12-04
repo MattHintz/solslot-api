@@ -38,8 +38,11 @@ def standard_spend(faucet, coin, conditions):
 
 
 @pytest_asyncio.fixture
-async def core():
-    faucet = Faucet.from_seed_hex('04'*32, 'testnet11')
+async def core(request):
+    from solslot_api.generation_preparation import MainnetGenerationPreparation
+    from solslot_puzzles.eip712_helpers import genesis_challenge_for_network
+    network = getattr(request,'param','testnet11')
+    faucet = Faucet.from_seed_hex('04'*32, network)
     constants = DEFAULT_CONSTANTS.replace(AGG_SIG_ME_ADDITIONAL_DATA=faucet.agg_sig_me_data)
     async with SpendSim.managed(None, defaults=constants) as sim:
         client, acs = SimClient(sim), Program.to(1)
@@ -54,13 +57,17 @@ async def core():
         assert await client.push_tx(SpendBundle(spends, G2Element())) == (MempoolInclusionStatus.SUCCESS, None)
         await sim.farm_block()
         prep, accounts = manifest(); raw = prep.model_dump(mode='json', by_alias=True)
+        if network=='mainnet':
+            raw.update(network='mainnet',generationId=b32(27))
         def reserve(coin):
             return {'fundingCoinId': '0x'+coin.name().hex(),
                     'launcherId': '0x'+Coin(coin.name(), SINGLETON_LAUNCHER_HASH, uint64(1)).name().hex()}
         for i, name in enumerate(sorted(raw['coordinates'])): raw['coordinates'][name] = reserve(parents[i])
         for i, admin in enumerate(raw['administrators']): admin['custody'] = reserve(parents[7+i])
         raw['sgtFundingCoinId'] = '0x'+parents[10].name().hex()
-        bind_identities(raw); bind_custody(raw); prep = GenerationPreparation.model_validate(raw)
+        bind_identities(raw); bind_custody(raw)
+        model = MainnetGenerationPreparation if network == 'mainnet' else GenerationPreparation
+        prep = model.model_validate(raw)
         spends, sigs = [], []
         from chia.wallet.puzzles.singleton_top_layer_v1_1 import launch_conditions_and_coinsol
         for admin in prep.administrators:
@@ -74,7 +81,11 @@ async def core():
             sigs.append(G2Element.from_bytes(faucet.sign_delegated_spend(coin, conditions, purpose='genesis')))
         assert await client.push_tx(SpendBundle(spends, AugSchemeMPL.aggregate(sigs))) == (MempoolInclusionStatus.SUCCESS, None)
         await sim.farm_block()
-        provider = Primary(client)
+        class SimulatedNode(Primary):
+            async def get_network_info_primary(self):
+                return {'network_name':network, 'network_prefix':'xch' if network=='mainnet' else 'txch',
+                        'genesis_challenge':genesis_challenge_for_network(network).hex()}
+        provider = SimulatedNode(client)
         evidence = await verify_recipient_custody(prep, signatures(prep, accounts),
             trusted_preparation_hash=prep.manifest_hash, provider=provider)
         artifact = GenerationCoreArtifact.model_validate(dict(generationId=prep.generation_id,

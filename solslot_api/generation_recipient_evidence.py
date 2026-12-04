@@ -18,7 +18,7 @@ from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint64
 
 from solslot_puzzles.generation_sgt import GenesisIssuancePlan
-from .generation_preparation import GenerationPreparation
+from .generation_preparation import GenerationPreparation, detached_preparation
 from .vault_chain_evidence import read_vault_coin
 
 
@@ -66,13 +66,19 @@ async def _verify_custody(preparation: GenerationPreparation, slots: tuple[int,.
                           *, trusted_preparation_hash: str, provider) -> RecipientEvidence:
     # Detach mutable maps before the first await; a provider/caller cannot
     # change the reviewed destination or source map during evidence reads.
-    frozen=GenerationPreparation.model_validate_json(preparation.model_dump_json(by_alias=True))
+    frozen=detached_preparation(preparation)
     if frozen.manifest_hash!=trusted_preparation_hash:
         raise ValueError('preparation differs from the locally frozen reviewed manifest')
     async with asyncio.timeout(20):
         network=await provider.get_network_info_primary()
-        if network.get('network_name')!='testnet11':
-            raise ValueError('recipient evidence requires the primary Testnet11 node')
+        if network.get('network_name') != frozen.network:
+            raise ValueError('recipient evidence requires the primary node for its preparation network')
+        if frozen.network == 'mainnet':
+            from solslot_puzzles.eip712_helpers import MAINNET_GENESIS_CHALLENGE
+            challenge = network.get('genesis_challenge')
+            if (network.get('network_prefix') != 'xch' or not isinstance(challenge, str)
+                    or challenge.removeprefix('0x').lower() != MAINNET_GENESIS_CHALLENGE.hex()):
+                raise ValueError('recipient evidence differs from the Mainnet genesis challenge')
         receipts, initial_records=[] , []
         for admin in frozen.administrators:
             if admin.slot not in slots:

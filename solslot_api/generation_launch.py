@@ -72,6 +72,38 @@ class LaunchCertificate(PreparationModel):
     def digest(self):return commitment(self.model_dump(mode='json',by_alias=True))
 
 
+class MainnetConfigurationReceipt(LaunchCertificate):
+    """An offline configuration review. The release store continues to require its Testnet certificate."""
+    purpose: Literal['MAINNET_CONFIGURATION_REVIEW_ONLY']
+
+
+def launch_consent_typed_data(review,slot):
+    if type(slot) is not int or slot not in (1,2,3):raise ValueError('invalid launch signer')
+    r=review
+    fields=[('reviewId','bytes32'),('preparationManifest','bytes32'),('artifactHash','bytes32'),
+        ('certificateHash','bytes32'),('assemblyHash','bytes32'),('administratorSlot','uint8'),
+        ('issuedAt','uint64'),('expiresAt','uint64'),('feeCapMojos','uint64')]
+    kind='SolslotGenerationLaunch'
+    domain='Solslot generation launch'
+    if r['network'] == 'mainnet':
+        if r.get('purpose') != 'MAINNET_CONFIGURATION_REVIEW_ONLY':
+            raise ValueError('Mainnet release consent is not enabled')
+        kind='SolslotConfigurationReview'
+        domain='Solslot configuration review'
+        fields.extend([('network','string'),('purpose','string')])
+        if 'reserveSettlementAsset' in r:
+            from . import mainnet_reserve_identity as identity
+            if ((r['reserveSettlementAsset'],r.get('reserveOriginChainId'),r.get('reserveOriginToken')) !=
+                    (identity.CHIA_CAT,identity.ORIGIN_CHAIN,identity.ORIGIN_ERC20)):
+                raise ValueError('Wrong reserve identity in the configuration review')
+            fields.extend([('reserveSettlementAsset','bytes32'),('reserveOriginChainId','uint256'),('reserveOriginToken','address')])
+    elif r['network'] != 'testnet11':
+        raise ValueError('unsupported launch consent network')
+    return {'types':{'EIP712Domain':[{'name':'name','type':'string'},{'name':'version','type':'string'},
+                {'name':'salt','type':'bytes32'}],kind:[{'name':n,'type':t} for n,t in fields]},
+        'primaryType':kind,'domain':{'name':domain,'version':'1','salt':r['generationId']},
+        'message':{n:slot if n=='administratorSlot' else r[n] for n,_ in fields}}
+
 class GenerationLaunchStore:
     MAX_REVIEWS=32
     def __init__(self,path,preparation_store,artifact,certificate,*,trusted_certificate_hash):
@@ -168,15 +200,7 @@ class GenerationLaunchStore:
         if commitment(document)!=r['readAnchorHash']:raise ValueError('saved read anchor changed')
         return document
     def typed_data(self,identity,slot):
-        if type(slot) is not int or slot not in (1,2,3):raise ValueError('invalid launch signer')
-        r=self.status(identity)
-        fields=[('reviewId','bytes32'),('preparationManifest','bytes32'),('artifactHash','bytes32'),
-            ('certificateHash','bytes32'),('assemblyHash','bytes32'),('administratorSlot','uint8'),
-            ('issuedAt','uint64'),('expiresAt','uint64'),('feeCapMojos','uint64')]
-        return {'types':{'EIP712Domain':[{'name':'name','type':'string'},{'name':'version','type':'string'},
-                    {'name':'salt','type':'bytes32'}],'SolslotGenerationLaunch':[{'name':n,'type':t} for n,t in fields]},
-            'primaryType':'SolslotGenerationLaunch','domain':{'name':'Solslot generation launch','version':'1','salt':r['generationId']},
-            'message':{n:slot if n=='administratorSlot' else r[n] for n,_ in fields}}
+        return launch_consent_typed_data(self.status(identity),slot)
     def approve(self,identity,slot,signature,now):
         r=self.status(identity)
         if not r['issuedAt']<=now<r['expiresAt']:raise ValueError('launch consent expired; saved evidence is retained')
@@ -251,6 +275,43 @@ async def assemble_current(store,provider,faucet,issued_at):
         return built,evidence,coins
 
 
+def launch_review_payload(preparation, artifact, certificate, built, now):
+    """Public review of the exact ceremony bindings. This function holds no keys or node connection."""
+    assembly=built.review()
+    if preparation.network != assembly['network'] or preparation.manifest_hash != built.preparation_manifest or artifact.artifact_hash != built.artifact_hash:
+        raise ValueError('configuration review differs from the assembled network and commitments')
+    payload={'generationId':preparation.generation_id,'network':preparation.network,'preparationManifest':preparation.manifest_hash,
+        'artifactHash':artifact.artifact_hash,'certificateHash':certificate.digest,
+        'assemblyHash':'0x'+built.operation.commitment.hex(),'issuedAt':now,'expiresAt':now+86400,
+        'releaseExpiresAt':certificate.expires_at,
+        'feeCapMojos':certificate.maximum_fee_mojos,'sourceCommits':dict(preparation.source_commits),
+        'actionEnvelope':certificate.action_envelope,'releaseManifestHash':certificate.release_manifest_hash,
+        'securityReviewHash':certificate.security_review_hash,'backupReceiptHash':certificate.backup_receipt_hash,
+        'restoreReceiptHash':certificate.restore_receipt_hash,'recipients':preparation.review()['recipients'],
+        'supply':assembly['supply'],'sgtTailHash':assembly['sgtTailHash'],'sgtOutputs':assembly['sgtOutputs'],
+        'exchangeFees':assembly['exchangeFees'],'custody':assembly['custody'],'readAnchorHash':commitment(assembly['readAnchor']),
+        'expectedOutputs':[c.to_json_dict() for c in (*[s.coin for s in built.operation.successors],*built.operation.auxiliary_outputs)]}
+    if preparation.network == 'mainnet':
+        if (type(certificate) is not MainnetConfigurationReceipt or certificate.maximum_fee_mojos != 0
+                or not built.complete_assembly or built.consent_issued_at != now
+                or built.operation.aggregated_signature != G2Element()
+                or not certificate.verified_at <= now < certificate.expires_at):
+            raise ValueError('this Mainnet configuration requires an offline review receipt')
+        payload['purpose']='MAINNET_CONFIGURATION_REVIEW_ONLY'
+        if artifact.primary_payment_profile is not None:
+            from . import mainnet_reserve_identity as identity
+            if (artifact.primary_payment_profile != identity.PROFILE or artifact.reserve_settlement_asset != identity.CHIA_CAT or
+                    assembly.get('primaryPaymentProfile',{}).get('reserveAsset') != identity.CHIA_CAT):
+                raise ValueError('Unsigned assembly differs from the bound reserve identity')
+            payload.update(reserveSettlementAsset=identity.CHIA_CAT,reserveOriginChainId=identity.ORIGIN_CHAIN,
+                           reserveOriginToken=identity.ORIGIN_ERC20)
+        payload['expiresAt']=min(payload['expiresAt'],certificate.expires_at)
+    if (certificate.generation_id != preparation.generation_id or certificate.source_commits != preparation.source_commits
+            or certificate.artifact_hash != artifact.artifact_hash or certificate.preparation_manifest != preparation.manifest_hash):
+        raise ValueError('configuration review receipt differs from the frozen assembly')
+    return payload
+
+
 async def prepare_launch_review(store,journal,provider,faucet,*,clock=time.time):
     if saved_launch(store,journal):return store.latest()
     now=int(clock());store.require_ready(now)
@@ -258,19 +319,8 @@ async def prepare_launch_review(store,journal,provider,faucet,*,clock=time.time)
     if previous and now<previous['expiresAt']:return previous
     built,_,_=await assemble_current(store,provider,faucet,now)
     store.require_ready(int(clock()))
-    assembly=built.review()
-    payload={'generationId':store.preparation.generation_id,'network':'testnet11','preparationManifest':store.preparation.manifest_hash,
-        'artifactHash':store.artifact.artifact_hash,'certificateHash':store.certificate.digest,
-        'assemblyHash':'0x'+built.operation.commitment.hex(),'issuedAt':now,'expiresAt':now+86400,
-        'releaseExpiresAt':store.certificate.expires_at,
-        'feeCapMojos':store.certificate.maximum_fee_mojos,'sourceCommits':dict(store.preparation.source_commits),
-        'actionEnvelope':store.certificate.action_envelope,'releaseManifestHash':store.certificate.release_manifest_hash,
-        'securityReviewHash':store.certificate.security_review_hash,'backupReceiptHash':store.certificate.backup_receipt_hash,
-        'restoreReceiptHash':store.certificate.restore_receipt_hash,'recipients':store.preparation.review()['recipients'],
-        'supply':assembly['supply'],'sgtTailHash':assembly['sgtTailHash'],'sgtOutputs':assembly['sgtOutputs'],
-        'exchangeFees':assembly['exchangeFees'],'custody':assembly['custody'],'readAnchorHash':commitment(assembly['readAnchor']),
-        'expectedOutputs':[c.to_json_dict() for c in (*[s.coin for s in built.operation.successors],*built.operation.auxiliary_outputs)]}
-    return store.save(payload,now,assembly['readAnchor'])
+    payload=launch_review_payload(store.preparation,store.artifact,store.certificate,built,now)
+    return store.save(payload,now,built.review()['readAnchor'])
 
 
 async def prepare_launch_operation(identity,store,journal,provider,faucet,*,clock=time.time):

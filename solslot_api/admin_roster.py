@@ -187,6 +187,12 @@ def current_launch_authority(
     the pre-genesis ceremony, before any publication or bootstrap lock exists.
     """
     record = store.get(ceremony_id)
+    if getattr(settings, "mainnet_founder_enrollment_only", False):
+        from .mainnet_founder_enrollment import selected_mainnet_founder_release
+        selected, _ = selected_mainnet_founder_release(settings, store)
+        if (ceremony_id != store.generation_id or record["state"] not in ("draft", "roster_open")
+                or any(record["draft"].get(k) != v for k, v in selected.items())):
+            raise PublicArtifactError("This signing session belongs to a different founder review.")
     if settings.deployment_generation_id and settings.generation_preparation_path:
         # The new generation has its own frozen roster and fresh sign-in
         # challenges. Historical invitation signatures grant no access here.

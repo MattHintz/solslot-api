@@ -46,7 +46,7 @@ def bind_identities(raw):
 def bind_custody(raw):
     for a in raw['administrators']:
         owner=bytes.fromhex(a['custodyOwnerPublicKey'][2:])
-        inner=vault_inner(vault_launcher_id=bytes32.from_hexstr(a['custody']['launcherId']),
+        inner=vault_inner(network=raw.get('network','testnet11'),vault_launcher_id=bytes32.from_hexstr(a['custody']['launcherId']),
             owner_pubkey=owner,auth_type=a['custodyAuthType'],members_merkle_root=one_leaf_merkle_root(owner),
             pool_launcher_id=bytes32.from_hexstr(raw['coordinates']['pool']['launcherId']),
             zkpassport_bridge_policy_hash=bytes32.from_hexstr(raw['bridgePolicyHash']))

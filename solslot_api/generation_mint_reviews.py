@@ -22,6 +22,7 @@ from solslot_puzzles.generation_mint import GenerationMint, MintRow, TestMintEdi
 from solslot_puzzles.property_metadata import commit_metadata
 from solslot_puzzles.property_registry_driver import canonicalise_property_id
 from .collection_generation_mint import build_sealed_test_mint
+from .generation_collection_schedule import mint_valuation
 from .generation_chain_evidence import resolve_generation_chain, current_evidence_unchanged
 from .generation_mint_checks import checked_mint_chain_cache, primary_mint_coin_records
 from .generation_coin_evidence import read_confirmed_coin
@@ -265,6 +266,7 @@ async def prepare_mint_review(request, *, settings, collections, anchor, provide
             if (dossier.revision != request.revision or snapshot['metadataRoot'] != request.metadata_root
                     or snapshot['previewHash'] != request.preview_hash):
                 raise ValueError('the sealed revision or approved preview changed')
+            mint_valuation(chain, dossier, now=int(clock()), before_vote=True)
             # Selection occurs only here, on an explicit action. Primary reads may
             # not silently fall back to an advisory provider for funding authority.
             stage = 'READING_FUNDING'
@@ -363,7 +365,8 @@ def reviewed_mint_edition(review):
     return edition
 
 
-async def revalidate_mint_review(identity, *, settings, collections, store, chain, provider, publication=True):
+async def revalidate_mint_review(identity, *, settings, collections, store, chain, provider, publication=True,
+                                clock=time.time, voting_seconds=None):
     """Explicit publication preparation rechecks source, authority and holds.
 
     Status reads never call this method. No new parent is selected, reserved,
@@ -383,6 +386,8 @@ async def revalidate_mint_review(identity, *, settings, collections, store, chai
             or history.state.launcher_id != gov.mint_id or history.state.component() not in registry.components):
         raise ValueError('supported mint authority differs from the reviewed source')
     mint = history.state
+    dossier = TestPropertyDossierV1.model_validate(review['canonicalMetadata'])
+    mint_valuation(chain, dossier, now=int(clock()), voting_seconds=voting_seconds, before_vote=publication)
     if review['mintAuthority'] != {'componentId':h(mint.component_id), 'launcherId':h(mint.launcher_id),
             'coinId':h(history.current.coin.name()), 'moduleHash':h(mint.logic_hash()), 'version':mint.version}:
         raise ValueError('reviewed mint authority changed')

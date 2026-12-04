@@ -12,12 +12,12 @@ from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint64
 
 from solslot_puzzles.generation_transactions import NativeOperation, SingletonTip
-from .generation_preparation import GenerationPreparation
+from .generation_preparation import GenerationPreparation, detached_preparation
 
 
 def build_recipient_launch(preparation: GenerationPreparation, slot: int, funding_spend: CoinSpend,
                            *, trusted_preparation_hash: str) -> NativeOperation:
-    frozen=GenerationPreparation.model_validate_json(preparation.model_dump_json(by_alias=True))
+    frozen=detached_preparation(preparation)
     if frozen.manifest_hash!=trusted_preparation_hash:
         raise ValueError('recipient launch requires the exact reviewed preparation')
     if type(slot) is not int or slot not in (1,2,3):
