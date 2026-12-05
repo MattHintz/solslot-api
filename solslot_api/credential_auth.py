@@ -152,12 +152,13 @@ def vault_session_fingerprint(session_id: str) -> str | None:
     return "0x" + hashlib.sha256(json.dumps(session_id, separators=(",", ":")).encode()).hexdigest()
 
 
-def verify_vault_session(
+def read_vault_session_claims(
     settings: Settings,
     request: Request,
     vault_launcher_id: str,
     *, allow_recovery: bool = False,
-) -> VerifiedVaultSession:
+) -> dict[str, Any]:
+    """Verify signed proof and its scope before doing any vault or order lookup."""
     vault = normalize_hex32(vault_launcher_id, "vaultLauncherId")
     token = request.cookies.get(VAULT_SESSION_COOKIE)
     authorization = request.headers.get("authorization", "")
@@ -201,6 +202,18 @@ def verify_vault_session(
     scope = claims.get('scope', 'vault')
     if scope not in ('vault', 'relay_recovery') or (scope == 'relay_recovery' and not allow_recovery):
         raise HTTPException(status_code=403, detail='This session can only check retained relay receipts. Reconnect when writes are available.')
+    return claims
+
+
+def verify_vault_session(
+    settings: Settings,
+    request: Request,
+    vault_launcher_id: str,
+    *, allow_recovery: bool = False,
+) -> VerifiedVaultSession:
+    vault = normalize_hex32(vault_launcher_id, "vaultLauncherId")
+    claims = read_vault_session_claims(settings, request, vault, allow_recovery=allow_recovery)
+    scope = claims.get('scope', 'vault')
     record = require_vault_record(vault)
     expected_owner = (
         record.owner_evm_address.lower()

@@ -347,6 +347,11 @@ async def bank_admission(app, settings, order, *, now, session_expires_at):
 
 
 def journal_for(app):
+    funding = getattr(app.state, 'mainnet_card_funding', None)
+    if funding is not None:
+        from .mainnet_card_reconciliation import journals
+        with journals(app.state.settings, app.state.generation_admission):
+            return funding.cards
     worker = app.state.stripe_delivery_worker
     check(
         worker and getattr(worker.settings, "vault_card_delivery_enabled", False),

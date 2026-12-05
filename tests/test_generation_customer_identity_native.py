@@ -136,6 +136,26 @@ async def test_native_fresh_generation_identity_stamp_preserves_owner_and_reject
         assert proved.bridge_coin_id==bridge.name() and proved.stamp_coin_id==expected.name()
         independent=await resolve_native_identity_vault(bindings=bindings,launcher=tip.launcher_id,provider=Primary())
         assert independent.public()==proved.public()
+        # Read the same simulator ancestry using the production RPC network contract.
+        # A label alone on an unsynced or wrong-chain primary cannot authorize the owner.
+        from solslot_api.mainnet_card_receipts import match_owner
+        from solslot_puzzles.eip712_helpers import MAINNET_GENESIS_CHALLENGE
+        from solslot_puzzles.vault_driver import puzzle_hash_for_p2_vault
+        from fastapi import HTTPException
+        class MainnetRead(Primary):
+            async def get_network_info_primary(self):
+                return {'network_name':'mainnet','network_prefix':'xch','genesis_challenge':'0x'+MAINNET_GENESIS_CHALLENGE.hex()}
+            async def get_blockchain_state_primary(self):
+                return {'blockchain_state':{'sync':{'synced':True,'sync_mode':False}}}
+        with pytest.raises(ValueError,match='different Chia network'):
+            await resolve_native_identity_vault(bindings=bindings,launcher=tip.launcher_id,provider=Primary(),network='mainnet')
+        checked=await resolve_native_identity_vault(bindings=bindings,launcher=tip.launcher_id,provider=MainnetRead(),network='mainnet')
+        generation='0x'+checked.generation.hex()
+        expected_owner=consent.owner
+        assert match_owner({'authType':auth,'sub':expected_owner},'0x'+tip.launcher_id.hex(),checked,generation)==(
+            kind,owner,'0x'+puzzle_hash_for_p2_vault(tip.launcher_id).hex())
+        with pytest.raises(HTTPException,match='controls this vault'):
+            match_owner({'authType':auth,'sub':'wrong-owner'},'0x'+tip.launcher_id.hex(),checked,generation)
         for invalid in ({'bindings':replace(bindings,pool_launcher=bytes32(b'X'*32))},
                 {'bindings':replace(bindings,bridge_policy=bytes32(b'Y'*32))}):
             with pytest.raises(ValueError):await trace_current_customer_vault(**{**trace_args,**invalid})

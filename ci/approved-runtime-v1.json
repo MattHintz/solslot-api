@@ -57,7 +57,7 @@
     "eth-utils": "6.0.0",
     "eth-abi": "6.0.0",
     "fastapi": "0.139.2",
-    "filelock": "4.2.1",
+    "filelock": "4.3.3",
     "frozenlist": "1.8.0",
     "h11": "0.16.0",
     "hexbytes": "2.0.0",
@@ -120,7 +120,7 @@
   "parentRuntime": "AE238",
   "securityPatchVersions": {
     "certifi": "2026.10.19",
-    "filelock": "4.2.1",
+    "filelock": "4.3.3",
     "msgpack": "1.2.3",
     "setuptools": "84.1.0"
   }
