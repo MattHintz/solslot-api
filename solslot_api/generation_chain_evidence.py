@@ -347,8 +347,11 @@ async def _records_unchanged(records,provider):
     return all(results)
 
 
-async def resolve_generation_chain(anchor: GenerationChainAnchor, *, provider) -> GenerationChainEvidence:
-    async with asyncio.timeout(30):
+async def resolve_generation_chain(
+        anchor: GenerationChainAnchor, *, provider, timeout_seconds: int = 30) -> GenerationChainEvidence:
+    if type(timeout_seconds) is not int or not 0 < timeout_seconds <= 85:
+        raise ValueError('Invalid generation chain replay timeout')
+    async with asyncio.timeout(timeout_seconds):
         if (await provider.get_network_info_primary()).get('network_name')!='testnet11':
             raise ValueError('generation reconciliation requires the primary Testnet11 node')
         def registry_project(state,spend):

@@ -39,7 +39,7 @@ class FieldFeeWallet(Faucet):
             raise ValueError('Field worker requires its independent socket')
         key = terms.read_private(settings.vault_card_field_client_key_file, 32)
         return cls(settings.network, bytes.fromhex(settings.vault_card_field_fee_public_key.removeprefix('0x')),
-                   settings.vault_card_field_fee_socket, key)
+                   settings.vault_card_field_fee_socket, key, expected_puzzle=terms.TREASURY)
 
     def _delegated_signature(self, coin, conditions):
         role = self.role_by_id.get(coin.name())
@@ -48,7 +48,9 @@ class FieldFeeWallet(Faucet):
         fee = sum(row.at('rf').as_int() for row in conditions.as_iter() if row.first().as_int() == 52)
         request = {'release': self.release, 'purchase': self.purchase, 'role': role,
                    'fee': fee, 'conditionsHash': conditions.get_tree_hash().hex()}
-        reply = request_signature(self.address, self.client_key, request)
+        from .reference_card_profile import PUZZLE
+        reply = (request_signature(self.address, self.client_key, request, wait=45)
+                 if self.address_hex == PUZZLE else request_signature(self.address, self.client_key, request))
         if set(reply) != {'signature'}:
             raise ValueError('The private fee service declined this operation')
         sig = G2Element.from_bytes(bytes.fromhex(reply['signature']))

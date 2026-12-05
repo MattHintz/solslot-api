@@ -5,7 +5,7 @@ import json
 import re
 
 from chia_rs import Coin
-from solslot_api.vault_card_runtime import CardPrimary, EASTMORELAND_FEE_PUZZLE
+from solslot_api.vault_card_runtime import CardPrimary
 
 ID = re.compile(r"0x[0-9a-f]{64}")
 
@@ -15,16 +15,18 @@ class IsolatedPrimary(CardPrimary):
                  external_advice_limit):
         if not reviewed_digest or not hmac.compare_digest(sha256(grant_bytes).hexdigest(), reviewed_digest):
             raise ValueError("No approved independent funding grant")
+        from . import authorization as terms
+        self.approved_puzzle = terms.TREASURY
         grant = json.loads(grant_bytes)
         if (grant.get("network") != "testnet11" or grant.get("purchase") != purchase or grant.get("release") != release
                 or not ID.fullmatch(purchase) or not ID.fullmatch(release)
-                or grant.get("puzzle") != EASTMORELAND_FEE_PUZZLE or grant.get("stageCap") != fee_limit
+                or grant.get("puzzle") != self.approved_puzzle or grant.get("stageCap") != fee_limit
                 or grant.get("totalCap") != 5 * fee_limit + 2):
             raise ValueError("Independent funding terms changed")
         coins = [Coin.from_json_dict(d) for d in grant["coins"]]
         if len(coins) != 6 or len({c.name() for c in coins}) != 6:
             raise ValueError("Six distinct new fee inputs required")
-        if any("0x"+c.puzzle_hash.hex() != EASTMORELAND_FEE_PUZZLE or c.amount <= fee_limit+2
+        if any("0x"+c.puzzle_hash.hex() != self.approved_puzzle or c.amount <= fee_limit+2
                or c.name() in bank_roots or c.parent_coin_info in bank_roots for c in coins):
             raise ValueError("Funding input overlaps an existing grant or has the wrong terms")
         super().__init__(provider,external_advice_limit=external_advice_limit,
@@ -40,7 +42,7 @@ class IsolatedPrimary(CardPrimary):
         return await self.provider.push_tx_confirmed_in_primary_mempool(raw,**kwargs)
 
     async def get_coin_records_by_puzzle_hash(self, puzzle_hash, *, include_spent):
-        if puzzle_hash != EASTMORELAND_FEE_PUZZLE or include_spent:
+        if puzzle_hash != self.approved_puzzle or include_spent:
             # This private provider's only eligible *funding* read is this exact list.
             # Native-inventory and recovery lookups use their normal primary record methods.
             return []

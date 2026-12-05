@@ -5,6 +5,7 @@ import hashlib,json,os,re,stat
 ROOT=Path('/var/lib/solslot-independent-card-on-demand')
 SCOPE_FILE=ROOT/'scope.json'
 BINDING_FILE=ROOT/'binding.json'
+WALLET_PROFILE_FILE=ROOT/'funding-profile.json'
 READINESS_FILE=Path('/run/solslot-independent-card/on-demand-readiness.json')
 TEMPLATE_SHA='367ab067379b5affcfd2250067bb406a097490ac731650e3a710dea7162d69c5'
 FIXED_SCOPE_SHA='ff6d37b7d031e9427128db1bda692a5e8c13662f6c8ecb3d5acf2e03c91d73d7'
@@ -26,23 +27,35 @@ def scope_reference(s):
  r='0x'+sha(canonical(s))
  if r in RETIRED:raise ValueError('Retired dated order')
  return r
+def funding_profile(scope):
+ # Only the original operator can enroll this order. A missing file preserves the treasury path.
+ try: rec=protected_json(WALLET_PROFILE_FILE)
+ except FileNotFoundError:return TEMPLATE_SHA
+ from .reference_card_profile import TEMPLATE
+ if rec!={'templateSha256':TEMPLATE,'releaseId':scope_reference(scope)}:raise ValueError('Reference Wallet grant is for a different order')
+ return TEMPLATE
 def check(binding):
+ from . import reference_card_profile as ref
  expected={'schema','templateSha256','releaseId','purchaseId','batchHash','scope','fundingSource','originalCoinIds','recoveryExpiresAt','vaultCoinId','ownerPublicKey','reservedCoinIds'}
- if type(binding)!=dict or set(binding)!=expected or binding['schema']!='solslot.on-demand-native-card-binding.v1' or binding['templateSha256']!=TEMPLATE_SHA:raise ValueError('Different order binding')
+ if type(binding)!=dict or set(binding)!=expected:raise ValueError('Different order binding')
+ profiles={'solslot.on-demand-native-card-binding.v1':(TEMPLATE_SHA,FUNDING),ref.SCHEMA:(ref.TEMPLATE,ref.SOURCE)}
+ if profiles.get(binding['schema'])!=(binding['templateSha256'],binding['fundingSource']):raise ValueError('Different order funding profile')
  s=binding['scope']
  if scope_reference(s)!=binding['releaseId'] or any(not h32(binding[k]) or binding[k] in RETIRED for k in ('purchaseId','batchHash')) or binding['purchaseId']==binding['batchHash']:raise ValueError('Missing fresh native purchase')
  if not isinstance(binding['reservedCoinIds'],list) or len(binding['reservedCoinIds'])!=2 or len(set(binding['reservedCoinIds']))!=2 or any(not h32(x) for x in binding['reservedCoinIds']) or set(binding['reservedCoinIds'])&set(binding['originalCoinIds']):raise ValueError('Unexpected native reservation outputs')
  if not h32(binding['vaultCoinId']) or not isinstance(binding['ownerPublicKey'],str) or not re.fullmatch('0x[0-9a-f]{96}',binding['ownerPublicKey']):raise ValueError('Unconfirmed original vault identity')
- if (binding['fundingSource'],binding['originalCoinIds'],binding['recoveryExpiresAt'])!=(FUNDING,s['originalCoinIds'],s['expiresAt']+7200):raise ValueError('Different company source or recovery limit')
+ if (binding['fundingSource'],binding['originalCoinIds'],binding['recoveryExpiresAt'])!=(profiles[binding['schema']][1],s['originalCoinIds'],s['expiresAt']+7200):raise ValueError('Different company source or recovery limit')
  return sha(canonical(binding))
 def from_verified_native(s,order):
  """Caller must use the normal original chain reconstruction. Validate that produced order, never client input."""
  order.check()
  r=scope_reference(s)
  if (order.release_id,order.network,order.mode,order.vault_launcher_id,order.collection_id,list(order.original_coin_ids),list(order.deed_launcher_ids),order.expires_at,order.payment_expires_at,order.amount_minor)!=(r,'testnet11','test',s['vaultLauncherId'],s['collectionId'],s['originalCoinIds'],s['deedLauncherIds'],s['expiresAt'],s['paymentExpiresAt'],606000):raise ValueError('Different verified native batch')
- b=dict(schema='solslot.on-demand-native-card-binding.v1',templateSha256=TEMPLATE_SHA,scope=s,releaseId=r,purchaseId=order.purchase_id,batchHash=order.batch_hash,originalCoinIds=s['originalCoinIds'],fundingSource=FUNDING,vaultCoinId=order.vault_coin_id,ownerPublicKey=order.owner_key,reservedCoinIds=list(order.reserved_coin_ids),recoveryExpiresAt=s['expiresAt']+7200);check(b);return b
+ from . import reference_card_profile as ref
+ digest=funding_profile(s);is_ref=digest==ref.TEMPLATE
+ b=dict(schema=ref.SCHEMA if is_ref else 'solslot.on-demand-native-card-binding.v1',templateSha256=digest,scope=s,releaseId=r,purchaseId=order.purchase_id,batchHash=order.batch_hash,originalCoinIds=s['originalCoinIds'],fundingSource=ref.SOURCE if is_ref else FUNDING,vaultCoinId=order.vault_coin_id,ownerPublicKey=order.owner_key,reservedCoinIds=list(order.reserved_coin_ids),recoveryExpiresAt=s['expiresAt']+7200);check(b);return b
 def protected_json(path):
- if path not in (SCOPE_FILE,BINDING_FILE,READINESS_FILE):raise ValueError('Not an enrolled filepath')
+ if path not in (SCOPE_FILE,BINDING_FILE,READINESS_FILE,WALLET_PROFILE_FILE):raise ValueError('Not an enrolled filepath')
  for p in path.parents:
   m=p.lstat()
   if not stat.S_ISDIR(m.st_mode) or m.st_uid or m.st_mode&0o022:raise ValueError('Unprotected binding')
@@ -54,5 +67,5 @@ def protected_json(path):
   return r
 def load_binding():
  b=protected_json(BINDING_FILE);check(b)
- if protected_json(SCOPE_FILE)!=b['scope']:raise ValueError('Different operator selected scope')
+ if protected_json(SCOPE_FILE)!=b['scope'] or b['templateSha256']!=funding_profile(b['scope']):raise ValueError('Different operator selected scope or funding profile')
  return b

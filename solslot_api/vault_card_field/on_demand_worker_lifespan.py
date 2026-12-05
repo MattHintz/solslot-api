@@ -19,7 +19,9 @@ def validate(s,b):
     require(s.vault_card_checkout_enabled and s.vault_card_delivery_enabled and s.generation_customer_enabled and not s.stripe_settlement_enabled)
     require(s.generation_customer_public_origin==s.vault_card_return_origin=='https://solslot.com' and s.payment_kos_executor_url=='http://127.0.0.1:8794')
     require(not any(getattr(s,k,None) for k in ('chia_primary_client_key_path','chia_primary_client_cert_path','chia_primary_ca_cert_path','zkpassport_validator_mtls_key_path','zkpassport_validator_mtls_cert_path','vault_card_fee_seed_file','faucet_mnemonic','faucet_master_private_key','admin_token')))
-    require(s.vault_card_field_fee_socket and s.vault_card_webhook_key_file and s.stripe_restricted_key_file and s.vault_card_fee_puzzle_hash=='0x985f94630074ea217d92a3bbe39813e9d7a1757405773a345b449b699150d8e0')
+    from . import reference_card_profile as ref
+    required_puzzle=ref.PUZZLE if b['schema']==ref.SCHEMA else '0x985f94630074ea217d92a3bbe39813e9d7a1757405773a345b449b699150d8e0'
+    require(s.vault_card_field_fee_socket and s.vault_card_webhook_key_file and s.stripe_restricted_key_file and s.vault_card_fee_puzzle_hash==required_puzzle)
     require((s.payment_purchase_db_path,s.stripe_delivery_db_path)==(str(JOURNALS/'purchases.sqlite3'),str(JOURNALS/'delivery.sqlite3')))
     m=JOURNALS.lstat();require(stat.S_ISDIR(m.st_mode) and m.st_uid==uid and not m.st_mode&0o022)
     for p in JOURNALS.parents:
