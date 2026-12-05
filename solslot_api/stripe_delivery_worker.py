@@ -1375,10 +1375,39 @@ class StripeDeliveryWorker:
                 f"exact submitted bundle conflicts with its governed index: {exc}"
             ) from exc
 
+    def _check_saved_mainnet_card_outputs(self, operation):
+        """Compare the prepared spend with the original order before dispatch or replay."""
+        if (self.settings.network != "mainnet" or operation.payment_rail != PAYMENT_RAIL_STRIPE
+                or operation.delivery_kind != DELIVERY_SMARTDEED):
+            return
+        from .vault_card_store import VaultCardStore
+        order = VaultCardStore(self.settings.payment_purchase_db_path).get(operation.purchase_id)
+        if order is None:
+            if getattr(self.settings, "mainnet_card_reconciliation_only", False):
+                raise StripeDeliveryManualReview("The original mainnet vault order is missing")
+            return
+        if ((order.generation_id, order.account_id, order.generation_anchor_hash) != (
+                self.settings.deployment_generation_id, self.settings.stripe_account_id,
+                self.settings.generation_chain_anchor_hash)):
+            raise StripeDeliveryManualReview("Saved card order belongs to another deployment")
+        batch, _, terms = self._receipt_terms(operation)
+        if operation.delivery_bundle is None:
+            raise StripeDeliveryManualReview("The original mainnet delivery is missing")
+        try:
+            bundles = [SpendBundle.from_json_dict(operation.delivery_bundle)]
+            if operation.delivery_exact_bundle is not None:
+                bundles.append(_prepared_from_binding(operation.delivery_exact_bundle).bundle)
+            for bundle in bundles:
+                if mainnet_card_outputs(order, batch, terms, operation, bundle) != _operation_output_ids(operation):
+                    raise StripeDeliveryManualReview("Saved delivery outputs differ from the original mainnet order")
+        except (GovernedOutputConflict, ValueError) as exc:
+            raise StripeDeliveryManualReview("Saved mainnet delivery could not be verified") from exc
+
     async def _submit_or_recover_delivery(
         self,
         operation: StripeDeliveryOperation,
     ) -> StripeDeliveryOperation:
+        self._check_saved_mainnet_card_outputs(operation)
         confirmation = await self._delivery_confirmation(operation)
         if confirmation is not None:
             return await self._record_delivery_confirmation(
@@ -1568,6 +1597,7 @@ class StripeDeliveryWorker:
         operation: StripeDeliveryOperation,
         confirmation_height: int | DeliveryFinality,
     ) -> StripeDeliveryOperation:
+        self._check_saved_mainnet_card_outputs(operation)
         if operation.payment_rail == PAYMENT_RAIL_STRIPE:
             if not isinstance(confirmation_height, DeliveryFinality):
                 raise StripeDeliveryError("Stripe delivery lacks a canonical block observation")
@@ -1810,6 +1840,51 @@ def _one_output(
             f"delivery must create exactly one {label}; found {len(matches)}"
         )
     return matches[0]
+
+
+def mainnet_card_outputs(order, batch, terms, operation, bundle):
+    """Derive the individual vault deliveries and proceeds from the original signed order."""
+    from types import SimpleNamespace
+    if (order.network != "mainnet" or order.mode != "live"
+            or not isinstance(batch, PurchaseBatchV1) or batch.network != "mainnet"
+            or batch != purchase_batch_from_json(order.batch) or _hex32(batch.purchase_id) != operation.purchase_id
+            or _hex32(terms.receipt.receipt_hash) != operation.receipt_hash):
+        raise StripeDeliveryManualReview("Mainnet delivery differs from the original purchase")
+    spends = {spend.coin.name(): spend for spend in bundle.coin_spends}
+    if len(spends) != len(bundle.coin_spends):
+        raise StripeDeliveryManualReview("Duplicate input in the mainnet delivery")
+    receipt = spends.get(bytes32.from_hexstr(operation.receipt_coin_id))
+    if (receipt is None or receipt.coin.puzzle_hash != curry_purchase_batch_settlement_receipt(terms).get_tree_hash()
+            or receipt != build_purchase_batch_receipt_spend(receipt_coin=receipt.coin, terms=terms,
+                                                            signer_indices=tuple(operation.signer_indices))):
+        raise StripeDeliveryManualReview("Mainnet delivery receipt or signers changed")
+    evaluated = EvaluatedBundleOutputs(bundle)
+    deeds, contexts = [], []
+    for artifact, original_id, reserved_id in zip(batch.artifacts, order.original_coin_ids,
+                                                   order.reserved_coin_ids, strict=True):
+        spend = spends.get(bytes32.from_hexstr(reserved_id))
+        if (spend is None or spend.coin.parent_coin_info != bytes32.from_hexstr(original_id)
+                or spend.coin.amount != 1 or spend.puzzle_reveal.get_tree_hash() != spend.coin.puzzle_hash):
+            raise StripeDeliveryManualReview("Mainnet reserved deed differs from its purchase")
+        outer, args = Program.from_bytes(bytes(spend.puzzle_reveal)).uncurry()
+        parts = tuple(args.as_iter())
+        if outer != SINGLETON_MOD or len(parts) != 2:
+            raise StripeDeliveryManualReview("Mainnet reserved deed is not the expected singleton")
+        struct = parts[0]
+        if (struct.first().as_atom() != SINGLETON_MOD.get_tree_hash()
+                or struct.rest().first().as_atom() != artifact.deed_launcher_id):
+            raise StripeDeliveryManualReview("Mainnet reserved deed launcher changed")
+        destination = SINGLETON_MOD.curry(struct, puzzle_for_p2_vault(batch.vault_launcher_id)).get_tree_hash()
+        coin = evaluated.find_exact_descendant(ancestor_coin_id=spend.coin.name(), puzzle_hash=destination,
+                                              amount=1, label="mainnet vault deed")
+        if coin.name() in spends:
+            raise StripeDeliveryManualReview("Mainnet vault deed output is consumed in the delivery")
+        deeds.append(_hex32(coin.name()))
+        contexts.append(SimpleNamespace(purchase=artifact, deed_coin=spend.coin,
+                        terms=SimpleNamespace(protocol_puzhash=bytes32.from_hexstr(order.primary_proceeds_puzzle_hash))))
+    payouts = _batch_settlement_outputs(receipt.coin, tuple(contexts), bundle, evaluated,
+                                        result_puzzle_hash=terms.receipt.result_authorization_puzzle_hash)
+    return tuple(deeds), tuple(_hex32(c.name()) for c in payouts)
 
 
 def _batch_settlement_outputs(
