@@ -33,12 +33,13 @@ class CustomerLaunchBindings:
     bridge_policy: bytes32
     vault_module: bytes32
 
-    def validate(self):
+    def validate(self,network="testnet11"):
         fields = (self.generation, self.preparation_manifest, self.pool_launcher,
                   self.bridge_policy, self.vault_module)
         if any(not isinstance(v, bytes32) or v == bytes32.zeros for v in fields):
             raise ValueError('fresh customer launch requires exact nonzero generation bindings')
-        if self.vault_module != load_puzzle('vault_singleton_inner_generation_v1.clsp').get_tree_hash():
+        from solslot_puzzles.generation_vault import vault_module
+        if self.vault_module != vault_module(network).get_tree_hash():
             raise ValueError('customer launch requires the reviewed generation custody module')
         return self
 

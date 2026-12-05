@@ -154,7 +154,7 @@ async def test_post_genesis_http_service_reconciles_paid_order_and_denies_every_
             from types import SimpleNamespace
             launcher=bytes32.from_hexstr(o.vault_launcher_id)
             key=bytes.fromhex(o.owner_key[2:])
-            inner=vault_inner(vault_launcher_id=launcher,owner_pubkey=key,auth_type=o.owner_auth_type,
+            inner=vault_inner(network="mainnet",vault_launcher_id=launcher,owner_pubkey=key,auth_type=o.owner_auth_type,
                 members_merkle_root=one_leaf_merkle_root(key),pool_launcher_id=digest('pool'),
                 identity_attest_root=digest('credential'),zkpassport_bridge_policy_hash=digest('bridge'))
             # This order fixture has no on-chain vault. The real owner lineage reader
@@ -180,6 +180,10 @@ async def test_post_genesis_http_service_reconciles_paid_order_and_denies_every_
             with pytest.raises(GenerationStorageError):connect_generation_sqlite(s.payment_purchase_db_path)
             http.app.state.generation_admission.snapshot=None
             assert (await api.post("/stripe/vault-card/webhook",content=body)).status_code==503
+
+    from .mainnet_card_intake_rehearsal import buyer_intake_after_genesis
+    await buyer_intake_after_genesis(s,c.provider,o,tip,user,monkeypatch,tmp_path)
+
 
 def test_hosted_return_is_scoped_to_network_and_original_receipt(env):
     from urllib.parse import parse_qs,urlsplit

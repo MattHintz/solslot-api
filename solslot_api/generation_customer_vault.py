@@ -56,13 +56,13 @@ class CurrentCustomerVault:
 
 async def trace_current_customer_vault(*,bindings,launcher,owner_pubkey,auth_type,initial_coin,provider,network="testnet11"):
     """Internal primitive: caller first proves this registration's creation."""
-    bindings.validate()
+    bindings.validate(network)
     from .native_admin_identity import check_primary_network
     await check_primary_network(provider,network)
     if not isinstance(launcher,bytes32) or initial_coin.parent_coin_info!=launcher:
         raise ValueError('CURRENT_CUSTOMER_VAULT_ORIGIN_CHANGED')
     def inner(root):
-        return vault_inner(vault_launcher_id=launcher,owner_pubkey=owner_pubkey,
+        return vault_inner(network=network,vault_launcher_id=launcher,owner_pubkey=owner_pubkey,
             auth_type=auth_type,members_merkle_root=one_leaf_merkle_root(owner_pubkey),
             pool_launcher_id=bindings.pool_launcher,identity_attest_root=root,
             zkpassport_bridge_policy_hash=bindings.bridge_policy)
@@ -146,7 +146,7 @@ async def resolve_native_identity_vault(*,bindings,launcher,provider,network="te
     signed current registration; this is not a historical-vault import path.
     """
     from chia.wallet.puzzles.singleton_top_layer_v1_1 import SINGLETON_LAUNCHER_HASH
-    bindings.validate()
+    bindings.validate(network)
     if not isinstance(launcher,bytes32) or launcher==bytes32.zeros:
         raise ValueError('CURRENT_ID_NATIVE_VAULT_LAUNCHER_INVALID')
     async def read(value):
@@ -174,7 +174,7 @@ async def resolve_native_identity_vault(*,bindings,launcher,provider,network="te
         if module.get_tree_hash()!=bindings.vault_module or len(fields)!=9:
             raise ValueError('CURRENT_ID_NATIVE_VAULT_MODULE_CHANGED')
         owner,auth=fields[1].as_atom(),fields[2].as_int()
-        expected=vault_inner(vault_launcher_id=launcher,owner_pubkey=owner,auth_type=auth,
+        expected=vault_inner(network=network,vault_launcher_id=launcher,owner_pubkey=owner,auth_type=auth,
             members_merkle_root=one_leaf_merkle_root(owner),pool_launcher_id=bindings.pool_launcher,
             zkpassport_bridge_policy_hash=bindings.bridge_policy)
         if bytes(revealed.puzzle_reveal)!=bytes(puzzle_for_singleton(launcher,expected)):

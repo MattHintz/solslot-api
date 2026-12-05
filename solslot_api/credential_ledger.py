@@ -56,7 +56,7 @@ class OwnerChallenge:
 class CredentialLedger:
     """SQLite-backed V2 credential state machine and replay ledger."""
 
-    def __init__(self, path: str | Path, timeout: float = 10.0, *, generation_id: str | None = None, network: str = "testnet11") -> None:
+    def __init__(self, path: str | Path, timeout: float = 10.0, *, generation_id: str | None = None, network: str = "testnet11", mainnet_buyer_sessions: bool = False) -> None:
         self.path = str(path) if path == ":memory:" else str(Path(path))
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
@@ -71,7 +71,13 @@ class CredentialLedger:
         self._lock = threading.RLock()
         try:
             from .generation_storage import bind_generation
-            bind_generation(self._conn, generation_id, network)
+            if mainnet_buyer_sessions:
+                # connect_generation_sqlite must already have verified this file and the current launch.
+                from .generation_storage import _payment_role
+                authority=_payment_role.get()
+                if not authority or authority[0].get(self.path)!='buyer-session':
+                    raise ValueError('A dedicated mainnet buyer-session journal is required')
+            bind_generation(self._conn, generation_id, network,payment_role='buyer-session' if mainnet_buyer_sessions else None)
             self._configure()
             self._migrate()
             self._prepare_owner_challenge_retention()

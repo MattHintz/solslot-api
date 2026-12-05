@@ -59,7 +59,7 @@ class ReceiptCustody:
             return current
 
 
-def match_owner(claims,vault,tip,generation):
+def confirmed_owner(vault,tip,generation):
     if not (tip.network=='mainnet' and tip.identity_verified and tip.launcher==bytes32.from_hexstr(vault)
             and '0x'+tip.generation.hex()==generation):
         raise ValueError('Missing current production vault lineage')
@@ -72,9 +72,27 @@ def match_owner(claims,vault,tip,generation):
         identity,kind=address_from_compressed_pubkey('0x'+public_key.hex()).lower(),'evm'
     else:
         raise ValueError('Unsupported confirmed vault owner')
+    from solslot_puzzles.generation_vault import vault_module
+    if tip.inner.uncurry()[0].get_tree_hash()!=vault_module('mainnet').get_tree_hash():
+        raise ValueError('Unexpected mainnet owner signature domain')
+    return auth,public_key,identity,kind
+
+
+def match_owner(claims,vault,tip,generation):
+    auth,public_key,identity,kind=confirmed_owner(vault,tip,generation)
     if claims['authType']!=kind or claims['sub'].lower()!=identity:
         raise HTTPException(403,'The wallet no longer controls this vault.')
     return auth,public_key,'0x'+puzzle_hash_for_p2_vault(tip.launcher).hex()
+
+
+def full_session(settings,request,vault):
+    claims=read_vault_session_claims(settings,request,vault)
+    # A credential issued without a lifetime or explicit full-vault scope cannot authorize a receipt.
+    if (not isinstance(claims.get('sub'),str) or not isinstance(claims.get('jti'),str) or not claims['jti'] or claims.get('scope')!='vault'
+            or type(claims.get('iat')) is not int or type(claims.get('exp')) is not int
+            or not 0 < claims['exp']-claims['iat'] <= settings.vault_session_ttl_seconds):
+        raise HTTPException(403,'A current full vault-owner session is required.')
+    return claims
 
 
 async def saved_receipt(request,settings,vault,collection):
@@ -82,16 +100,14 @@ async def saved_receipt(request,settings,vault,collection):
         params=request.query_params
         if list(params.keys())!=['purchase'] or len(params.getlist('purchase'))!=1 or not re.fullmatch(HASH,params['purchase']):
             raise HTTPException(400,'A single original purchase reference is required.')
-        claims=read_vault_session_claims(settings,request,vault)
-        # A credential issued without a lifetime or explicit full-vault scope cannot authorize a receipt.
-        if (not isinstance(claims.get('sub'),str) or not isinstance(claims.get('jti'),str) or not claims['jti'] or claims.get('scope')!='vault'
-                or type(claims.get('iat')) is not int or type(claims.get('exp')) is not int
-                or not 0 < claims['exp']-claims['iat'] <= settings.vault_session_ttl_seconds):
-            raise HTTPException(403,'A current full vault-owner session is required.')
+        claims=full_session(settings,request,vault)
         state=request.app.state
         tip=await state.mainnet_receipt_custody.current(bytes32.from_hexstr(vault))
         auth,key,destination=match_owner(claims,vault,tip,settings.deployment_generation_id)
         with state.generation_admission.request_context():
+            # A network ancestry read can outlive a session near its expiry.
+            if full_session(settings,request,vault)['jti']!=claims['jti']:
+                raise HTTPException(401,'Sign in again to check this receipt.')
             result=historical_for_owner(request,settings,vault,collection,params['purchase'],auth,key)
         if result.get('destinationPuzzleHash')!=destination:
             raise ValueError('Order delivery puzzle differs from the verified owner vault')
