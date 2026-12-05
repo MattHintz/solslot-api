@@ -59,7 +59,15 @@ async def sign_reservation(settings,ledger,provider,body,*,clock=time.time):
     index=settings.signer_index
     if index not in indices or not native.scope.validFrom<=int(clock())<card_intake_deadline(native.scope.expiresAt, getattr(native.scope, 'paymentExpiresAt', None)):
         raise ValueError('Signer or reservation window unavailable')
-    evidence=await native.from_primary(load_generation_read_anchor(settings),provider)
+    if settings.network == 'mainnet':
+        from .mainnet_card_validator import MainnetCardValidator, validator_mint
+        if type(settings) is not MainnetCardValidator:
+            raise ValueError("Mainnet reservation requires its dedicated validator")
+        anchor = load_generation_read_anchor(settings,include_mainnet=True)
+        evidence = await native.from_primary(anchor,provider)
+        validator_mint(settings,evidence.order,anchor)
+    else:
+        evidence=await native.from_primary(load_generation_read_anchor(settings),provider)
     if evidence.inventory.evidence.registry.state.pause_mask & 8:
         raise ValueError('Current generation purchases paused')
     if request_for(evidence.order)!=body or await native.stage(evidence,provider)!=('AVAILABLE',None):
@@ -142,7 +150,12 @@ async def submit_reservation(app,order,purchases,saved):
         if (not 0 <= prepared.fee_mojos <= order.maximum_fee_per_stage_mojos or prepared.backing_mojos!=0
                 or not prepared.fee_coin_id or int(time.time())>=card_intake_deadline(order.expires_at, order.payment_expires_at)):
             raise ValueError('Original reservation fee, backing or deadline differs')
-    result=await submitter.submit(saved.inventory_bundle,before_push=check)
+    async def verify(prepared):
+        check(prepared)
+        if order.network == 'mainnet':
+            from .mainnet_card_worker import verify_reservation_bundle
+            await verify_reservation_bundle(app.state.stripe_delivery_worker,order,purchases,saved,prepared)
+    result=await submitter.submit(saved.inventory_bundle,before_push=verify)
     return purchases.record_inventory_submitted(order.purchase_id,bundle_id=result['spendBundleId'],
                                                 mempool_observed_at=result['mempoolObservedAt'])
 
@@ -150,8 +163,13 @@ async def submit_reservation(app,order,purchases,saved):
 async def reserve(request,settings,native,evidence,purchases,stage):
     o=evidence.order
     native.check_profile()
-    if (not settings.vault_card_checkout_enabled or settings.alpha_writes_enabled
-            or not settings.generation_customer_enabled or evidence.inventory.evidence.registry.state.pause_mask & 8
+    if o.network == 'mainnet':
+        from .mainnet_card_worker import validate_reservation
+        validate_reservation(request.app.state.stripe_delivery_worker,settings,o,native,purchases)
+        admitted = True
+    else:
+        admitted = settings.vault_card_checkout_enabled and settings.generation_customer_enabled
+    if (not admitted or settings.alpha_writes_enabled or evidence.inventory.evidence.registry.state.pause_mask & 8
             or o.release_id!=native.release_id or o.generation_anchor_hash!=settings.generation_chain_anchor_hash):
         raise ValueError('Current generation card purchase is closed')
     sponsor=card_submitter(request.app,o)
