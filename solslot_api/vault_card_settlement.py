@@ -319,6 +319,14 @@ def current_card_artifact(settings, order):
     from .generation_index import load_generation_read_anchor
     from .generation_preparation import read_generation_preparation
 
+    if settings.network == "mainnet":
+        from .mainnet_card_reservation import original_card
+        _, mint, prep = original_card(settings, order)
+        return dict(network="mainnet", artifactHash=order.generation_anchor_hash, sourceShas=prep.source_commits,
+                    launcherIds={}, validatorSet={"pubkeys": ["0x" + key.hex() for key in mint.validator_pubkeys],
+                                                 "threshold": 2},
+                    puzzleHashes={"protocolTreasuryPuzzleHash": "0x" + mint.treasury_puzzle_hash.hex(),
+                                  "primaryProceedsPuzzleHash": "0x" + mint.protocol_puzzle_hash.hex()})
     anchor = load_generation_read_anchor(settings)
     prep = read_generation_preparation(settings)
     check(
