@@ -173,7 +173,8 @@ class VaultCardEvidence:
 
 def verified_read_anchor(settings, expected):
     """Compare the canonical on-chain puzzles and use the independently verified file."""
-    selected = load_generation_read_anchor(settings)
+    selected = (load_generation_read_anchor(settings, include_mainnet=True)
+                if settings.network == "mainnet" else load_generation_read_anchor(settings))
     if selected is expected:
         return selected
 
@@ -230,15 +231,21 @@ class VaultCardNative:
     async def from_primary(self,anchor,provider,snapshot=None):
         self.check_profile()
         s=self.scope
-        anchor = verified_read_anchor(self.settings, anchor)
-        if (await provider.get_network_info_primary()).get('network_name')!=s.network:
+        mainnet = s.network == 'mainnet'
+        if mainnet:
+            from .native_admin_identity import check_primary_network
+            await check_primary_network(provider, 'mainnet')
+        elif (await provider.get_network_info_primary()).get('network_name') != s.network:
             raise ValueError('Primary node network differs')
+        anchor = verified_read_anchor(self.settings, anchor)
         b=bytes32.from_hexstr
         inventory=await resolve_current_primary_inventory(settings=self.settings,anchor=anchor,provider=provider,
             collection=b(s.collectionId),edition_hash=b(s.editionId),metadata_root=b(s.metadataRoot),
-            deed_launchers=tuple(b(launcher) for launcher in s.deedLauncherIds), checkout_release=self.release_id)
-        bindings=customer_bindings_from_evidence(read_generation_preparation(self.settings),anchor,inventory.evidence)
-        vault=await resolve_native_identity_vault(bindings=bindings,launcher=b(s.vaultLauncherId),provider=provider)
+            deed_launchers=tuple(b(launcher) for launcher in s.deedLauncherIds), checkout_release=self.release_id, network=s.network)
+        preparation = (read_generation_preparation(self.settings, include_mainnet=True) if mainnet
+                       else read_generation_preparation(self.settings))
+        bindings=customer_bindings_from_evidence(preparation,anchor,inventory.evidence)
+        vault=await resolve_native_identity_vault(bindings=bindings,launcher=b(s.vaultLauncherId),provider=provider,network=s.network)
         _,values=vault.inner.uncurry()
         _,owner_key,kind,*_=values.as_iter()
         owner_key,kind=h(owner_key.as_atom()),kind.as_int()
