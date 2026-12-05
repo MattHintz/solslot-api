@@ -14,6 +14,7 @@ from chia_rs.sized_bytes import bytes32
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
+from .project_progress import ProgressFeed
 from .admin_auth import AdminClaims, require_admin_jwt
 from .test_collection_metadata import TestPropertyDraftV1
 from solslot_puzzles.property_metadata import commit_metadata
@@ -1095,3 +1096,30 @@ __all__ = [
     "require_collection_minting",
     "router",
 ]
+
+
+# Progress posts have their own revision so editorial changes cannot alter offering metadata.
+
+
+@router.get("/admin/collections/{collection_id}/progress",
+            dependencies=[Depends(require_admin_jwt), Depends(require_collection_metadata)])
+def admin_project_progress(collection_id: str,
+                           store: Annotated[CollectionStore, Depends(get_collection_store)]):
+    return _store_call(lambda: store.project_progress(collection_id))
+
+
+@router.put("/admin/collections/{collection_id}/progress",
+            dependencies=[Depends(require_collection_metadata)])
+def save_project_progress(collection_id: str, body: ProgressFeed,
+                          claims: Annotated[AdminClaims, Depends(require_admin_jwt)],
+                          store: Annotated[CollectionStore, Depends(get_collection_store)]):
+    return _store_call(lambda: store.save_project_progress(
+        collection_id, body.model_dump(mode="json"), claims.sub))
+
+
+@router.get("/public/project-progress/{identifier}",
+            dependencies=[Depends(require_collection_metadata)])
+def public_project_progress(identifier: str, response: Response,
+                            store: Annotated[CollectionStore, Depends(get_collection_store)]):
+    response.headers["Cache-Control"] = "no-store"
+    return _store_call(lambda: store.project_progress(identifier, public=True))
