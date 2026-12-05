@@ -17,7 +17,7 @@ from .vault_card_window import card_intake_deadline
 PATH=re.compile(rf'/customer/purchases/({HASH})/card/({HASH})/request')
 
 
-async def click(request,s):
+async def click(request,s,*,intent="prepare"):
     if request.query_params:
         raise HTTPException(400,'A card request does not accept query parameters.')
     if request.method=='GET':
@@ -36,7 +36,7 @@ async def click(request,s):
         result=CardClick.model_validate_json(bytes(raw))
     except ValueError as exc:
         raise HTTPException(400,'An exact purchase and basket are required.') from exc
-    if result.intent!='prepare':
+    if result.intent!=intent:
         raise HTTPException(409,'Payment is closed until delivery is reserved and funded.')
     return result
 

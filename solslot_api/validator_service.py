@@ -1827,7 +1827,7 @@ def verify_stripe_settlement_claim(
     raw_pubkeys = validator_set.get("pubkeys")
     fee_destination=str(puzzle_hashes.get("protocolTreasuryPuzzleHash","")).lower()
     proceeds=(current.evidence.order.primary_proceeds_puzzle_hash if current is not None else fee_destination)
-    if (validator_set.get("threshold") != 2 or raw_pubkeys != settings.roster_pubkeys
+    if (validator_set.get("threshold") != 2 or raw_pubkeys != list(settings.roster_pubkeys)
         or claim.protocol_puzzle_hash!=proceeds or purchase.protocol_treasury_puzzle_hash!=bytes32.from_hexstr(fee_destination)):
         raise ValidatorEvidenceError(
             "Stripe delivery differs from the signed treasury or validator roster"

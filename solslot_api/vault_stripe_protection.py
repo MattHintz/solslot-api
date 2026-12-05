@@ -124,13 +124,17 @@ async def unspent(worker, coin):
 
 
 async def reservations(worker, order, now):
-    # The native timeout and current-generation identity implementations support Testnet11 today.
     check(
-        order.network == worker.settings.network == "testnet11"
+        order.network == worker.settings.network and order.network in ("testnet11", "mainnet")
         and order.generation_id == worker.settings.deployment_generation_id,
         "Current deployment has no approved two-deed recovery for this network",
     )
     store = records(worker)
+    if order.network == "mainnet":
+        from .mainnet_card_reservation import verify_order
+        from .native_admin_identity import check_primary_network
+        await check_primary_network(worker.provider, "mainnet")
+        verify_order(worker, order, store)
     stored = store.get(order.purchase_id)
     items = timeout_items(store, order.purchase_id)
     check(
@@ -199,7 +203,9 @@ def reservation_fee(worker, order, scope):
         "Reservation exceeds the order release or exact original funding",
     )
     if order.network == "mainnet":
+        from .mainnet_card_reservation import exact_outputs
         require_mainnet_card_bundle_cost(funded, stored.inventory_confirmation_height)
+        exact_outputs(funded, fees[0], fee, original.additions())
     cap = min(scope.maximumFeePerStageMojos, worker.submitter.policy.maximum_mojos)
     check(
         cap > 0 and fee + (2 + len(order.reserved_coin_ids)) * cap <= scope.maximumTotalFeeMojos,
@@ -749,6 +755,11 @@ async def _return_inventory(app, settings, order, payment_id, *, now, unpaid, ve
         row["state"] in (initial, returning, "RETURNED"), "Card recovery state differs"
     )
     primary = worker.provider.primary
+    if order.network == "mainnet":
+        from .mainnet_card_reservation import verify_order
+        from .native_admin_identity import check_primary_network
+        await check_primary_network(worker.provider, "mainnet")
+        verify_order(worker, order, records(worker))
     peak = await release_peak(primary, order.network)
     if await canonical_time(primary, peak) < order.expires_at:
         return False
@@ -806,7 +817,7 @@ async def _return_inventory(app, settings, order, payment_id, *, now, unpaid, ve
         release_binding=binding,
         authorize=authorize,
     )
-    if result["state"] != "RELEASED" or outcomes != ["CONFIRMED", "CONFIRMED"]:
+    if result["state"] != "RELEASED" or not outcomes or any(status != "CONFIRMED" for status in outcomes):
         return False
     evidence = result["releaseEvidence"]
     check(
