@@ -27,7 +27,7 @@ def journal_roles(s):
              str(orders.with_name('funding.sqlite3')): 'fee-allocation'}
     if any(Path(p).resolve() != Path(p) for p in roles):
         raise ValueError('Payment journal paths cannot use symlinks or traverse parents')
-    return roles
+    return {str(orders):'orders'} if s.mainnet_card_buyer_intake_only else roles
 
 
 def validate_profile(s):
@@ -39,8 +39,7 @@ def validate_profile(s):
             or not s.chia_primary_url or not s.chia_primary_url.startswith('https://')
             or not all(v and Path(v).is_absolute() for v in (
                 s.chia_primary_ca_cert_path,s.chia_primary_client_cert_path,s.chia_primary_client_key_path,
-                s.generation_chain_anchor_path,s.generation_preparation_path,s.vault_card_webhook_key_file,
-                s.stripe_restricted_key_file,s.payment_purchase_db_path,s.stripe_delivery_db_path))
+                s.generation_chain_anchor_path,s.generation_preparation_path,s.payment_purchase_db_path,s.stripe_delivery_db_path))
             or s.allowed_origins() or not s.security_headers_enabled or not s.hsts_enabled
             or s.zkpassport_validator_threshold != 2 or len(s.admin_jwt_secret or '') < 32
             or s.vault_card_fee_seed_file or s.faucet_seed_hex or s.faucet_mnemonic or s.faucet_master_sk_hex
@@ -52,8 +51,17 @@ def validate_profile(s):
     if any(k.endswith('_enabled') and getattr(s,k) for k in type(s).model_fields
            if k not in {'security_headers_enabled','hsts_enabled','admin_operation_approvals_enabled','protocol_fee_native_admission_enabled','mainnet_card_owner_receipts_enabled'}):
         raise ValueError('Card reconciliation cannot enable customer checkout or another capability')
-    MainnetCardReaderProfile(s.stripe_account_id,s.deployment_generation_id,
-                             s.generation_chain_anchor_hash,Path(s.stripe_restricted_key_file))
+    if s.mainnet_card_buyer_intake_only:
+        from .mainnet_card_validator_reader import _pinned_hash
+        if (not s.mainnet_card_owner_receipts_enabled or s.generation_customer_public_origin!='https://solslot.com'
+                or s.vault_card_webhook_key_file or s.stripe_restricted_key_file or not _pinned_hash(s.vault_card_release_sha256)
+                or not s.vault_card_release_file or not Path(s.vault_card_release_file).is_absolute()):
+            raise ValueError('Buyer intent service requires a pinned scope and no Stripe credentials')
+    else:
+        if not all(k and Path(k).is_absolute() for k in (s.vault_card_webhook_key_file,s.stripe_restricted_key_file)):
+            raise ValueError('Private Stripe credential paths required')
+        MainnetCardReaderProfile(s.stripe_account_id,s.deployment_generation_id,
+                                 s.generation_chain_anchor_hash,Path(s.stripe_restricted_key_file))
     journal_roles(s)
 
 
@@ -81,17 +89,23 @@ class PaidCardRoutes:
         from .mainnet_card_receipts import PATH, PRIVATE, saved_receipt
         from starlette.requests import Request
         state=scope['app'].state
-        read=(scope['method']=='GET' and state.settings.mainnet_card_owner_receipts_enabled and PATH.fullmatch(scope['path']))
-        if not read and (scope['method'],scope['path']) != ('POST','/stripe/vault-card/webhook'):
+        from .mainnet_card_buyer_request import PATH as BUYER, buyer_request
+        intake=state.settings.mainnet_card_buyer_intake_only
+        match=intake and scope['method'] in ('GET','POST') and BUYER.fullmatch(scope['path'])
+        read=(not intake and scope['method']=='GET' and state.settings.mainnet_card_owner_receipts_enabled and PATH.fullmatch(scope['path']))
+        if not read and not match and (intake or (scope['method'],scope['path']) != ('POST','/stripe/vault-card/webhook')):
             return await JSONResponse({'detail':'Unavailable on this payment service.'},status_code=404)(scope,receive,send)
         try:
             with journals(state.settings,getattr(state,'generation_admission',None)):
+                if match:
+                    response=await buyer_request(Request(scope,receive),state.settings,*match.groups())
+                    return await response(scope,receive,send)
                 if read:
                     response=await saved_receipt(Request(scope,receive),state.settings,*read.groups())
                     return await response(scope,receive,send)
                 return await self.app(scope,receive,send)
         except PublicArtifactMissing:
-            return await JSONResponse({'detail':'Checking the confirmed mainnet launch.'},status_code=503,headers=PRIVATE if read else None)(scope,receive,send)
+            return await JSONResponse({'detail':'Checking the confirmed mainnet launch.'},status_code=503,headers=PRIVATE if read or match else None)(scope,receive,send)
 
 
 async def poll_once(app, s):
@@ -137,8 +151,13 @@ async def activate(app, s, provider):
     if (len(mints) != 1 or mints[0].validator_pubkeys != configured_validator_pubkeys(s)
             or mints[0].provider_id != STRIPE_PAYMENT_PROVIDER_ID):
         raise ValueError('Payment validators differ from the confirmed generation')
-    signing_key(s.vault_card_webhook_key_file)
-    await VaultCardProvider(s).account()
+    intake=s.mainnet_card_buyer_intake_only
+    if intake:
+        from .vault_card_native import VaultCardNative
+        app.state.mainnet_card_intake=VaultCardNative.configured(s)
+    else:
+        signing_key(s.vault_card_webhook_key_file)
+        await VaultCardProvider(s).account()
     app.state.generation_admission=admission
     jobs=[]
     funding=None
@@ -147,19 +166,22 @@ async def activate(app, s, provider):
             path=Path(s.payment_purchase_db_path)
             path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
             VaultCardStore(str(path))
-            CardInbox(str(path))
-            funding=ProtocolFundingStore(str(path.with_name('funding.sqlite3')))
-            app.state.mainnet_card_funding=funding
+            if not intake:
+                CardInbox(str(path))
+                funding=ProtocolFundingStore(str(path.with_name('funding.sqlite3')))
+                app.state.mainnet_card_funding=funding
         if s.mainnet_card_owner_receipts_enabled:
             from .mainnet_card_receipts import ReceiptCustody
             app.state.mainnet_receipt_custody=ReceiptCustody(s,admission)
-        jobs=[asyncio.create_task(admission.run()),asyncio.create_task(run(app,s))]
+        jobs=[asyncio.create_task(admission.run())]
+        if not intake: jobs.append(asyncio.create_task(run(app,s)))
         yield
     finally:
         for task in jobs: task.cancel()
         for task in jobs:
             with suppress(asyncio.CancelledError): await task
         if funding: funding.close()
+        app.state.mainnet_card_intake=None
         app.state.mainnet_receipt_custody=None
         app.state.mainnet_card_funding=None
         app.state.generation_admission=None

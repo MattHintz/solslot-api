@@ -181,6 +181,10 @@ async def test_post_genesis_http_service_reconciles_paid_order_and_denies_every_
             http.app.state.generation_admission.snapshot=None
             assert (await api.post("/stripe/vault-card/webhook",content=body)).status_code==503
 
+    from .mainnet_card_intake_rehearsal import buyer_intake_after_genesis
+    await buyer_intake_after_genesis(s,c.provider,o,tip,user,monkeypatch,tmp_path)
+
+
 def test_hosted_return_is_scoped_to_network_and_original_receipt(env):
     from urllib.parse import parse_qs,urlsplit
     from solslot_api.vault_card_provider import session_params
