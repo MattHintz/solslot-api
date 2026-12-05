@@ -103,6 +103,8 @@ async def buyer_intake_after_genesis(settings,primary,prior,tip,user,monkeypatch
                 retained=get_payment_purchase_store(s.payment_purchase_db_path).get(o.purchase_id)
                 assert retained.purchase_artifact==o.batch and retained.deed_launcher_ids==o.deed_launcher_ids
                 assert retained.inventory_state=='UNRESERVED'
+            from .mainnet_card_hosted_rehearsal import rehearse
+            await rehearse(settings,s,primary,o,tip,evidence,auth,monkeypatch,tmp_path)
             app.state.generation_admission.snapshot=None
             assert (await send(cmd)).status_code==503
 
