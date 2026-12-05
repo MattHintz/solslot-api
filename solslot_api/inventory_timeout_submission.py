@@ -98,7 +98,13 @@ async def advance_inventory_timeout(*, store: PaymentPurchaseStore, node: Any, s
                                     release_binding: Mapping[str, Any], authorize: Any) -> dict[str, Any]:
     """Prepare or resume exact releases. Calling again safely advances recovery."""
     authorize()
-    if network != "testnet11":
+    card_row = None
+    if network == "mainnet":
+        from .mainnet_card_reservation import return_authority
+        from .native_admin_identity import check_primary_network
+        card_row = return_authority(store, node, submitter, purchase_id, release_binding)
+        await check_primary_network(submitter.worker.provider, network)
+    elif network != "testnet11":
         raise PaymentPurchaseConflict("timeout dispatch is available only on testnet11")
     stored = store.get(purchase_id)
     release_id=stored.offer_artifact.get('vaultCardReleaseId')
@@ -158,6 +164,20 @@ async def advance_inventory_timeout(*, store: PaymentPurchaseStore, node: Any, s
             raise PaymentPurchaseConflict("reservation has not expired on the canonical chain")
     if await release_peak(node, network) != peak:
         raise PaymentPurchaseConflict("chain tip changed during timeout preflight; retry later")
+    def verify_prepared(data, item, height):
+        validate_prepared(data, item)
+        if card_row is None:
+            return
+        from .mainnet_card_reservation import exact_outputs, require
+        from .vault_card_basket import require_mainnet_card_bundle_cost
+        coin = card_row["coins"]["return_" + str(item.ordinal)]
+        bundle = SpendBundle.from_json_dict(data["spendBundle"])
+        fee = int(data["feeMojos"])
+        require(data["feeCoinId"] == hx(coin.name()) and coin.puzzle_hash == submitter.worker.faucet.address_puzzle_hash
+                and fee <= card_row["cap"], "Funded mainnet return differs from the allocated fee coin")
+        exact_outputs(bundle, coin, fee, [item.successor])
+        require_mainnet_card_bundle_cost(bundle, height)
+
     outcomes = []
     for item, status in zip(items, statuses, strict=True):
         if status != "UNSPENT":
@@ -174,6 +194,11 @@ async def advance_inventory_timeout(*, store: PaymentPurchaseStore, node: Any, s
         try:
             async def before_push(value=None):
                 authorize()
+                if card_row is not None:
+                    from .mainnet_card_reservation import return_authority
+                    from .native_admin_identity import check_primary_network
+                    await check_primary_network(submitter.worker.provider, network)
+                    return_authority(store, node, submitter, purchase_id, release_binding)
                 current = store.get(purchase_id)
                 if current.inventory_state not in ("PREPARED", "SUBMITTED", "CONFIRMED"):
                     raise PaymentPurchaseConflict("inventory lifecycle changed before timeout dispatch")
@@ -185,11 +210,11 @@ async def advance_inventory_timeout(*, store: PaymentPurchaseStore, node: Any, s
                 if await release_peak(node, network) != fresh_peak:
                     raise PaymentPurchaseConflict("chain tip changed before dispatch; retry later")
                 exact = value.to_json() if value is not None else prepared
-                validate_prepared(exact, item)
+                verify_prepared(exact, item, fresh_peak[0])
                 store.preserve_inventory_timeout(purchase_id, item.ordinal, owner=owner,
                                                  now=int(time.time()), prepared=exact)
             if prepared:
-                validate_prepared(prepared, item)
+                verify_prepared(prepared, item, peak[0])
                 receipt = await submitter.reconcile_reserved(prepared, before_push=before_push)
             else:
                 bundle = SpendBundle([item.release_spend], G2Element())
