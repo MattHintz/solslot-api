@@ -96,6 +96,8 @@ async def rehearse(settings,intake,primary,o,tip,evidence,auth,monkeypatch,tmp_p
             assert (await go()).json()['paymentAvailable'] is False
             with service.journals(s,app.state.generation_admission):hosted.mark_receiver_ready(settings,inbox,tick)
             assert (await go()).json()['paymentAvailable'] is False
+            from solslot_api.mainnet_card_refunds import heartbeat
+            with service.journals(s,app.state.generation_admission):heartbeat(inbox,s,tick,record=True)
             flag.update(funded=True,callback=False)
             assert (await go()).json()['paymentAvailable'] is False
             flag['callback']=True

@@ -44,7 +44,7 @@ async def canonical_time(node: Any, peak: tuple[int, str]) -> int:
     raise PaymentPurchaseConflict("canonical timeout clock exceeds the bounded ancestry window; retry later")
 
 
-async def inspect_item(node: Any, stored: Any, item: TimeoutItem, peak: tuple[int, str]) -> str:
+async def inspect_item(node: Any, stored: Any, item: TimeoutItem, peak: tuple[int, str], *, allow_reused: bool = False) -> str:
     """Prove original creation, then classify only an exact canonical timeout."""
     reserved = item.release_spend.coin
     created, spent = record_coin(await node.get_coin_record_by_name(hx(reserved.name())), reserved)
@@ -65,7 +65,7 @@ async def inspect_item(node: Any, stored: Any, item: TimeoutItem, peak: tuple[in
         raise PaymentPurchaseConflict("reserved coin was spent by another operation; manual reconciliation required")
     child_height, child_spent = record_coin(
         await node.get_coin_record_by_name(hx(item.successor.name())), item.successor)
-    if spent > peak[0] or child_height != spent or child_spent:
+    if spent > peak[0] or child_height != spent or child_spent > peak[0] or (child_spent and not allow_reused):
         raise PaymentPurchaseConflict("timeout successor is unavailable or inconsistent")
     return "CONFIRMED" if peak[0] - spent + 1 >= MIN_RELEASE_CONFIRMATIONS else "CONFIRMING"
 

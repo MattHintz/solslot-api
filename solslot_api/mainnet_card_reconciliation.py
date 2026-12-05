@@ -25,9 +25,9 @@ def journal_roles(s):
         raise ValueError('Separate mainnet card directory and journal names required')
     roles = {str(orders): 'orders', str(delivery): 'kos-delivery',
              str(orders.with_name('funding.sqlite3')): 'fee-allocation'}
-    if s.mainnet_card_hosted_checkout_only:
+    if getattr(s,'mainnet_card_hosted_checkout_only',False):
         roles={str(orders):'orders'}
-    elif s.mainnet_card_buyer_intake_only:
+    elif getattr(s,'mainnet_card_buyer_intake_only',False):
         roles={str(orders):'orders',str(orders.with_name('buyer-session.sqlite3')):'buyer-session'}
     if any(Path(p).resolve() != Path(p) for p in roles):
         raise ValueError('Payment journal paths cannot use symlinks or traverse parents')
@@ -55,7 +55,14 @@ def validate_profile(s):
     if any(k.endswith('_enabled') and getattr(s,k) for k in type(s).model_fields
            if k not in {'security_headers_enabled','hsts_enabled','admin_operation_approvals_enabled','protocol_fee_native_admission_enabled','mainnet_card_owner_receipts_enabled'}):
         raise ValueError('Card reconciliation cannot enable customer checkout or another capability')
-    if s.mainnet_card_hosted_checkout_only:
+    if s.mainnet_card_refund_only:
+        from .mainnet_card_validator_reader import _pinned_hash
+        if (s.mainnet_card_buyer_intake_only or s.mainnet_card_hosted_checkout_only or s.mainnet_card_owner_receipts_enabled
+                or s.vault_card_webhook_key_file or not _pinned_hash(s.vault_card_release_sha256)
+                or not all(v and Path(v).is_absolute() for v in (s.vault_card_release_file,s.stripe_restricted_key_file))):
+            raise ValueError('Private mainnet card refund requires a separate original release and no HTTP routes')
+        MainnetCardReaderProfile(s.stripe_account_id,s.deployment_generation_id,s.generation_chain_anchor_hash,Path(s.stripe_restricted_key_file))
+    elif s.mainnet_card_hosted_checkout_only:
         import re
         from .mainnet_card_validator_reader import _pinned_hash
         if (s.mainnet_card_buyer_intake_only or not s.mainnet_card_owner_receipts_enabled
@@ -104,6 +111,8 @@ class PaidCardRoutes:
         from starlette.requests import Request
         state=scope['app'].state
         from .mainnet_card_buyer_request import PATH as BUYER, buyer_request
+        if state.settings.mainnet_card_refund_only:
+            return await JSONResponse({'detail':'No public refund endpoint.'},status_code=404)(scope,receive,send)
         intake=state.settings.mainnet_card_buyer_intake_only
         from .mainnet_card_hosted_checkout import PATH as HOSTED, hosted_request
         hosted=state.settings.mainnet_card_hosted_checkout_only
@@ -184,12 +193,16 @@ async def activate(app, s, provider):
         raise ValueError('Payment validators differ from the confirmed generation')
     intake=s.mainnet_card_buyer_intake_only
     hosted=s.mainnet_card_hosted_checkout_only
-    if intake or hosted:
+    refund=s.mainnet_card_refund_only
+    if intake or hosted or refund:
         from .vault_card_native import VaultCardNative
         app.state.mainnet_card_intake=VaultCardNative.configured(s)
         if hosted:
             from .mainnet_card_hosted_checkout import live_provider
             await live_provider(s).account()
+        elif refund:
+            from .mainnet_card_refunds import RefundProvider
+            await RefundProvider(s).account()
     else:
         signing_key(s.vault_card_webhook_key_file)
         await VaultCardProvider(s).account()
@@ -213,7 +226,10 @@ async def activate(app, s, provider):
             from .mainnet_card_receipts import ReceiptCustody
             app.state.mainnet_receipt_custody=ReceiptCustody(s,admission)
         jobs=[asyncio.create_task(admission.run())]
-        if not (intake or hosted): jobs.append(asyncio.create_task(run(app,s)))
+        if refund:
+            from .mainnet_card_refunds import run_refunds
+            jobs.append(asyncio.create_task(run_refunds(app,s)))
+        elif not (intake or hosted): jobs.append(asyncio.create_task(run(app,s)))
         yield
     finally:
         for task in jobs: task.cancel()

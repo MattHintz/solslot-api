@@ -517,10 +517,15 @@ async def advance(app, settings, inbox, row, now):
     if mainnet_card and getattr(settings,'mainnet_card_reconciliation_only',False):
         # Retain the paid receipt. The KOS return worker must reconcile the
         # original inputs before the separate refund service may send money.
-        return 'PENDING'
+        if not settings.mainnet_card_refund_only:
+            return 'PENDING'
+        from .mainnet_card_refunds import confirm_return
+        if not await confirm_return(app,settings,inbox,order,settled,now):
+            return 'PENDING'
+        await provider.check_original(order,settled,now)
     # A transaction already in flight can still confirm. Independent chain evidence
     # of BOTH returned reservations must precede a full refund.
-    if not await prepare_card_refund(app,settings,order,payment_id,now=now):
+    elif not await prepare_card_refund(app,settings,order,payment_id,now=now):
         return 'PENDING'
     from .vault_card_recovery import recover_refund
     if settled['refund_id']:

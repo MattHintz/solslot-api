@@ -1037,6 +1037,7 @@ class Settings(BaseSettings):
     mainnet_card_owner_receipts_enabled: bool = False
     mainnet_card_buyer_intake_only: bool = False
     mainnet_card_hosted_checkout_only: bool = False
+    mainnet_card_refund_only: bool = False
     mainnet_card_stripe_destination_id: str = ""
     mainnet_founder_enrollment_only: bool = False
     mainnet_founder_allocation_path: str | None = None
@@ -1753,7 +1754,7 @@ class Settings(BaseSettings):
         if self.mainnet_founder_enrollment_only:
             from .mainnet_founder_enrollment import validate_founder_profile
             validate_founder_profile(self)
-        if (self.mainnet_card_owner_receipts_enabled or self.mainnet_card_buyer_intake_only or self.mainnet_card_hosted_checkout_only) and not self.mainnet_card_reconciliation_only:
+        if (self.mainnet_card_owner_receipts_enabled or self.mainnet_card_buyer_intake_only or self.mainnet_card_hosted_checkout_only or self.mainnet_card_refund_only) and not self.mainnet_card_reconciliation_only:
             raise ValueError("Mainnet order receipt requires the verified card reconciliation profile")
         if self.mainnet_card_reconciliation_only:
             from .mainnet_card_reconciliation import validate_profile

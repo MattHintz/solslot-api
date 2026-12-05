@@ -62,7 +62,8 @@ def receiver_ready(settings,inbox,now):
     with closing(inbox.connect()) as db:
         row=db.execute("SELECT checked_at FROM mainnet_card_receiver_health WHERE generation=? AND account=?",
                        (settings.deployment_generation_id,settings.stripe_account_id)).fetchone()
-    return bool(row and type(row[0]) is int and 0<=now-row[0]<=45)
+    from .mainnet_card_refunds import refund_ready
+    return bool(row and type(row[0]) is int and 0<=now-row[0]<=45 and refund_ready(inbox,settings,now))
 
 
 async def existing_session(store,o,provider,now,create,deadline,before_send):
