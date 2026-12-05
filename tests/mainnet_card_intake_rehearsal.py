@@ -68,6 +68,7 @@ async def buyer_intake_after_genesis(settings,primary,prior,tip,user,monkeypatch
         auth=credential(user)
         url=f'/customer/purchases/{o.vault_launcher_id}/card/{o.collection_id}/request'
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='https://solslot.com') as api:
+            await verify_customer_login(api,app,s,tip,o.vault_launcher_id)
             assert (await api.get(url)).status_code==401
             assert (await api.get(url,headers=credential(replace(user,owner_key=hex_id(digest('wrong')))))).status_code==403
             assert (await api.get(url.replace(o.collection_id,hex_id(digest('wrong'))),headers=auth)).status_code==404
@@ -104,3 +105,61 @@ async def buyer_intake_after_genesis(settings,primary,prior,tip,user,monkeypatch
                 assert retained.inventory_state=='UNRESERVED'
             app.state.generation_admission.snapshot=None
             assert (await send(cmd)).status_code==503
+
+
+async def verify_customer_login(api,app,s,tip,vault):
+    from chia_rs import AugSchemeMPL
+    from eth_account import Account
+    from eth_account.messages import encode_typed_data
+    from eth_keys import keys
+    from secrets import token_bytes
+    from solslot_api.credential_auth import MAINNET_BUYER_COOKIE,credential_bls_signing_digest
+    from solslot_puzzles.generation_vault import vault_inner
+    from solslot_puzzles.vault_driver import AUTH_TYPE_BLS, AUTH_TYPE_SECP256K1,one_leaf_merkle_root
+    from solslot_api.mainnet_card_receipts import full_session
+    generation={'generationId':s.deployment_generation_id}
+    assert (await api.get('/customer/session/profile')).json()=={
+        'schema':'solslot.mainnet-buyer-session.v1','network':'mainnet','generationId':s.deployment_generation_id,
+        'evmChainId':8453,'walletTypes':['chia_bls','evm']}
+    path=f'/customer/session/{vault}/'
+    h={'Origin':'https://solslot.com'}
+    assert (await api.post(path+'challenge',json=generation)).status_code==403
+    assert (await api.post(path+'challenge',headers=h,json={'generationId':hex_id(digest('wrong'))})).status_code==409
+    assert (await api.post(path+'challenge?returnTo=https://example.invalid',headers=h,json=generation)).status_code==400
+    assert (await api.post(path.replace(vault,hex_id(digest('unrelated vault')))+'challenge',headers=h,json=generation)).status_code==404
+    prior=tip.inner
+    for scheme in ('chia_bls','evm'):
+        if scheme=='chia_bls':
+            secret=AugSchemeMPL.key_gen(token_bytes(32));key=bytes(secret.get_g1());auth=AUTH_TYPE_BLS
+        else:
+            secret=Account.create();key=keys.PrivateKey(secret.key).public_key.to_compressed_bytes();auth=AUTH_TYPE_SECP256K1
+        tip.inner=vault_inner(network='mainnet',vault_launcher_id=tip.launcher,owner_pubkey=key,auth_type=auth,
+                              members_merkle_root=one_leaf_merkle_root(key),pool_launcher_id=digest('pool'),
+                              identity_attest_root=digest('root'),zkpassport_bridge_policy_hash=digest('bridge'))
+        ch=await api.post(path+'challenge',json=generation,headers=h)
+        assert ch.status_code==200,ch.text
+        got=ch.json()
+        assert got['action']=='session_login' and got['authType']==scheme and got['vaultLauncherId']==vault
+        def sign(secret):
+            if scheme=='chia_bls':
+                live=app.state.mainnet_buyer_sessions.get_owner_challenge(got['challengeId'])
+                sig=bytes(AugSchemeMPL.sign(secret,credential_bls_signing_digest(s,live)))
+            else:
+                assert got['typedData']['domain']['chainId']==8453
+                sig=bytes(Account.sign_message(encode_typed_data(full_message=got['typedData']),secret.key).signature)
+            return {**generation,'ownerAuth':{'challengeId':got['challengeId'],'signature':'0x'+sig.hex()}}
+        other=AugSchemeMPL.key_gen(token_bytes(32)) if scheme=='chia_bls' else Account.create()
+        assert (await api.post(path+'connect',json=sign(other),headers=h)).status_code==403
+        command=sign(secret)
+        result=await api.post(path+'connect',json=command,headers=h)
+        assert result.status_code==200,result.text
+        a=result.json()
+        assert (a['scope'],a['network'],a['vaultLauncherId'],a['generationId'],a['authType'])==('vault','mainnet',vault,s.deployment_generation_id,scheme)
+        signed=result.headers['set-cookie']
+        assert all(v in signed for v in (MAINNET_BUYER_COOKIE,'HttpOnly','Secure','SameSite=strict','Path=/protocol-api/mainnet'))
+        from starlette.requests import Request
+        session=full_session(s,Request({'type':'http','headers':[(b'cookie',signed.split(';')[0].encode())]}),vault)
+        assert session['authType']==scheme
+        assert (await api.post(path+'connect',json=command,headers=h)).status_code==409
+        assert 'Max-Age=0' in (await api.post(path+'disconnect',headers=h,json=generation)).headers['set-cookie']
+    tip.inner=prior

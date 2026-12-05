@@ -154,7 +154,7 @@ async def test_post_genesis_http_service_reconciles_paid_order_and_denies_every_
             from types import SimpleNamespace
             launcher=bytes32.from_hexstr(o.vault_launcher_id)
             key=bytes.fromhex(o.owner_key[2:])
-            inner=vault_inner(vault_launcher_id=launcher,owner_pubkey=key,auth_type=o.owner_auth_type,
+            inner=vault_inner(network="mainnet",vault_launcher_id=launcher,owner_pubkey=key,auth_type=o.owner_auth_type,
                 members_merkle_root=one_leaf_merkle_root(key),pool_launcher_id=digest('pool'),
                 identity_attest_root=digest('credential'),zkpassport_bridge_policy_hash=digest('bridge'))
             # This order fixture has no on-chain vault. The real owner lineage reader

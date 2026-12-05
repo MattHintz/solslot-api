@@ -98,6 +98,7 @@ class VerifiedVaultSession:
 
 
 VAULT_SESSION_COOKIE = "solslot_vault_session_v2"
+MAINNET_BUYER_COOKIE = "solslot_mainnet_owner_session_v1"
 VAULT_SESSION_AUDIENCE = "solslot-credential-v2"
 VAULT_SESSION_ISSUER = "solslot-api"
 
@@ -160,7 +161,8 @@ def read_vault_session_claims(
 ) -> dict[str, Any]:
     """Verify signed proof and its scope before doing any vault or order lookup."""
     vault = normalize_hex32(vault_launcher_id, "vaultLauncherId")
-    token = request.cookies.get(VAULT_SESSION_COOKIE)
+    cookie = MAINNET_BUYER_COOKIE if getattr(settings,"mainnet_card_reconciliation_only",False) else VAULT_SESSION_COOKIE
+    token = request.cookies.get(cookie)
     authorization = request.headers.get("authorization", "")
     if not token and authorization.startswith("Bearer "):
         token = authorization.removeprefix("Bearer ").strip()
@@ -413,6 +415,10 @@ def issue_owner_challenge(
     vault = normalize_hex32(vault_launcher_id, "vaultLauncherId")
     _require_credential_action(settings, request.action, vault,current_customer_session=current_customer_session)
     record = require_vault_record(vault)
+    return _issue_bound_challenge(settings,vault,request,record,get_credential_ledger(settings))
+
+
+def _issue_bound_challenge(settings,vault,request,record,ledger):
     if record.auth_type == AUTH_TYPE_SECP256K1 and record.owner_evm_address:
         auth_type: Literal["evm", "chia_bls"] = "evm"
     elif record.auth_type == AUTH_TYPE_BLS:
@@ -424,7 +430,7 @@ def issue_owner_challenge(
         )
     payload_hash = credential_payload_hash(request.action, vault, request.payload)
     try:
-        challenge = get_credential_ledger(settings).issue_owner_challenge(
+        challenge = ledger.issue_owner_challenge(
             vault_launcher_id=vault,
             action=request.action,
             payload_hash=payload_hash,
@@ -463,8 +469,11 @@ def verify_owner_auth(
     vault = normalize_hex32(vault_launcher_id, "vaultLauncherId")
     _require_credential_action(settings, action, vault,current_customer_session=current_customer_session)
     record = require_vault_record(vault)
+    return _verify_bound_challenge(settings,vault,action,payload,owner_auth,record,get_credential_ledger(settings))
+
+
+def _verify_bound_challenge(settings,vault,action,payload,owner_auth,record,ledger):
     payload_hash = credential_payload_hash(action, vault, payload)
-    ledger = get_credential_ledger(settings)
     challenge = ledger.get_owner_challenge(owner_auth.challengeId)
     if challenge is None:
         raise HTTPException(status_code=409, detail="Owner challenge is unknown or consumed.")

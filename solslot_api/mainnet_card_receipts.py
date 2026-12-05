@@ -59,7 +59,7 @@ class ReceiptCustody:
             return current
 
 
-def match_owner(claims,vault,tip,generation):
+def confirmed_owner(vault,tip,generation):
     if not (tip.network=='mainnet' and tip.identity_verified and tip.launcher==bytes32.from_hexstr(vault)
             and '0x'+tip.generation.hex()==generation):
         raise ValueError('Missing current production vault lineage')
@@ -72,6 +72,14 @@ def match_owner(claims,vault,tip,generation):
         identity,kind=address_from_compressed_pubkey('0x'+public_key.hex()).lower(),'evm'
     else:
         raise ValueError('Unsupported confirmed vault owner')
+    from solslot_puzzles.generation_vault import vault_module
+    if tip.inner.uncurry()[0].get_tree_hash()!=vault_module('mainnet').get_tree_hash():
+        raise ValueError('Unexpected mainnet owner signature domain')
+    return auth,public_key,identity,kind
+
+
+def match_owner(claims,vault,tip,generation):
+    auth,public_key,identity,kind=confirmed_owner(vault,tip,generation)
     if claims['authType']!=kind or claims['sub'].lower()!=identity:
         raise HTTPException(403,'The wallet no longer controls this vault.')
     return auth,public_key,'0x'+puzzle_hash_for_p2_vault(tip.launcher).hex()
@@ -97,6 +105,9 @@ async def saved_receipt(request,settings,vault,collection):
         tip=await state.mainnet_receipt_custody.current(bytes32.from_hexstr(vault))
         auth,key,destination=match_owner(claims,vault,tip,settings.deployment_generation_id)
         with state.generation_admission.request_context():
+            # A network ancestry read can outlive a session near its expiry.
+            if full_session(settings,request,vault)['jti']!=claims['jti']:
+                raise HTTPException(401,'Sign in again to check this receipt.')
             result=historical_for_owner(request,settings,vault,collection,params['purchase'],auth,key)
         if result.get('destinationPuzzleHash')!=destination:
             raise ValueError('Order delivery puzzle differs from the verified owner vault')

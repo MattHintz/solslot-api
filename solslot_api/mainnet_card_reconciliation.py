@@ -25,9 +25,11 @@ def journal_roles(s):
         raise ValueError('Separate mainnet card directory and journal names required')
     roles = {str(orders): 'orders', str(delivery): 'kos-delivery',
              str(orders.with_name('funding.sqlite3')): 'fee-allocation'}
+    if s.mainnet_card_buyer_intake_only:
+        roles={str(orders):'orders',str(orders.with_name('buyer-session.sqlite3')):'buyer-session'}
     if any(Path(p).resolve() != Path(p) for p in roles):
         raise ValueError('Payment journal paths cannot use symlinks or traverse parents')
-    return {str(orders):'orders'} if s.mainnet_card_buyer_intake_only else roles
+    return roles
 
 
 def validate_profile(s):
@@ -92,11 +94,16 @@ class PaidCardRoutes:
         from .mainnet_card_buyer_request import PATH as BUYER, buyer_request
         intake=state.settings.mainnet_card_buyer_intake_only
         match=intake and scope['method'] in ('GET','POST') and BUYER.fullmatch(scope['path'])
+        from .mainnet_buyer_login import LOGIN, PROFILE, buyer_login
+        auth=intake and ((scope['method']=='POST' and LOGIN.fullmatch(scope['path'])) or (scope['method']=='GET' and scope['path']==PROFILE))
         read=(not intake and scope['method']=='GET' and state.settings.mainnet_card_owner_receipts_enabled and PATH.fullmatch(scope['path']))
-        if not read and not match and (intake or (scope['method'],scope['path']) != ('POST','/stripe/vault-card/webhook')):
+        if not read and not match and not auth and (intake or (scope['method'],scope['path']) != ('POST','/stripe/vault-card/webhook')):
             return await JSONResponse({'detail':'Unavailable on this payment service.'},status_code=404)(scope,receive,send)
         try:
             with journals(state.settings,getattr(state,'generation_admission',None)):
+                if auth:
+                    response=await buyer_login(Request(scope,receive),state.settings)
+                    return await response(scope,receive,send)
                 if match:
                     response=await buyer_request(Request(scope,receive),state.settings,*match.groups())
                     return await response(scope,receive,send)
@@ -105,7 +112,7 @@ class PaidCardRoutes:
                     return await response(scope,receive,send)
                 return await self.app(scope,receive,send)
         except PublicArtifactMissing:
-            return await JSONResponse({'detail':'Checking the confirmed mainnet launch.'},status_code=503,headers=PRIVATE if read or match else None)(scope,receive,send)
+            return await JSONResponse({'detail':'Checking the confirmed mainnet launch.'},status_code=503,headers=PRIVATE if read or match or auth else None)(scope,receive,send)
 
 
 async def poll_once(app, s):
@@ -160,13 +167,17 @@ async def activate(app, s, provider):
         await VaultCardProvider(s).account()
     app.state.generation_admission=admission
     jobs=[]
-    funding=None
+    funding=sessions=None
     try:
         with journals(s,admission):
             path=Path(s.payment_purchase_db_path)
             path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
             VaultCardStore(str(path))
-            if not intake:
+            if intake:
+                from .credential_ledger import CredentialLedger
+                sessions=CredentialLedger(path.with_name('buyer-session.sqlite3'),generation_id=s.deployment_generation_id,network='mainnet',mainnet_buyer_sessions=True)
+                app.state.mainnet_buyer_sessions=sessions
+            else:
                 CardInbox(str(path))
                 funding=ProtocolFundingStore(str(path.with_name('funding.sqlite3')))
                 app.state.mainnet_card_funding=funding
@@ -180,6 +191,8 @@ async def activate(app, s, provider):
         for task in jobs: task.cancel()
         for task in jobs:
             with suppress(asyncio.CancelledError): await task
+        if sessions: sessions.close()
+        app.state.mainnet_buyer_sessions=None
         if funding: funding.close()
         app.state.mainnet_card_intake=None
         app.state.mainnet_receipt_custody=None

@@ -86,7 +86,11 @@ def customer_bindings_from_evidence(preparation, anchor, evidence) -> CustomerLa
         raise CustomerRegistrationUnavailable('one current confirmed pool is required')
     history, = pools
     pool = history.state
-    module = load_puzzle('vault_singleton_inner_generation_v1.clsp').get_tree_hash()
+    from solslot_puzzles.generation_vault import vault_module
+    network=preparation.network
+    if evidence.network!=network:
+        raise CustomerRegistrationUnavailable('confirmed custody network differs from preparation')
+    module=vault_module(network).get_tree_hash()
     if (pool.generation != generation or pool.launcher_id != coordinate('pool')
             or pool.registry_id != registry.launcher_id or pool.governance_id != registry.governance_id
             or pool.component() not in registry.components
@@ -104,4 +108,4 @@ def customer_bindings_from_evidence(preparation, anchor, evidence) -> CustomerLa
                 or record.coin.puzzle_hash != puzzle_for_singleton(launcher, inner).get_tree_hash()):
             raise CustomerRegistrationUnavailable('registration custody pins do not match confirmed native outputs')
     return CustomerLaunchBindings(generation, manifest, pool.launcher_id,
-        pool.permanent.permanent_rules.zkpassport_policy_hash, module).validate()
+        pool.permanent.permanent_rules.zkpassport_policy_hash, module).validate(network)

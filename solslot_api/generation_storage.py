@@ -80,7 +80,7 @@ def generation_path(path: str, generation_id: str | None) -> str:
 
 def bind_generation(connection: sqlite3.Connection, generation_id: str | None, network: str = 'testnet11', *, founder_enrollment: bool = False, governance_consent: bool = False, payment_role=None) -> None:
     """Call before any store migration. Recheck admission under a write lock."""
-    if payment_role is not None and (payment_role not in ('orders','kos-delivery','fee-allocation')
+    if payment_role is not None and (payment_role not in ('orders','kos-delivery','fee-allocation','buyer-session')
             or network != 'mainnet' or not generation_id or founder_enrollment or governance_consent):
         raise GenerationStorageError('invalid mainnet payment journal role')
     if founder_enrollment and governance_consent:
