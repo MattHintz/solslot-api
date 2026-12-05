@@ -128,6 +128,12 @@ class CollectionStore:
             cur = self._conn.cursor()
             cur.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS property_progress (
+                    collection_id TEXT PRIMARY KEY,
+                    revision INTEGER NOT NULL,
+                    entries_json TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS collection_schema_versions (
                     component TEXT PRIMARY KEY,
                     version INTEGER NOT NULL
@@ -1562,6 +1568,49 @@ class CollectionStore:
             }
             for row in rows
         ]
+
+    def project_progress(self, identifier: str, *, public: bool = False) -> dict[str, Any]:
+        with self._lock:
+            collection = self._collection_row(identifier, allow_slug=True)
+            row = self._conn.execute(
+                "SELECT revision, entries_json FROM property_progress WHERE collection_id=?",
+                (collection["id"],),
+            ).fetchone()
+            entries = json.loads(row["entries_json"]) if row else []
+            if public:
+                entries = [{key: value for key, value in entry.items() if key != "published"}
+                           for entry in entries if entry["published"]]
+                if not entries:
+                    raise CollectionNotFound(identifier)
+                return {"collectionId": collection["id"], "slug": collection["slug"], "entries": entries}
+            return {"collectionId": collection["id"], "slug": collection["slug"],
+                    "revision": row["revision"] if row else 0, "entries": entries}
+
+    def save_project_progress(self, collection_id: str, payload: dict, actor: str) -> dict[str, Any]:
+        from .project_progress import ProgressFeed
+        feed = ProgressFeed.model_validate(payload)
+        entries = [entry.model_dump(mode="json") for entry in feed.entries]
+        with self._lock, self._txn() as cur:
+            collection = self._collection_row(collection_id, cur=cur)
+            row = cur.execute(
+                "SELECT revision, entries_json FROM property_progress WHERE collection_id=?",
+                (collection_id,),
+            ).fetchone()
+            revision = row["revision"] if row else 0
+            previous = json.loads(row["entries_json"]) if row else []
+            # A retried successful save returns the same revision.
+            if row and entries == previous and feed.revision == revision - 1:
+                return self.project_progress(collection_id)
+            if feed.revision != revision:
+                raise CollectionConflict("Another administrator updated project progress. Reload before saving.")
+            cur.execute(
+                "INSERT INTO property_progress VALUES (?, ?, ?) "
+                "ON CONFLICT(collection_id) DO UPDATE SET revision=excluded.revision, entries_json=excluded.entries_json",
+                (collection_id, revision + 1, _json(entries)),
+            )
+            self._audit(cur, collection["id"], actor, "PROJECT_PROGRESS_SAVED",
+                        {"revision": revision + 1, "previous": previous, "entries": entries})
+        return self.project_progress(collection_id)
 
     def public_collection(self, identifier: str) -> dict[str, Any]:
         result = self.get(identifier)
