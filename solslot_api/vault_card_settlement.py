@@ -21,11 +21,23 @@ def check(ok, msg):
 
 
 async def confirmed(native, anchor, provider):
-    check(
-        provider is not None and native.settings.network == "testnet11",
-        "Current native card validation unavailable",
-    )
+    mainnet = native.settings.network == "mainnet"
+    if mainnet:
+        from .mainnet_card_validator import MainnetCardValidator
+        from .mainnet_card_reservation import original_card
+        from .generation_storage import _payment_role
+        from .vault_card_native import verified_read_anchor
+        anchor = verified_read_anchor(native.settings, anchor)
+    check(provider is not None and (mainnet or native.settings.network == "testnet11"),
+          "Current native card validation unavailable")
     evidence = await native.from_primary(anchor, provider)
+    if mainnet:
+        if type(native.settings) is MainnetCardValidator:
+            from .mainnet_card_validator import validator_mint
+            validator_mint(native.settings,evidence.order,anchor)
+        else:
+            original_card(native.settings,evidence.order)
+            check(_payment_role.get()[1].provider is provider, "Production provider differs")
     check(
         not evidence.inventory.evidence.registry.state.pause_mask & 8,
         "Current generation purchases are paused",
@@ -45,7 +57,7 @@ async def group(worker, operation):
 
     native = VaultCardNative.configured(worker.settings)
     evidence = await confirmed(
-        native, load_generation_read_anchor(worker.settings), worker.provider
+        native, (load_generation_read_anchor(worker.settings,include_mainnet=True) if worker.settings.network=="mainnet" else load_generation_read_anchor(worker.settings)), worker.provider
     )
     row = paid(worker, operation)
     check(
@@ -167,13 +179,15 @@ async def validator_proof(settings, provider):
     from .generation_index import load_generation_read_anchor
 
     native = VaultCardNative.configured(settings)
+    from .mainnet_card_validator import MainnetCardValidator
+    production = type(settings) is MainnetCardValidator and settings.network=="mainnet"
     check(
         settings.vault_card_settlement_enabled
         and not settings.stripe_settlement_enabled
-        and settings.network == "testnet11",
+        and (settings.network == "testnet11" or production),
         "Private card signer is disabled",
     )
-    evidence = await confirmed(native, load_generation_read_anchor(settings), provider)
+    evidence = await confirmed(native, (load_generation_read_anchor(settings,include_mainnet=True) if production else load_generation_read_anchor(settings)), provider)
     order = evidence.order
     artifact = current_card_artifact(settings, order)
     check(
@@ -321,7 +335,11 @@ def current_card_artifact(settings, order):
 
     if settings.network == "mainnet":
         from .mainnet_card_reservation import original_card
-        _, mint, prep = original_card(settings, order)
+        from .mainnet_card_validator import MainnetCardValidator, validator_mint
+        if type(settings) is MainnetCardValidator:
+            mint, prep = validator_mint(settings, order, load_generation_read_anchor(settings,include_mainnet=True))
+        else:
+            _, mint, prep = original_card(settings, order)
         return dict(network="mainnet", artifactHash=order.generation_anchor_hash, sourceShas=prep.source_commits,
                     launcherIds={}, validatorSet={"pubkeys": ["0x" + key.hex() for key in mint.validator_pubkeys],
                                                  "threshold": 2},

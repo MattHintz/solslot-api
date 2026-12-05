@@ -25,11 +25,11 @@ class ValidatorLedgerConflict(RuntimeError):
 
 
 class ValidatorLedger(BaseLifecycleLedgerMixin, BaseInventoryHoldLedgerMixin, InventoryPaymentHoldLedgerMixin):
-    def __init__(self, path: str | Path, timeout: float = 10.0) -> None:
+    def __init__(self, path: str | Path, timeout: float = 10.0, *, _connector=None) -> None:
         self.path = str(path) if path == ":memory:" else str(Path(path))
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = connect_generation_sqlite(
+        self._conn = (_connector or connect_generation_sqlite)(
             self.path,
             timeout=timeout,
             isolation_level=None,
