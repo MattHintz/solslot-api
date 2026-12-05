@@ -54,12 +54,14 @@ async def confirm_return(app,s,inbox,o,paid,now):
             and tuple(i.deed_launcher_id for i in items)==o.deed_launcher_ids and tuple(i.reserved_coin_id for i in items)==o.reserved_coin_ids
             and validated_recovery_receipt(snapshot,network='mainnet')['kind']=='timeout-release','Invalid original deed return')
     require(json.loads(row['outcome'])==(paid['refund_id'] if row['state']=='REFUNDED' else evidence),'Funded return evidence changed')
+    from .native_admin_identity import check_primary_network
+    await check_primary_network(app.state.generation_admission.provider,'mainnet')
     node=app.state.generation_admission.provider.primary
     peak=await release_peak(node,'mainnet')
     returns=timeout_items(ledger,o.purchase_id)
     require(tuple(hx(i.reservation_spend.coin.name()) for i in returns)==o.original_coin_ids,'Different original deed coins')
     states=await asyncio.gather(*(inspect_item(node,original,i,peak,allow_reused=True) for i in returns))
-    if not all(v=='CONFIRMED' for v in states):return False
+    if not all(v=='CONFIRMED' for v in states) or await release_peak(node,'mainnet')!=peak:return False
     with app.state.generation_admission.request_context():
         return ledger.inventory_status_snapshot(o.purchase_id)==snapshot and inbox.settlement(o.purchase_id)==paid
 
@@ -99,6 +101,11 @@ class RefundProvider(VaultCardProvider):
         require(stripe_settlement_evidence_to_json(proof)==json.loads(paid['evidence']),'Original settled evidence changed')
         self.original=(o,charge['id'],amounts[1],paid['refund_id'],now)
         await self._api('GET','/v1/refunds',params={'payment_intent':o.payment_intent_id,'limit':100})
+
+    async def full_refund_confirmed(self,o,paid,refund,now):
+        await self.check_original(o,paid,now)
+        current=await self.retrieve_refund(refund['id'])
+        return self.original[2] and current['id']==paid['refund_id'] and current['status']=='succeeded'
 
     def checked_refund(self,doc):
         o,c,_,saved,_=self.original

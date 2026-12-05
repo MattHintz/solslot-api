@@ -441,6 +441,9 @@ async def advance(app, settings, inbox, row, now):
                 # A bounded retry lets the stable refund request recover after interruption.
                 if row['attempts'] < 6:
                     raise RuntimeError('Waiting for refund recording')
+        if mainnet_card and row['kind'].startswith('refund.') and (row['kind']=='refund.failed'
+                or event['data']['object'].get('status') in ('failed','canceled')):
+            raise EvidenceMismatch('Stripe reported a failed or canceled refund; check before any further action')
         if row['kind'].startswith('refund.') and settled['refund_id'] == row['object_id']:
             return 'DONE'  # The payment job tracks this exact refund until it succeeds.
         if row['kind'] == 'charge.refunded' and settled['refund_id']:
@@ -548,6 +551,9 @@ async def advance(app, settings, inbox, row, now):
     inbox.refund(order.purchase_id,refund['id'],False)
     if state != 'succeeded':
         return 'PENDING'
+    if mainnet_card and getattr(settings,'mainnet_card_refund_only',False):
+        if not await provider.full_refund_confirmed(order,inbox.settlement(order.purchase_id),refund,now):
+            return 'PENDING'
     mark_card_refunded(app,order,payment_id,refund['id'])
     inbox.refund(order.purchase_id,refund['id'],True)
     return 'DONE'

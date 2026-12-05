@@ -12,11 +12,11 @@ from solslot_puzzles.payment_artifacts_v3 import stripe_settlement_evidence_to_j
 from .test_mainnet_card_validator_reader import order,env,CHARGE,INTENT,EVENT
 
 
-async def harness(env,tmp_path):
+async def harness(env,tmp_path,*,inbox=None):
     o=env.order
-    evidence=stripe_settlement_evidence_to_json(await env.observe())
+    evidence=stripe_settlement_evidence_to_json(await env.observe(o))
     paid={'payment_id':INTENT,'event_id':EVENT,'evidence':json.dumps(evidence),'refund_id':None,'refunded':0}
-    inbox=CardInbox(str(tmp_path/'order.db'))
+    if inbox is None:inbox=CardInbox(str(tmp_path/'order.db'))
     refunds=[]; writes=[]; state={'lose':False}
     def answer(request):
         path=request.url.path
