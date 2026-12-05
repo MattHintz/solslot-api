@@ -36,6 +36,7 @@ class CurrentCustomerVault:
     bridge_coin_id:bytes32|None
     stamp_height:int|None
     parent_spend:object|None
+    network:str="testnet11"
 
     @property
     def identity_verified(self):
@@ -44,7 +45,7 @@ class CurrentCustomerVault:
             and type(self.stamp_height)is int and self.stamp_height>0)
 
     def public(self):
-        return {'generationId':h(self.generation),'network':'testnet11',
+        return {'generationId':h(self.generation),'network':self.network,
             'vaultLauncherId':h(self.launcher),'currentCoinId':h(self.coin.name()),
             'currentPuzzleHash':h(self.coin.puzzle_hash),'confirmedHeight':self.confirmed_height,
             'identityVerified':self.identity_verified,
@@ -53,11 +54,11 @@ class CurrentCustomerVault:
             'bridgeCoinId':h(self.bridge_coin_id) if self.bridge_coin_id else None,'stampHeight':self.stamp_height}
 
 
-async def trace_current_customer_vault(*,bindings,launcher,owner_pubkey,auth_type,initial_coin,provider):
+async def trace_current_customer_vault(*,bindings,launcher,owner_pubkey,auth_type,initial_coin,provider,network="testnet11"):
     """Internal primitive: caller first proves this registration's creation."""
     bindings.validate()
-    if (await provider.get_network_info_primary()).get('network_name')!='testnet11':
-        raise ValueError('CURRENT_CUSTOMER_VAULT_NETWORK_CHANGED')
+    from .native_admin_identity import check_primary_network
+    await check_primary_network(provider,network)
     if not isinstance(launcher,bytes32) or initial_coin.parent_coin_info!=launcher:
         raise ValueError('CURRENT_CUSTOMER_VAULT_ORIGIN_CHANGED')
     def inner(root):
@@ -86,7 +87,7 @@ async def trace_current_customer_vault(*,bindings,launcher,owner_pubkey,auth_typ
                     if await read(prior.coin.name())!=prior:
                         raise ValueError('CURRENT_CUSTOMER_VAULT_CHANGED_DURING_READ')
                 return CurrentCustomerVault(bindings.generation,launcher,expected,current_inner,root,
-                    record.confirmed_height,stamp_id,bridge_id,stamp_height,parent)
+                    record.confirmed_height,stamp_id,bridge_id,stamp_height,parent,network)
             if step==MAX_CURRENT_VAULT_HISTORY:
                 raise ValueError('CURRENT_CUSTOMER_VAULT_HISTORY_LIMIT')
             spend=_spend(await provider.get_puzzle_and_solution_primary(h(expected.name()),record.spent_height),expected)
@@ -136,7 +137,7 @@ async def resolve_registered_customer_vault(identity,*,store,journal,settings,in
         owner_pubkey=owner,auth_type=auth,initial_coin=initial,provider=provider)
 
 
-async def resolve_native_identity_vault(*,bindings,launcher,provider):
+async def resolve_native_identity_vault(*,bindings,launcher,provider,network="testnet11"):
     """Independent validator proof; imports no API registry or saved receipt.
 
     A stamped vault reveals its original native custody preimage on chain.
@@ -151,8 +152,8 @@ async def resolve_native_identity_vault(*,bindings,launcher,provider):
     async def read(value):
         return read_vault_coin(await provider.get_coin_record_by_name_primary(h(value)),value)
     async with asyncio.timeout(30):
-        if (await provider.get_network_info_primary()).get('network_name')!='testnet11':
-            raise ValueError('CURRENT_ID_NATIVE_VAULT_NETWORK_CHANGED')
+        from .native_admin_identity import check_primary_network
+        await check_primary_network(provider,network)
         origin=await read(launcher)
         if origin.coin.puzzle_hash!=SINGLETON_LAUNCHER_HASH or origin.coin.amount!=1 or not origin.spent_height:
             raise ValueError('CURRENT_ID_NATIVE_VAULT_ORIGIN_UNCONFIRMED')
@@ -179,7 +180,7 @@ async def resolve_native_identity_vault(*,bindings,launcher,provider):
         if bytes(revealed.puzzle_reveal)!=bytes(puzzle_for_singleton(launcher,expected)):
             raise ValueError('CURRENT_ID_NATIVE_VAULT_BINDINGS_CHANGED')
         result=await trace_current_customer_vault(bindings=bindings,launcher=launcher,owner_pubkey=owner,
-            auth_type=auth,initial_coin=initial.coin,provider=provider)
+            auth_type=auth,initial_coin=initial.coin,provider=provider,network=network)
         if not result.identity_verified or await read(launcher)!=origin:
             raise ValueError('CURRENT_ID_NATIVE_VAULT_PROOF_UNAVAILABLE')
         return result

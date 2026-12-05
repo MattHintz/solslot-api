@@ -46,8 +46,11 @@ def validate_profile(s):
             or s.vault_card_fee_seed_file or s.faucet_seed_hex or s.faucet_mnemonic or s.faucet_master_sk_hex
             or s.launch_owner_claim_token or s.generation_customer_purchase_fee_signer_key_path):
         raise ValueError('Mainnet card reconciliation requires a dedicated live read profile and authenticated primary')
+    if s.mainnet_card_owner_receipts_enabled and (len(s.vault_session_jwt_secret or '') < 32
+            or s.vault_session_jwt_secret == s.admin_jwt_secret):
+        raise ValueError('Owner receipt reads require a separate production buyer session credential')
     if any(k.endswith('_enabled') and getattr(s,k) for k in type(s).model_fields
-           if k not in {'security_headers_enabled','hsts_enabled','admin_operation_approvals_enabled','protocol_fee_native_admission_enabled'}):
+           if k not in {'security_headers_enabled','hsts_enabled','admin_operation_approvals_enabled','protocol_fee_native_admission_enabled','mainnet_card_owner_receipts_enabled'}):
         raise ValueError('Card reconciliation cannot enable customer checkout or another capability')
     MainnetCardReaderProfile(s.stripe_account_id,s.deployment_generation_id,
                              s.generation_chain_anchor_hash,Path(s.stripe_restricted_key_file))
@@ -75,14 +78,20 @@ class PaidCardRoutes:
             return await send({'type':'websocket.close','code':1008})
         if scope['type']!='http':
             return await self.app(scope,receive,send)
-        if (scope['method'],scope['path']) != ('POST','/stripe/vault-card/webhook'):
-            return await JSONResponse({'detail':'Unavailable on this payment service.'},status_code=404)(scope,receive,send)
+        from .mainnet_card_receipts import PATH, PRIVATE, saved_receipt
+        from starlette.requests import Request
         state=scope['app'].state
+        read=(scope['method']=='GET' and state.settings.mainnet_card_owner_receipts_enabled and PATH.fullmatch(scope['path']))
+        if not read and (scope['method'],scope['path']) != ('POST','/stripe/vault-card/webhook'):
+            return await JSONResponse({'detail':'Unavailable on this payment service.'},status_code=404)(scope,receive,send)
         try:
             with journals(state.settings,getattr(state,'generation_admission',None)):
+                if read:
+                    response=await saved_receipt(Request(scope,receive),state.settings,*read.groups())
+                    return await response(scope,receive,send)
                 return await self.app(scope,receive,send)
         except PublicArtifactMissing:
-            return await JSONResponse({'detail':'Checking the confirmed mainnet launch.'},status_code=503)(scope,receive,send)
+            return await JSONResponse({'detail':'Checking the confirmed mainnet launch.'},status_code=503,headers=PRIVATE if read else None)(scope,receive,send)
 
 
 async def poll_once(app, s):
@@ -141,6 +150,9 @@ async def activate(app, s, provider):
             CardInbox(str(path))
             funding=ProtocolFundingStore(str(path.with_name('funding.sqlite3')))
             app.state.mainnet_card_funding=funding
+        if s.mainnet_card_owner_receipts_enabled:
+            from .mainnet_card_receipts import ReceiptCustody
+            app.state.mainnet_receipt_custody=ReceiptCustody(s,admission)
         jobs=[asyncio.create_task(admission.run()),asyncio.create_task(run(app,s))]
         yield
     finally:
@@ -148,5 +160,6 @@ async def activate(app, s, provider):
         for task in jobs:
             with suppress(asyncio.CancelledError): await task
         if funding: funding.close()
+        app.state.mainnet_receipt_custody=None
         app.state.mainnet_card_funding=None
         app.state.generation_admission=None

@@ -85,7 +85,7 @@ async def test_post_genesis_http_service_reconciles_paid_order_and_denies_every_
     s=config.Settings(_env_file=None,network="mainnet",runtime_environment="test",stripe_mode="live",
         eip712_chain_id=8453,zkpassport_evm_chain_id=1,chia_primary_required=True,chia_primary_url="https://primary.invalid",
         chia_primary_ca_cert_path=str(tmp_path/"ca"),chia_primary_client_cert_path=str(tmp_path/"cert"),chia_primary_client_key_path=str(tmp_path/"key"),
-        mainnet_card_reconciliation_only=True,deployment_generation_id=c.prep.generation_id,
+        mainnet_card_reconciliation_only=True,mainnet_card_owner_receipts_enabled=True,vault_session_jwt_secret=secrets.token_hex(32),deployment_generation_id=c.prep.generation_id,
         admin_jwt_secret=secrets.token_hex(32),generation_preparation_path=str(prep),generation_preparation_hash=c.prep.manifest_hash,
         generation_chain_anchor_path=str(anchor),generation_chain_anchor_hash="0x"+sha256(anchor.read_bytes()).hexdigest(),
         stripe_restricted_key_file=str(env.key),stripe_account_id=ACCOUNT,vault_card_webhook_key_file=str(webhook),
@@ -135,6 +135,9 @@ async def test_post_genesis_http_service_reconciles_paid_order_and_denies_every_
                 b=bound(o)
                 fees={r:Coin(digest(f"role {r}"),till,20) for r in funding_roles(b)}
                 http.app.state.mainnet_card_funding.cards.allocate(b,hex_id(till),5,fees,coins)
+            url=f'/customer/purchases/{o.vault_launcher_id}/card/{o.collection_id}?purchase={o.purchase_id}'
+            assert (await api.get(url)).status_code==401
+            assert (await api.post(url)).status_code==404
             r=await api.post("/stripe/vault-card/webhook",content=body,headers={"Stripe-Signature":f"t={WHEN+5},v1={sig}"})
             assert r.status_code==200,r.text
             await service.poll_once(http.app,s)
@@ -144,6 +147,36 @@ async def test_post_genesis_http_service_reconciles_paid_order_and_denies_every_
                 f=http.app.state.mainnet_card_funding.cards.get(o.purchase_id)
                 assert f["state"]=="PAID" and f["payment"]==INTENT
                 with pytest.raises(GenerationStorageError):connect_generation_sqlite(str(tmp_path/"foreign.sqlite"))
+            from solslot_api.credential_auth import VerifiedOwner, issue_vault_session
+            from solslot_puzzles.generation_vault import vault_inner
+            from solslot_puzzles.vault_driver import one_leaf_merkle_root
+            from chia_rs.sized_bytes import bytes32
+            from types import SimpleNamespace
+            launcher=bytes32.from_hexstr(o.vault_launcher_id)
+            key=bytes.fromhex(o.owner_key[2:])
+            inner=vault_inner(vault_launcher_id=launcher,owner_pubkey=key,auth_type=o.owner_auth_type,
+                members_merkle_root=one_leaf_merkle_root(key),pool_launcher_id=digest('pool'),
+                identity_attest_root=digest('credential'),zkpassport_bridge_policy_hash=digest('bridge'))
+            # This order fixture has no on-chain vault. The real owner lineage reader
+            # is covered against simulated chain spends in test_generation_customer_identity_native.
+            tip=SimpleNamespace(network='mainnet',identity_verified=True,launcher=launcher,inner=inner,
+                                generation=bytes32.from_hexstr(o.generation_id))
+            monkeypatch.setattr(http.app.state.mainnet_receipt_custody,'current',AsyncMock(return_value=tip))
+            user=VerifiedOwner(o.owner_key,'chia_bls',SimpleNamespace(launcher_id=launcher))
+            def session(owner,scope='vault'):
+                return {'Authorization':'Bearer '+issue_vault_session(s,owner,scope=scope)[0]}
+            ok=await api.get(url,headers=session(user))
+            assert ok.status_code==200,ok.text
+            doc=ok.json()
+            assert doc['state']=='PROCESSING' and doc['paymentReceived'] is True
+            assert doc['deedLauncherIds']==list(o.deed_launcher_ids) and 'delivery' not in doc
+            assert ok.headers['x-solslot-generation-id']==s.deployment_generation_id
+            assert ok.headers['x-solslot-vault-destination']==o.destination_puzzle_hash
+            assert 'no-store' in ok.headers['cache-control'] and {'cookie','authorization'}<=set(k.strip().lower() for k in ok.headers['vary'].split(','))
+            assert (await api.get(url,headers=session(replace(user,owner_key=hex_id(digest('other')))))).status_code==403
+            assert (await api.get(url,headers=session(user,'relay_recovery'))).status_code==403
+            assert (await api.get(url.replace(o.collection_id,hex_id(digest('other'))),headers=session(user))).status_code==404
+            assert (await api.get(url+'&purchase='+o.purchase_id,headers=session(user))).status_code==400
             with pytest.raises(GenerationStorageError):connect_generation_sqlite(s.payment_purchase_db_path)
             http.app.state.generation_admission.snapshot=None
             assert (await api.post("/stripe/vault-card/webhook",content=body)).status_code==503
