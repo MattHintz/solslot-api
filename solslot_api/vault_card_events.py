@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import closing
+from dataclasses import replace
+from pathlib import Path
 import hmac
 import json
 import logging
@@ -232,6 +234,14 @@ def card_status(app, settings, order):
             if (operation.finality is None or not operation.finality.mature or operation.finality.network != order.network
                     or operation.finality.height != operation.confirmation_height):
                 return 'PROCESSING'
+            if order.network == 'mainnet':
+                from .vault_card_progress import confirmed_deeds, matches_payment
+                if not matches_payment(order, row, operation):
+                    return 'REVIEW_REQUIRED'
+                # The confirmed index pairs each original launcher with its output
+                # from the same bundle and original vault-bound basket.
+                if not confirmed_deeds(settings, order, operation):
+                    return 'PROCESSING'
             return 'DELIVERED'
         return 'REVIEW_REQUIRED'
     return 'REVIEW_REQUIRED' if operation.state == MANUAL_REVIEW else 'PROCESSING'
@@ -264,6 +274,19 @@ async def receive(request: Request, settings: Settings = Depends(get_settings)):
         order = orders.by_payment_intent(payment_id)
     if order is None and kind.startswith("checkout.session."):
         order = orders.by_session(obj.get("id"))
+    if (order is None and settings.network == 'mainnet' and kind == PAID
+            and meta.get('rail') == 'solslot_vault_card' and meta.get('network') == 'mainnet'
+            and meta.get('generation_id') == settings.deployment_generation_id):
+        # Keep Stripe retrying this installation's paid order during a restore.
+        raise HTTPException(503, 'Original card purchase temporarily unavailable.')
+    if order is not None and settings.network == 'mainnet' and (
+        order.network, order.mode, order.account_id, order.generation_id, order.generation_anchor_hash
+    ) != ('mainnet', 'live', settings.stripe_account_id, settings.deployment_generation_id,
+          settings.generation_chain_anchor_hash):
+        raise HTTPException(409, 'Original card purchase environment differs.')
+    if (order and getattr(settings,'mainnet_card_reconciliation_only',False)
+            and (order.bank_payment_configuration or order.bank_checkout_method)):
+        raise HTTPException(409, 'Bank order belongs to another service.')
     if order is None or (kind in BANK_EVENTS and not order.bank_payment_configuration):
         return {'received':True}
     if not re.fullmatch(r'pi_[A-Za-z0-9]+', payment_id or '') or not isinstance(obj.get('id'),str):
@@ -359,12 +382,43 @@ async def advance(app, settings, inbox, row, now):
         provider = VaultCardProvider(settings)
     else:
         provider = service.provider
-    require((await provider.account()).get('id') == order.account_id, 'Stripe account differs')
-    event = await provider.retrieve_event(row['event_id'])
-    require(event.get('id') == row['event_id'] and event.get('type') == row['kind']
-            and event.get('livemode') is (order.mode == 'live') and event.get('account',order.account_id) == order.account_id
-            and event['data']['object']['id'] == row['object_id'], 'Stripe event differs')
     settled = inbox.settlement(order.purchase_id)
+    mainnet_card = order.network == 'mainnet' and not order.bank_payment_configuration
+    if order.network == 'mainnet':
+        require((order.mode, order.generation_id, order.generation_anchor_hash)
+                == ('live', settings.deployment_generation_id, settings.generation_chain_anchor_hash),
+                'Original Stripe purchase generation differs')
+    # A crash can leave a verified settlement in SQLite before the KOS work
+    # was queued. On recovery check Stripe again before starting that delivery.
+    original_waiting = False
+    if mainnet_card and row['kind'] == PAID and settled and not settled['refund_id'] and now < order.expires_at:
+        try:
+            get_stripe_delivery_store(settings.stripe_delivery_db_path).get(order.purchase_id)
+        except StripeDeliveryNotFound:
+            original_waiting = True
+    verified = None
+    if mainnet_card and row['kind'] == PAID and (not settled or original_waiting):
+        from .mainnet_card_validator_reader import MainnetCardReaderProfile, read_mainnet_paid_card
+        require(row['object_id'] == row['payment_id'] and order.payment_intent_id in (None, row['payment_id']),
+                'Original PaymentIntent differs')
+        profile = MainnetCardReaderProfile(settings.stripe_account_id, settings.deployment_generation_id,
+                                           settings.generation_chain_anchor_hash,
+                                           Path(settings.stripe_restricted_key_file or ''))
+        # The intent can first appear in this notification. Bind it only after
+        # the original Stripe session, charge and vault-bound basket agree.
+        verified = await read_mainnet_paid_card(
+            profile, replace(order, payment_intent_id=row['payment_id']), row['event_id'], now=now)
+        if settled:
+            canonical = verified if verified.event_id == settled['event_id'] else await read_mainnet_paid_card(
+                profile, order, settled['event_id'], now=now)
+            require(stripe_settlement_evidence_to_json(canonical) == json.loads(settled['evidence']),
+                    'Recovered card payment differs from the original')
+    else:
+        require((await provider.account()).get('id') == order.account_id, 'Stripe account differs')
+        event = await provider.retrieve_event(row['event_id'])
+        require(event.get('id') == row['event_id'] and event.get('type') == row['kind']
+                and event.get('livemode') is (order.mode == 'live') and event.get('account',order.account_id) == order.account_id
+                and event['data']['object']['id'] == row['object_id'], 'Stripe event differs')
     if order.bank_payment_configuration:
         from .vault_bank_payment import reconcile_bank
         require(order.generation_id == settings.deployment_generation_id, "Bank order belongs to another generation")
@@ -395,16 +449,21 @@ async def advance(app, settings, inbox, row, now):
                 return 'DONE'
         raise EvidenceMismatch('Unexpected refund or dispute requires review')
     if not settled:
-        intent, session = await asyncio.gather(provider.retrieve_payment_intent(row['payment_id']),
-                                              provider.retrieve_session(order.session_id))
-        require(intent.get('id') == row['payment_id'], 'Payment intent differs')
-        if session.get('status') == 'open' and session.get('payment_status') == 'unpaid':
-            raise RuntimeError('Waiting for Checkout confirmation')
-        evidence = payment_evidence(order,intent,session,event,now)
+        bank_charge = None
+        if verified is not None:
+            evidence = verified
+        else:
+            intent, session = await asyncio.gather(provider.retrieve_payment_intent(row['payment_id']),
+                                                  provider.retrieve_session(order.session_id))
+            require(intent.get('id') == row['payment_id'], 'Payment intent differs')
+            if session.get('status') == 'open' and session.get('payment_status') == 'unpaid':
+                raise RuntimeError('Waiting for Checkout confirmation')
+            evidence = payment_evidence(order,intent,session,event,now)
+            if order.bank_payment_configuration:
+                bank_charge = intent['latest_charge']['id']
         order = orders.bind_payment_intent(order.purchase_id,order.session_id,row['payment_id'])
-        bank_charge = intent['latest_charge']['id'] if order.bank_payment_configuration else None
-        settled = inbox.paid(order,event['id'],stripe_settlement_evidence_to_json(evidence),row['payment_id'],
-                             bank_charge=bank_charge,observed_at=event['created'])
+        settled = inbox.paid(order,evidence.event_id,stripe_settlement_evidence_to_json(evidence),row['payment_id'],
+                             bank_charge=bank_charge,observed_at=evidence.observed_at)
     payment_id = settled['payment_id']
     require(payment_id == row['payment_id'], 'Original payment changed')
     if settled['refunded']:
@@ -412,8 +471,20 @@ async def advance(app, settings, inbox, row, now):
     bind_card_payment(app,order,payment_id)
     if inbox.review(order.purchase_id):
         return 'REVIEW'
-    if card_status(app,settings,order) == 'DELIVERED':
+    status = card_status(app,settings,order)
+    if status == 'DELIVERED':
         return 'DONE'
+    if mainnet_card and status == 'REVIEW_REQUIRED':
+        return 'REVIEW'
+    if mainnet_card and status == 'PROCESSING':
+        try:
+            operation = get_stripe_delivery_store(settings.stripe_delivery_db_path).get(order.purchase_id)
+        except StripeDeliveryNotFound:
+            pass
+        else:
+            # A finalized bundle with a lagging receipt index is never refunded.
+            if operation.state == FINALIZED:
+                return 'PENDING'
     if now < order.expires_at:
         if order.payment_expires_at is not None:
             # A real late capture remains payable back to the buyer after both deeds return.
@@ -442,6 +513,10 @@ async def advance(app, settings, inbox, row, now):
         notify = getattr(worker, 'notify_new_payment', None)
         if notify is not None:
             notify(operation)
+        return 'PENDING'
+    if mainnet_card and getattr(settings,'mainnet_card_reconciliation_only',False):
+        # Retain the paid receipt. The KOS return worker must reconcile the
+        # original inputs before the separate refund service may send money.
         return 'PENDING'
     # A transaction already in flight can still confirm. Independent chain evidence
     # of BOTH returned reservations must precede a full refund.

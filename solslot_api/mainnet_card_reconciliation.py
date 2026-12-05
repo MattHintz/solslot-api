@@ -1,0 +1,152 @@
+"""Post-genesis Stripe notifications for existing card orders. No HTTP purchase, refund or signing route."""
+import asyncio
+from contextlib import asynccontextmanager, contextmanager, suppress
+from pathlib import Path
+import logging
+import sqlite3
+import time
+
+from starlette.responses import JSONResponse
+
+from .generation_admission import GenerationAdmission, initialize_handoff
+from .generation_storage import _payment_role, generation_path
+from .public_artifact import PublicArtifactMissing
+
+log = logging.getLogger(__name__)
+
+
+def journal_roles(s):
+    opts = [generation_path(v, s.deployment_generation_id)
+            for v in (s.payment_purchase_db_path, s.stripe_delivery_db_path)]
+    orders, delivery = map(Path, opts)
+    if (not orders.is_absolute() or not delivery.is_absolute() or orders.parent != delivery.parent
+            or orders.parent.parent.parent.name != 'stripe-card-mainnet'
+            or (orders.name, delivery.name) != ('orders.sqlite3', 'delivery.sqlite3')):
+        raise ValueError('Separate mainnet card directory and journal names required')
+    roles = {str(orders): 'orders', str(delivery): 'kos-delivery',
+             str(orders.with_name('funding.sqlite3')): 'fee-allocation'}
+    if any(Path(p).resolve() != Path(p) for p in roles):
+        raise ValueError('Payment journal paths cannot use symlinks or traverse parents')
+    return roles
+
+
+def validate_profile(s):
+    from .mainnet_card_validator_reader import MainnetCardReaderProfile
+    if (s.network != 'mainnet' or s.stripe_mode != 'live' or not s.mainnet_card_reconciliation_only
+            or s.mainnet_founder_enrollment_only or s.mainnet_confirmed_admin_only or s.api_docs_enabled
+            or s.runtime_environment not in ('production','test')
+            or s.stripe_api_url != 'https://api.stripe.com' or not s.chia_primary_required
+            or not s.chia_primary_url or not s.chia_primary_url.startswith('https://')
+            or not all(v and Path(v).is_absolute() for v in (
+                s.chia_primary_ca_cert_path,s.chia_primary_client_cert_path,s.chia_primary_client_key_path,
+                s.generation_chain_anchor_path,s.generation_preparation_path,s.vault_card_webhook_key_file,
+                s.stripe_restricted_key_file,s.payment_purchase_db_path,s.stripe_delivery_db_path))
+            or s.allowed_origins() or not s.security_headers_enabled or not s.hsts_enabled
+            or s.zkpassport_validator_threshold != 2 or len(s.admin_jwt_secret or '') < 32
+            or s.vault_card_fee_seed_file or s.faucet_seed_hex or s.faucet_mnemonic or s.faucet_master_sk_hex
+            or s.launch_owner_claim_token or s.generation_customer_purchase_fee_signer_key_path):
+        raise ValueError('Mainnet card reconciliation requires a dedicated live read profile and authenticated primary')
+    if any(k.endswith('_enabled') and getattr(s,k) for k in type(s).model_fields
+           if k not in {'security_headers_enabled','hsts_enabled','admin_operation_approvals_enabled','protocol_fee_native_admission_enabled'}):
+        raise ValueError('Card reconciliation cannot enable customer checkout or another capability')
+    MainnetCardReaderProfile(s.stripe_account_id,s.deployment_generation_id,
+                             s.generation_chain_anchor_hash,Path(s.stripe_restricted_key_file))
+    journal_roles(s)
+
+
+@contextmanager
+def journals(s, admission):
+    if (not isinstance(admission, GenerationAdmission) or admission.settings is not s or admission.evidence is None
+            or not s.mainnet_card_reconciliation_only or s.network != 'mainnet'):
+        raise PublicArtifactMissing('Confirmed mainnet payment authority is unavailable')
+    with admission.request_context():
+        token = _payment_role.set((journal_roles(s),admission))
+        try:
+            yield
+        finally:
+            _payment_role.reset(token)
+
+
+class PaidCardRoutes:
+    def __init__(self,app): self.app=app
+
+    async def __call__(self,scope,receive,send):
+        if scope['type']=='websocket':
+            return await send({'type':'websocket.close','code':1008})
+        if scope['type']!='http':
+            return await self.app(scope,receive,send)
+        if (scope['method'],scope['path']) != ('POST','/stripe/vault-card/webhook'):
+            return await JSONResponse({'detail':'Unavailable on this payment service.'},status_code=404)(scope,receive,send)
+        state=scope['app'].state
+        try:
+            with journals(state.settings,getattr(state,'generation_admission',None)):
+                return await self.app(scope,receive,send)
+        except PublicArtifactMissing:
+            return await JSONResponse({'detail':'Checking the confirmed mainnet launch.'},status_code=503)(scope,receive,send)
+
+
+async def poll_once(app, s):
+    from .vault_card_events import CardInbox, advance, EvidenceMismatch
+    with journals(s,app.state.generation_admission):
+        inbox=CardInbox(s.payment_purchase_db_path)
+        row=inbox.claim(int(time.time()))
+        if row is None: return False
+        try:
+            async with asyncio.timeout(90):
+                state=await advance(app,s,inbox,row,int(time.time()))
+        except EvidenceMismatch as exc:
+            inbox.finish(row,'REVIEW',str(exc))
+        except Exception as exc:
+            inbox.finish(row,'PENDING',type(exc).__name__)
+        else:
+            inbox.finish(row,state)
+        return True
+
+
+async def run(app, s):
+    while True:
+        try:
+            if await poll_once(app,s): continue
+        except (PublicArtifactMissing,sqlite3.Error):
+            log.warning('Card reconciliation waiting for confirmed generation or journals')
+        await asyncio.sleep(2)
+
+
+@asynccontextmanager
+async def activate(app, s, provider):
+    from .vault_card_events import CardInbox, signing_key
+    from .vault_card_store import VaultCardStore
+    from .vault_card_provider import VaultCardProvider
+    from solslot_puzzles.generation_mint import GenerationMint
+    from solslot_puzzles.payment_artifacts_v3 import STRIPE_PAYMENT_PROVIDER_ID
+    from .validator_quorum import configured_validator_pubkeys
+    from .protocol_funding_store import ProtocolFundingStore
+
+    validate_profile(s)
+    admission=await initialize_handoff(s,provider)
+    mints = [c for c in admission.anchor.economic_components if isinstance(c, GenerationMint)]
+    if (len(mints) != 1 or mints[0].validator_pubkeys != configured_validator_pubkeys(s)
+            or mints[0].provider_id != STRIPE_PAYMENT_PROVIDER_ID):
+        raise ValueError('Payment validators differ from the confirmed generation')
+    signing_key(s.vault_card_webhook_key_file)
+    await VaultCardProvider(s).account()
+    app.state.generation_admission=admission
+    jobs=[]
+    funding=None
+    try:
+        with journals(s,admission):
+            path=Path(s.payment_purchase_db_path)
+            path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+            VaultCardStore(str(path))
+            CardInbox(str(path))
+            funding=ProtocolFundingStore(str(path.with_name('funding.sqlite3')))
+            app.state.mainnet_card_funding=funding
+        jobs=[asyncio.create_task(admission.run()),asyncio.create_task(run(app,s))]
+        yield
+    finally:
+        for task in jobs: task.cancel()
+        for task in jobs:
+            with suppress(asyncio.CancelledError): await task
+        if funding: funding.close()
+        app.state.mainnet_card_funding=None
+        app.state.generation_admission=None

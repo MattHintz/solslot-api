@@ -3,10 +3,15 @@
 The old files are never migrated into a new generation. A marker is admitted
 only in an empty database, before schema setup or journal-mode changes.
 """
+from contextvars import ContextVar
 from pathlib import Path
 import sqlite3
 
 from .generation_context import generation_bytes
+
+
+# Set from the verified mainnet card service at its HTTP/worker boundary.
+_payment_role = ContextVar('mainnet_payment_journal_role', default=None)
 
 
 class GenerationStorageError(ValueError):
@@ -33,6 +38,18 @@ def connect_generation_sqlite(database, *args, generation_id=None, generation_ne
     behavior. All owned store constructors use this entry point, so copying
     an old database into a new namespace cannot silently admit its receipts.
     """
+    scope = _payment_role.get()
+    if scope is not None:
+        roles, admission = scope
+        # This check also covers new opens in a long-running worker.
+        with admission.request_context():
+            role = roles.get(str(database))
+            if role is None or founder_enrollment or governance_consent:
+                raise GenerationStorageError('outside the confirmed mainnet payment journals')
+        generation_network = 'mainnet'
+        generation_id = admission.settings.deployment_generation_id
+    else:
+        role = None
     con=sqlite3.connect(database,*args,**kwargs)
     try:
         path=Path(str(database))
@@ -42,7 +59,7 @@ def connect_generation_sqlite(database, *args, generation_id=None, generation_ne
             if generation_id is not None and generation_bytes(generation_id)!=generation_bytes(generation):
                 raise GenerationStorageError('state path belongs to another deployment generation')
             generation_id=generation
-        bind_generation(con,generation_id,generation_network,founder_enrollment=founder_enrollment, governance_consent=governance_consent)
+        bind_generation(con,generation_id,generation_network,founder_enrollment=founder_enrollment, governance_consent=governance_consent, payment_role=role)
         return con
     except Exception:
         con.close()
@@ -61,20 +78,27 @@ def generation_path(path: str, generation_id: str | None) -> str:
     return str(original.parent / 'generations' / generation / original.name)
 
 
-def bind_generation(connection: sqlite3.Connection, generation_id: str | None, network: str = 'testnet11', *, founder_enrollment: bool = False, governance_consent: bool = False) -> None:
+def bind_generation(connection: sqlite3.Connection, generation_id: str | None, network: str = 'testnet11', *, founder_enrollment: bool = False, governance_consent: bool = False, payment_role=None) -> None:
     """Call before any store migration. Recheck admission under a write lock."""
+    if payment_role is not None and (payment_role not in ('orders','kos-delivery','fee-allocation')
+            or network != 'mainnet' or not generation_id or founder_enrollment or governance_consent):
+        raise GenerationStorageError('invalid mainnet payment journal role')
     if founder_enrollment and governance_consent:
         raise GenerationStorageError("Mainnet journals have separate roles")
     if (founder_enrollment or governance_consent) and (network != "mainnet" or generation_id is None):
         raise GenerationStorageError("mainnet founder enrollment requires a distinct generation")
     if generation_id is not None:
         generation_id = '0x' + generation_bytes(generation_id).hex()
-        if network != 'testnet11' and not (founder_enrollment or governance_consent):
+        if network != 'testnet11' and not (founder_enrollment or governance_consent or payment_role):
             raise GenerationStorageError('replacement generation is restricted to Testnet11')
 
     def check():
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if 'deployment_generation_binding' in tables:
+            if ('mainnet_card_journal_role' in tables) != bool(payment_role):
+                raise GenerationStorageError('database was created for a different service')
+            if payment_role and [tuple(r) for r in connection.execute('SELECT role FROM mainnet_card_journal_role')] != [(payment_role,)]:
+                raise GenerationStorageError('mainnet payment journals cannot change roles')
             if ('mainnet_consent_journal_role' in tables) != bool(governance_consent):
                 raise GenerationStorageError('database was created for a different service')
             rows = connection.execute('SELECT generation_id,network FROM deployment_generation_binding').fetchall()
@@ -94,6 +118,9 @@ def bind_generation(connection: sqlite3.Connection, generation_id: str | None, n
             connection.execute('CREATE TABLE deployment_generation_binding '
                 '(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation_id TEXT NOT NULL, network TEXT NOT NULL)')
             connection.execute('INSERT INTO deployment_generation_binding VALUES (1,?,?)', (generation_id, network))
+            if payment_role:
+                connection.execute('CREATE TABLE mainnet_card_journal_role (singleton INTEGER PRIMARY KEY CHECK(singleton=1), role TEXT NOT NULL)')
+                connection.execute('INSERT INTO mainnet_card_journal_role VALUES (1,?)', (payment_role,))
             if governance_consent:
                 connection.execute('CREATE TABLE mainnet_consent_journal_role (singleton INTEGER PRIMARY KEY CHECK(singleton=1))')
                 connection.execute('INSERT INTO mainnet_consent_journal_role VALUES (1)')
