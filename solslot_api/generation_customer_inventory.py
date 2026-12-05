@@ -58,6 +58,7 @@ class CurrentPrimaryInventory:
     pool_launcher_id: bytes32
     items: tuple[CurrentPrimaryItem, ...]
     evidence: Any
+    network: str = "testnet11"
 
     def require_available(self, launcher: bytes32):
         matched = [item for item in self.items if item.original.terms.deed_launcher_id == launcher]
@@ -70,7 +71,7 @@ class CurrentPrimaryInventory:
         # Never claim a sale is open merely because an unspent deed exists.
         return {
             'schema': 'solslot.current-primary-inventory.v1',
-            'generationId': h(self.generation), 'network': 'testnet11',
+            'generationId': h(self.generation), 'network': self.network,
             'collectionHash': h(self.collection), 'editionHash': h(self.edition),
             'metadataRoot': h(self.metadata_root), 'mintAuthorityCoinId': h(self.mint_coin_id),
             'deedCount': len(self.items),
@@ -81,7 +82,8 @@ class CurrentPrimaryInventory:
 
 async def resolve_current_primary_inventory(*, settings, anchor, provider,
         collection: bytes32, edition_hash: bytes32, metadata_root: bytes32,
-        deed_launchers: tuple[bytes32, ...] | None = None, checkout_release: str | None = None):
+        deed_launchers: tuple[bytes32, ...] | None = None, checkout_release: str | None = None,
+        network: str = "testnet11"):
     """Reconstruct exact minted terms and currently spendable inventory.
 
     Network errors and inconsistent evidence abort the read; they never become
@@ -90,19 +92,27 @@ async def resolve_current_primary_inventory(*, settings, anchor, provider,
     consensus history reader shared with the Sols batch route.
     """
     generation = getattr(settings, 'deployment_generation_id', None)
-    if (settings.network != 'testnet11' or not generation
+    if (network not in ('testnet11', 'mainnet') or settings.network != network or not generation
             or bytes32.from_hexstr(generation) != anchor.issuance.generation
             or any(not isinstance(value, bytes32) or value == bytes32.zeros
                    for value in (collection, edition_hash, metadata_root))):
         raise ValueError('CURRENT_PRIMARY_GENERATION_CHANGED')
     network_info = await provider.get_network_info_primary()
-    if network_info.get('network_name') != 'testnet11':
+    if network_info.get('network_name') != network:
         raise ValueError('CURRENT_PRIMARY_NETWORK_CHANGED')
-    if checkout_release is None:
+    if network == 'mainnet':
+        # Never apply a staging authority cache to a production order. The chain
+        # resolver independently verifies network genesis, sync and all current tips.
+        founder = anchor.administrator
+        if not founder or not founder.identity_vaults or any(v.network != network for v in founder.identity_vaults):
+            raise ValueError('CURRENT_PRIMARY_NETWORK_CHANGED')
+    if checkout_release is None or network == 'mainnet':
         chain = await resolve_generation_chain(anchor, provider=provider)
     else:
         from .vault_card_authority_reads import checkout_authority_history
         chain = await checkout_authority_history(anchor, provider, checkout_release, network_info)
+    if chain.network != network:
+        raise ValueError('CURRENT_PRIMARY_NETWORK_CHANGED')
     mints = [history for history in chain.economic_components.values()
              if isinstance(history.state, GenerationMint)]
     pools = [history for history in chain.economic_components.values()
@@ -125,6 +135,8 @@ async def resolve_current_primary_inventory(*, settings, anchor, provider,
     if edition.commitment != edition_hash or edition.metadata_root != metadata_root:
         raise ValueError('CURRENT_PRIMARY_REVIEWED_EDITION_CHANGED')
     originals = transition.before.inventories(edition)
+    if any(item.terms.network != network for item in originals):
+        raise ValueError('CURRENT_PRIMARY_DEED_NETWORK_CHANGED')
     by_launcher = {item.terms.deed_launcher_id: item for item in originals}
     if not originals or len(originals) > 100 or len(by_launcher) != len(originals):
         raise ValueError('CURRENT_PRIMARY_ISSUANCE_INCONSISTENT')
@@ -151,4 +163,4 @@ async def resolve_current_primary_inventory(*, settings, anchor, provider,
     if not await current_evidence_unchanged(chain, provider=provider):
         raise ValueError('CURRENT_PRIMARY_AUTHORITY_CHANGED_DURING_READ')
     return CurrentPrimaryInventory(anchor.issuance.generation, collection, edition_hash,
-        metadata_root, mint.current.coin.name(), pool.state.launcher_id, items, chain)
+        metadata_root, mint.current.coin.name(), pool.state.launcher_id, items, chain, network)
