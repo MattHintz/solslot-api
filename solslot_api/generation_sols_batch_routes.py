@@ -1,4 +1,4 @@
-"""Native offer receipts and explicit source-scoped testnet batch execution."""
+"""Native offer receipts and explicit source-scoped batch execution."""
 import asyncio
 import sqlite3
 import time
@@ -16,6 +16,7 @@ from .generation_sols_batches import external_inputs,parse_signed_order,verify_o
 from .generation_operations import submit_saved_operation
 from .protocol_submission import ProtocolSubmissionError
 from .generation_sols_policy import require_order_policy,REVIEWED_FEES
+from .faucet import AGG_SIG_ME_DATA
 
 router=APIRouter(tags=['generation-sols-batches'])
 Identity=Annotated[str,Path(pattern=r'^0x[0-9a-f]{64}$')]
@@ -23,15 +24,28 @@ Identity=Annotated[str,Path(pattern=r'^0x[0-9a-f]{64}$')]
 
 def runtime(request,settings):
     book=getattr(request.app.state,'generation_sols_orders',None)
-    if (settings.network!='testnet11' or not settings.generation_sols_batch_enabled or book is None
+    if (settings.network not in AGG_SIG_ME_DATA or not settings.generation_sols_batch_enabled or book is None
+            or (settings.network == 'mainnet' and not settings.mainnet_confirmed_admin_only)
             or book.generation_id!=settings.deployment_generation_id):
-        raise HTTPException(503,detail={'code':'SOLS_BATCH_NOT_READY','message':'Batch ordering is waiting for the verified testnet generation.'})
+        raise HTTPException(503,detail={'code':'SOLS_BATCH_NOT_READY','message':'Batch ordering is waiting for the verified Chia generation.'})
     return book
+
+
+def require_payment_route(book, asset):
+    catalog = book.catalog()
+    proof = (catalog.get('signedPricesByAsset') or {}).get('0x' + (asset or bytes32.zeros).hex())
+    now = int(time.time())
+    checked = catalog.get('lastCheckedAt')
+    if (not catalog.get('ready') or type(checked) is not int or not 0 <= now - checked <= 45
+            or not proof or not proof['round']['validFrom'] <= now < proof['round']['validUntil']):
+        raise ValueError('SOLS_PAYMENT_PRICE_UNAVAILABLE')
 
 
 def public_error(exc):
     if isinstance(exc,ValueError):
         code=str(exc) if str(exc).isupper() and len(str(exc))<80 else 'SOLS_OFFER_REVIEW_CHANGED'
+        if code == 'SOLS_PAYMENT_PRICE_UNAVAILABLE':
+            return HTTPException(503,detail={'code':code,'message':'A fresh signed price is unavailable for this payment asset. Your original offer stays in your wallet.'})
         if code in ('SOLS_FEE_POLICY_UNAVAILABLE','SOLS_FEE_POLICY_REVIEW_REQUIRED'):
             return HTTPException(503,detail={'code':code,'message':'New orders are waiting for a fresh review of the offering fee. Keep your saved offer and receipt; its signed terms will not change.'})
         return HTTPException(409,detail={'code':code,'message':'The offer or current settlement inputs need another review. Your original offer is retained.'})
@@ -44,10 +58,19 @@ def batch_capability(request:Request,settings:Annotated[Settings,Depends(get_set
     catalog=book.catalog() if book else None
     try:
         require_order_policy(book)
-        fresh=bool(catalog.get('ready'))
+        now = int(time.time())
+        checked = catalog.get('lastCheckedAt')
+        fresh = (bool(catalog.get('ready')) and type(checked) is int
+                 and 0 <= now - checked <= 45)
+        if settings.network == 'mainnet':
+            fresh = (fresh and settings.mainnet_confirmed_admin_only
+                     and getattr(getattr(request.app.state, 'protocol_submitter', None), 'mainnet_sols_batch', False))
     except (ValueError,AttributeError):fresh=False
-    return {'generationId':settings.deployment_generation_id,'network':'testnet11','purpose':'TEST_ONLY',
-        'enabled':bool(settings.network=='testnet11' and settings.generation_sols_batch_enabled and fresh
+    if settings.network == 'mainnet' and catalog:
+        catalog = {key: catalog[key] for key in ('generationId', 'ready', 'lastCheckedAt',
+            'errorCode', 'inventory', 'nativePaymentReady', 'approvedPaymentAssets') if key in catalog}
+    return {'generationId':settings.deployment_generation_id,'network':settings.network,'purpose':'MAINNET' if settings.network == 'mainnet' else 'TEST_ONLY',
+        'enabled':bool(settings.network in AGG_SIG_ME_DATA and settings.generation_sols_batch_enabled and fresh
             and book.generation_id==settings.deployment_generation_id),
         'solsAssetId':'0x'+book.sols_asset.hex() if book else None,'catalog':catalog,
         'solsDecimals':3,'pollAfterSeconds':30,'identityRequiredForSols':False,'identityRequiredForSmartDeed':True,
@@ -76,16 +99,17 @@ async def review_offer(body:ReviewOffer,request:Request,settings:Annotated[Setti
             offered=offer.get_offered_amounts()
             if len(offered)!=1:raise ValueError('SOLS_OFFER_PAYMENT_CHANGED')
             asset=next(iter(offered));destination=requested[0].puzzle_hash
+            require_payment_route(book, asset)
             order=inspect_buyer_offer(offer,generation=book.generation,sols_asset=book.sols_asset,
                 sols_driver=chia_cat_driver(book.sols_asset),payment_asset=asset,
                 destination_inner_hash=destination,approved_payment_assets=book.approved_assets)
-            verify_order_signature(offer)
-            if (await provider.get_network_info_primary()).get('network_name')!='testnet11':raise ValueError('SOLS_NETWORK_CHANGED')
+            verify_order_signature(offer, additional_data=AGG_SIG_ME_DATA[settings.network])
+            if (await provider.get_network_info_primary()).get('network_name') != settings.network:raise ValueError('SOLS_NETWORK_CHANGED')
             for coin in external_inputs(offer):await unspent(provider,coin)
             return {'generationId':book.generation_id,'orderId':'0x'+order.order_id.hex(),
                 'paymentAsset':'0x'+asset.hex() if asset else None,'paymentAmount':str(order.payment_amount),
                 'solsAmount':str(order.sols_amount),'destination':'0x'+destination.hex(),
-                'destinationAddress':encode_puzzle_hash(destination,'txch'),**fees,'identityRequired':False}
+                'destinationAddress':encode_puzzle_hash(destination, 'xch' if settings.network == 'mainnet' else 'txch'),**fees,'identityRequired':False}
     except (ValueError,OSError,TimeoutError,RuntimeError,sqlite3.Error) as exc:raise public_error(exc) from exc
 
 
@@ -108,13 +132,14 @@ async def place_offer(body:PlaceOffer,request:Request,settings:Annotated[Setting
             existing=book.existing_receipt(offer,body.receipt_key)
             if existing:return existing
             require_order_policy(book)
-            if (await provider.get_network_info_primary()).get('network_name')!='testnet11':raise ValueError('SOLS_NETWORK_CHANGED')
+            require_payment_route(book, bytes32.from_hexstr(body.payment_asset) if body.payment_asset else None)
+            if (await provider.get_network_info_primary()).get('network_name') != settings.network:raise ValueError('SOLS_NETWORK_CHANGED')
             from solslot_puzzles.generation_batch_orders import inspect_buyer_offer
             from solslot_puzzles.primary_purchase_v2_driver import chia_cat_driver
             inspect_buyer_offer(offer,generation=book.generation,sols_asset=book.sols_asset,sols_driver=chia_cat_driver(book.sols_asset),
                 payment_asset=bytes32.from_hexstr(body.payment_asset) if body.payment_asset else None,
                 destination_inner_hash=bytes32.from_hexstr(body.destination),approved_payment_assets=book.approved_assets)
-            verify_order_signature(offer)
+            verify_order_signature(offer, additional_data=AGG_SIG_ME_DATA[settings.network])
             for coin in external_inputs(offer):await unspent(provider,coin)
             return book.place(offer,payment_asset=bytes32.from_hexstr(body.payment_asset) if body.payment_asset else None,
                 destination=bytes32.from_hexstr(body.destination),now=int(time.time()),receipt_key=body.receipt_key)
@@ -127,7 +152,19 @@ def order_status(identity:Identity,request:Request,settings:Annotated[Settings,D
     book=runtime(request,settings)
     try:
         book.authorize_receipt(identity,receipt_key)
-        return book.status(identity)
+        receipt = book.status(identity)
+        if receipt['stage'] == 'FILLED':
+            journal = getattr(request.app.state, 'generation_operations', None)
+            if journal and receipt['operationId']:
+                operation = journal.status(receipt['operationId'])
+                if operation['stage'] == 'CONFIRMED' and operation['transactionId'] == receipt['transactionId']:
+                    review = operation.get('review') or {}
+                    for buyer in review.get('buyers', []):
+                        if buyer.get('orderId') == identity and 'changeAmount' in buyer:
+                            receipt.update(changeAmount=buyer['changeAmount'], netPaymentAmount=buyer['netPaymentAmount'],
+                                           paymentDecimals=review['paymentDecimals'])
+                            break
+        return receipt
     except ValueError as exc:raise HTTPException(404,detail={'code':'SOLS_ORDER_NOT_FOUND'}) from exc
 
 
@@ -148,8 +185,12 @@ def remove_offer(body:RemoveOffer,identity:Identity,request:Request,settings:Ann
 def waiting_orders(request:Request,settings:Annotated[Settings,Depends(get_settings)]):
     book=runtime(request,settings)
     journal=getattr(request.app.state,'generation_operations',None)
+    submitter = getattr(request.app.state, 'protocol_submitter', None)
+    is_mainnet = settings.network == 'mainnet'
     return {'generationId':book.generation_id,'orders':book.waiting(512),'catalog':book.catalog(),
-        'operations':[row for row in journal.recent(50) if row['kind']=='PRIMARY_SOLS_BATCH'] if journal else []}
+        'operations':[row for row in journal.recent(50) if row['kind']=='PRIMARY_SOLS_BATCH'] if journal else [],
+        **({'network': settings.network, 'executionEnabled': bool(getattr(submitter, 'mainnet_sols_batch', False)),
+            'maximumFeeMojos': str(min(settings.protocol_maximum_fee_mojos, 1_000_000_000))} if is_mainnet else {})}
 
 
 class PrepareBatch(Model):
@@ -204,7 +245,11 @@ class ExecuteBatch(Model):
 async def submit_batch(body:ExecuteBatch,request:Request,settings:Annotated[Settings,Depends(get_settings)]):
     book=runtime(request,settings);journal=getattr(request.app.state,'generation_operations',None)
     submitter=getattr(request.app.state,'protocol_submitter',None)
-    if journal is None or submitter is None or not settings.generation_execution_enabled:
+    execution_enabled = settings.generation_execution_enabled or (
+        settings.network == 'mainnet' and settings.mainnet_confirmed_admin_only
+        and settings.generation_sols_batch_enabled and getattr(submitter, 'mainnet_sols_batch', False)
+    )
+    if journal is None or submitter is None or not execution_enabled:
         raise HTTPException(503,detail={'code':'SOLS_BATCH_EXECUTION_NOT_ENABLED'})
     try:
         async with request.app.state.generation_sols_guard:

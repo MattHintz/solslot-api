@@ -37,7 +37,7 @@ def valid_expired_input_evidence(bundle, proof):
 
 
 class ProtocolFundingStore:
-    def __init__(self, path: str):
+    def __init__(self, path: str, *, mainnet_sols_generation=None):
         self.path = str(path)
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -47,7 +47,10 @@ class ProtocolFundingStore:
             os.fchmod(fd, 0o600)
             os.close(fd)
         self.lock = threading.RLock()
-        self.db = connect_generation_sqlite(self.path, isolation_level=None, check_same_thread=False)
+        self.db = connect_generation_sqlite(self.path, isolation_level=None, check_same_thread=False,
+            generation_id=mainnet_sols_generation,
+            generation_network="mainnet" if mainnet_sols_generation else "testnet11",
+            sols_batch_role="funding" if mainnet_sols_generation else None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("PRAGMA journal_mode=WAL")

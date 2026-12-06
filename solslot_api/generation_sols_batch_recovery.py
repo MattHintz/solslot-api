@@ -17,13 +17,13 @@ async def release_batch_quote(book,journal,identity,submitter,*,clock):
     store=submitter.funding_store
     if store is None:raise ValueError('SAVED_BATCH_FUNDING_JOURNAL_REQUIRED')
     backing=int(saved['review']['issuanceBackingMojos'])
-    document=store.lookup('testnet11',bundle_id(protocol),{'feeTill':submitter.faucet.address_hex,
+    document=store.lookup(journal.network,bundle_id(protocol),{'feeTill':submitter.faucet.address_hex,
         'purpose':None,'backingMojos':backing})
     if document:
         funded=PreparedProtocolBundle(SpendBundle.from_json_dict(document['spendBundle']),
             int(document['feeMojos']),document['feeCoinId'],int(document['backingMojos']))
         journal.save_funded(identity,funded,int(clock()))
-        if not store.is_released('testnet11',bundle_id(protocol)):
+        if not store.is_released(journal.network,bundle_id(protocol)):
             from .chia_provider import ChiaProviderError
             try:observed=await submitter.provider.observe_exact_protocol_bundle(document['spendBundle'])
             except ChiaProviderError:observed=None

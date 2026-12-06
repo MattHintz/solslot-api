@@ -247,6 +247,29 @@ class GenerationChainEvidence:
                 fees={'totalBps':parameters.exchange_fee_bps,'protocolBps':parameters.protocol_fee_bps,
                     'sgtRewardsBps':parameters.sgt_rewards_fee_bps,'authorityId':h(history.state.component_id),
                     'revision':history.state.revision}
+        # A verified accounting reference. Spendable cash and offered exchange prices
+        # are separate checks and are deliberately absent from this projection.
+        from solslot_puzzles.generation_pool import GenerationPool
+        pools = [x for key, x in self.economic_components.items()
+                 if isinstance(x.state, GenerationPool) and key == x.state.component_id
+                 and x.state.generation == gov.sgt.generation and x.state.component() in registry.components]
+        sols_reserve = None
+        if len(pools) == 1:
+            tip = pools[0]
+            pool = tip.state
+            e = pool.economics.economics
+            if e.bootstrap_complete:
+                sols_reserve = {
+                    'network': self.network, 'generation': h(pool.generation),
+                    'componentId': h(pool.component_id), 'poolLauncher': h(pool.launcher_id),
+                    'solsAssetId': h(pool.permanent.permanent_rules.sols_tail_hash),
+                    'coinId': h(tip.current.coin.name()), 'block': tip.current.confirmed_height,
+                    'stateHash': h(pool.state().get_tree_hash()), 'deedCount': e.deed_count,
+                    'testUsdDeedValueMicros': str(e.inventory_nav_micro_usd),
+                    'testUsdTreasuryMicros': str(e.treasury_assets_micro_usd),
+                    'testUsdLiabilitiesMicros': str(e.proven_liabilities_micro_usd),
+                    'circulatingAtomic': str(e.circulating_sols_mojos), 'reserveAtomic': str(e.reserve_sols_mojos),
+                }
         proposal = None
         opened=[t.after.active for t in self.governance.transitions if t.action=='OPEN']
         approved=[{'proposalId':h(p.proposal_id),**public_bill(p.bill)} for p in opened
@@ -277,7 +300,7 @@ class GenerationChainEvidence:
         return {'generationId':h(gov.sgt.generation),'network':self.network,'checkedAt':checked_at,
             'active':bool(gov.active or registry.pending or registry.reopening),
             **({'defaultVotingSeconds': gov.proposal_duration()} if gov.kernel_revision in (2, 3, 4) else {}),
-            'exchangeFees':fees,
+            'solsReserveValue': sols_reserve, 'exchangeFees': fees,
             'statutesWitnesses':statutes_witnesses,
             'rewardAuthorities':reward_authorities,
             'stateProof':{'supported':gov.version>=2 and gov.module_hash==load_puzzle('generation_extension_v2.clsp').get_tree_hash(),

@@ -88,10 +88,15 @@ class ProtocolBundleSubmitter:
         faucet: Faucet,
         policy: ProtocolFeePolicy,
         funding_store=None,
+        mainnet_sols_batch: bool = False,
     ) -> None:
         self.provider = provider
         self.faucet = faucet
         self.policy = policy
+        if mainnet_sols_batch and (faucet.network != 'mainnet' or not policy.native_admission_enabled
+                                   or not policy.enabled or funding_store is None):
+            raise ValueError('Mainnet batch dispatch requires native admission and durable funding')
+        self.mainnet_sols_batch = mainnet_sols_batch
         self._lock = asyncio.Lock()
         self._fee_coin_reservation_sources: list[
             Callable[[], Iterable[str | bytes]]
@@ -223,12 +228,12 @@ class ProtocolBundleSubmitter:
         primary record, no mempool spend, and a stable synced chain tip.
         """
         from .protocol_admission import admission_conditions, primary_admission_state
-        if (await self.provider.get_network_info_primary()).get('network_name') != 'testnet11':
-            raise ProtocolSubmissionError('Expiry reconciliation requires the primary Testnet11 node')
+        if (await self.provider.get_network_info_primary()).get('network_name') != ('mainnet' if self.mainnet_sols_batch else 'testnet11'):
+            raise ProtocolSubmissionError('Expiry reconciliation requires the configured primary Chia network')
         response = await self.provider.get_fee_estimate(target_times=[self.policy.target_seconds],
             spend_bundle=bundle.to_json_dict(), require_primary=True)
         height, _, _, peak_time = primary_admission_state(response)
-        conditions = admission_conditions(bundle, height, self.faucet.network)
+        conditions = admission_conditions(bundle, height, self.faucet.network, mainnet_sols_batch=self.mainnet_sols_batch)
         expiry = conditions.before_seconds_absolute
         if expiry is None or peak_time < int(expiry):
             raise ProtocolSubmissionError('Saved transaction is not proven expired on chain; its inputs remain reserved')
@@ -525,9 +530,12 @@ class ProtocolBundleSubmitter:
         if self.policy.native_admission_enabled:
             from .protocol_admission import admission_conditions, mempool_fee_floor, primary_admission_state, require_absolute_admission, require_relative_admission
             height, used, capacity, peak_time = primary_admission_state(response)
-            conditions = admission_conditions(bundle, height, self.faucet.network)
+            if self.mainnet_sols_batch and (await self.provider.get_network_info_primary()).get('network_name') != 'mainnet':
+                raise ProtocolSubmissionError('The primary node has not verified Chia mainnet')
+            conditions = admission_conditions(bundle, height, self.faucet.network, mainnet_sols_batch=self.mainnet_sols_batch)
             require_absolute_admission(conditions, height=height, peak_time=peak_time)
-            await require_relative_admission(conditions, bundle, provider=self.provider, height=height, peak_time=peak_time)
+            await require_relative_admission(conditions, bundle, provider=self.provider, height=height, peak_time=peak_time,
+                **({'network': 'mainnet'} if self.mainnet_sols_batch else {}))
             cost = int(conditions.cost)
             if self.policy.cost_fee_tiers_enabled:
                 try:
