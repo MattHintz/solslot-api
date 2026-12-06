@@ -17,7 +17,7 @@ from typing import Annotated, Any, Literal, Mapping, Optional
 from clvm.casts import int_to_bytes
 from chia_rs import AugSchemeMPL, G1Element, G2Element
 from eth_utils import keccak
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .admin_auth import require_admin_jwt
@@ -37,7 +37,7 @@ from .genesis_store import (
     GenesisStore,
     GenesisStoreError,
 )
-from .launch_control import LAUNCH_COOKIE_NAME, require_launch_session
+from .launch_control import LAUNCH_COOKIE_NAME, LaunchSession, require_launch_session
 from .public_artifact import (
     PublicArtifactError,
     PublicArtifactMissing,
@@ -46,6 +46,7 @@ from .public_artifact import (
 
 
 router = APIRouter(prefix="/admin/security", tags=["admin-security"])
+founder_recovery_router = APIRouter(prefix="/admin/launch/recovery", tags=["founder-recovery"])
 
 AUTHORITY_EVM_CHAIN_ID = 84_532
 DRILL_TTL_SECONDS = 15 * 60
@@ -222,11 +223,17 @@ def _drill_payload(
     evm_chain_id: int = AUTHORITY_EVM_CHAIN_ID,
 ) -> dict[str, Any]:
     authority_network_name(evm_chain_id)
+    native = actor.wallet.startswith("chia_bls:")
+    if native:
+        from .native_admin_identity import normalize
+
+        if evm_chain_id != 8453 or normalize(actor.wallet, "mainnet") != actor.wallet:
+            raise ValueError("A Chia recovery drill requires the enrolled Mainnet key.")
     commitment = "0x" + keccak(
         bytes.fromhex(recovery_bls_pubkey[2:])
     ).hex()
     return {
-        "schemaVersion": 2 if evm_chain_id == 8453 else 1,
+        "schemaVersion": (3 if native else 2) if evm_chain_id == 8453 else 1,
         **({"evmChainId": evm_chain_id} if evm_chain_id == 8453 else {}),
         "purpose": "Solslot administrator recovery drill",
         "ceremonyId": actor.ceremony_id,
@@ -246,7 +253,7 @@ def _drill_payload(
 def _drill_chain(payload: Mapping[str, Any]) -> int:
     if payload.get("schemaVersion") == 1 and "evmChainId" not in payload:
         return AUTHORITY_EVM_CHAIN_ID
-    if payload.get("schemaVersion") == 2 and type(payload.get("evmChainId")) is int and payload["evmChainId"] == 8453:
+    if payload.get("schemaVersion") in (2, 3) and type(payload.get("evmChainId")) is int and payload["evmChainId"] == 8453:
         return 8453
     raise ValueError("unsupported recovery drill network profile")
 
@@ -263,7 +270,7 @@ def _drill_typed_data(payload: Mapping[str, Any]) -> dict[str, Any]:
             "SolslotAdminRecoveryDrill": [
                 {"name": "ceremonyId", "type": "bytes32"},
                 {"name": "slot", "type": "uint8"},
-                {"name": "dailyWallet", "type": "address"},
+                {"name": "dailyWallet", "type": "string" if payload["schemaVersion"] == 3 else "address"},
                 {"name": "evmGuardian", "type": "address"},
                 {"name": "recoveryBlsCommitment", "type": "bytes32"},
                 {"name": "revision", "type": "uint64"},
@@ -311,9 +318,10 @@ def _drill_bls_digest(payload: Mapping[str, Any]) -> bytes:
         [
             b"SolslotAdminRecoveryDrill",
             int_to_bytes(payload["schemaVersion"]),
-            *([int_to_bytes(chain)] if payload["schemaVersion"] == 2 else []),
+            *([int_to_bytes(chain)] if payload["schemaVersion"] in (2, 3) else []),
             bytes.fromhex(str(payload["ceremonyId"])[2:]),
             int_to_bytes(int(payload["slot"])),
+            *([str(payload["dailyWallet"]).encode("ascii")] if payload["schemaVersion"] == 3 else []),
             bytes.fromhex(str(payload["recoveryBlsCommitment"])[2:]),
             int_to_bytes(int(payload["revision"])),
             bytes.fromhex(str(payload["nonce"])[2:]),
@@ -448,6 +456,13 @@ async def prepare_recovery_drill(
     store: Annotated[GenesisStore, Depends(get_genesis_store)],
     actor: Annotated[SecurityActor, Depends(require_security_actor)],
 ) -> RecoveryDrillChallenge:
+    return _prepare_recovery_drill(body, store, actor)
+
+
+def _prepare_recovery_drill(
+    body: RecoveryDrillPrepareRequest, store: GenesisStore, actor: SecurityActor,
+    *, selected_chain: int | None = None,
+) -> RecoveryDrillChallenge:
     try:
         guardian = normalize_evm_address(
             body.evm_guardian,
@@ -489,7 +504,7 @@ async def prepare_recovery_drill(
             revision=revision,
             nonce=nonce,
             expires_at=expires_at,
-            evm_chain_id=authority_chain_id(ceremony_authority_document(record)),
+            evm_chain_id=selected_chain if selected_chain is not None else authority_chain_id(ceremony_authority_document(record)),
         )
         challenge_hash = _canonical_hash(payload)
         store.create_recovery_drill(
@@ -519,6 +534,13 @@ async def complete_recovery_drill(
     body: RecoveryDrillCompleteRequest,
     store: Annotated[GenesisStore, Depends(get_genesis_store)],
     actor: Annotated[SecurityActor, Depends(require_security_actor)],
+) -> dict[str, Any]:
+    return _complete_recovery_drill(body, store, actor)
+
+
+def _complete_recovery_drill(
+    body: RecoveryDrillCompleteRequest, store: GenesisStore, actor: SecurityActor,
+    *, founder_initial: bool = False,
 ) -> dict[str, Any]:
     if not body.offline_copy_confirmed or not body.second_device_confirmed:
         raise HTTPException(
@@ -554,6 +576,11 @@ async def complete_recovery_drill(
                 "recovery drill belongs to another administrator"
             )
         payload = drill["public"]
+        if founder_initial:
+            if (payload["dailyWallet"] != actor.wallet or _drill_chain(payload) != 8453
+                    or payload["schemaVersion"] != (3 if actor.wallet.startswith("chia_bls:") else 2)
+                    or payload["revision"] != 1 or _canonical_hash(payload) != drill["challengeHash"]):
+                raise GenesisConflict("The recovery test differs from this founder enrollment.")
         typed_data = _drill_typed_data(payload)
         recovered = recover_evm_signer(typed_data, body.evm_signature)
         if recovered.address.lower() != str(payload["evmGuardian"]).lower():
@@ -578,6 +605,7 @@ async def complete_recovery_drill(
             backup_status=body.backup.status,
             backup_revision=body.backup.revision,
             backup_ciphertext_hash=body.backup.ciphertext_hash,
+            founder_initial=founder_initial,
         )
         return {
             "verified": True,
@@ -604,6 +632,78 @@ async def complete_recovery_drill(
         ValueError,
     ) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+def require_founder_recovery(
+    settings: Annotated[Settings, Depends(get_settings)],
+    store: Annotated[GenesisStore, Depends(get_genesis_store)],
+    session: Annotated[LaunchSession, Depends(require_launch_session)],
+) -> SecurityActor:
+    from .mainnet_founder_enrollment import selected_mainnet_founder_release
+
+    if not settings.mainnet_founder_enrollment_only:
+        raise HTTPException(404)
+    if session.setup or not session.wallet or session.slot not in (1, 2, 3):
+        raise HTTPException(403, detail="Sign in with your enrolled founder wallet.")
+    try:
+        selected, _ = selected_mainnet_founder_release(settings, store)
+        ceremony = store.get(session.ceremony_id)
+        invitation = store.get_invitation(session.ceremony_id, session.slot)
+        if (session.ceremony_id != store.generation_id or session.generation_id != store.generation_id
+                or any(ceremony["draft"].get(key) != value for key, value in selected.items())
+                or invitation["consumed_at"] is None or invitation["wallet_address"] != session.wallet.lower()):
+            raise GenesisConflict("The session differs from the selected founder enrollment.")
+        return SecurityActor(session.ceremony_id, session.slot, session.slot - 1,
+                             session.wallet.lower(), "launch_session")
+    except (GenesisStoreError, ValueError) as exc:
+        raise HTTPException(409, detail=str(exc)) from exc
+
+
+FounderActor = Annotated[SecurityActor, Depends(require_founder_recovery)]
+FounderStore = Annotated[GenesisStore, Depends(get_genesis_store)]
+
+
+def _founder_recovery_status(store: GenesisStore, actor: SecurityActor) -> dict[str, Any]:
+    kits = store.recovery_kits(actor.ceremony_id)
+    mine = next((kit for kit in kits if kit["slot"] == actor.authority_slot), None)
+    return {"complete": mine is not None, "completedFounders": len(kits)}
+
+
+class FounderDrillPrepare(RecoveryDrillPrepareRequest):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+
+class FounderDrillComplete(RecoveryDrillCompleteRequest):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+
+@founder_recovery_router.get("/status")
+def founder_recovery_status(response: Response, store: FounderStore, actor: FounderActor) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "private, no-store"
+    return _founder_recovery_status(store, actor)
+
+
+@founder_recovery_router.post("/drill", response_model=RecoveryDrillChallenge)
+def prepare_founder_drill(body: FounderDrillPrepare, response: Response, store: FounderStore,
+                          actor: FounderActor) -> RecoveryDrillChallenge:
+    response.headers["Cache-Control"] = "private, no-store"
+    if store.get(actor.ceremony_id)["state"] != "roster_open" or _founder_recovery_status(store, actor)["complete"]:
+        raise HTTPException(409, detail="The founding recovery kit is already recorded or the roster is closed.")
+    try:
+        key = G1Element.from_bytes(bytes.fromhex(body.recovery_bls_pubkey[2:]))
+        if key == G1Element():
+            raise ValueError()
+    except ValueError as exc:
+        raise HTTPException(422, detail="Use a valid Chia key from your recovery kit.") from exc
+    return _prepare_recovery_drill(body, store, actor, selected_chain=8453)
+
+
+@founder_recovery_router.post("/complete")
+def complete_founder_drill(body: FounderDrillComplete, response: Response, store: FounderStore,
+                           actor: FounderActor) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "private, no-store"
+    _complete_recovery_drill(body, store, actor, founder_initial=True)
+    return _founder_recovery_status(store, actor)
 
 
 __all__ = [

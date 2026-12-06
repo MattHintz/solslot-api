@@ -49,6 +49,9 @@ def exercise():
     from solslot_api.config import Settings
     from solslot_api.genesis import get_genesis_store
     from solslot_api.config import get_settings
+    from chia.types.blockchain_format.program import Program
+    from chia_rs import AugSchemeMPL
+    from solslot_api.admin_security import _drill_bls_digest
 
     for wrong in (dict(network="testnet11"), dict(minting_enabled=True), dict(api_docs_enabled=True),
                   dict(mainnet_founder_enrollment_only=False), dict(launch_cookie_path="/protocol-api/admin")):
@@ -74,6 +77,9 @@ def exercise():
         assert c.get(base + "/public").json()["network"] == "mainnet"
         assert c.get(base + "/workspace").status_code == 401
         assert c.get(base + "/recipient-review").status_code == 401
+        assert c.get(base + "/recovery/status").status_code == 401
+        assert post("/recovery/drill", {}).status_code == 401
+        assert post("/recovery/complete", {}).status_code == 401
         assert post("/recipient-review/prepare", {}).status_code == 401
         for path in ("/chia/push_tx", "/admin/launch/roster/freeze", "/admin/launch/progress",
                      "/admin/genesis", "/admin/launch/gates", "/customer/purchases", "/docs"):
@@ -85,6 +91,7 @@ def exercise():
         assert "Path=/genesis-admin/mainnet/api/admin" in claim.headers["set-cookie"]
         assert c.get(base + "/workspace").json()["session"]["setup"] is True
         assert c.get(base + "/recipient-review").status_code == 403
+        assert c.get(base + "/recovery/status").status_code == 403
         assert post("/recipient-review/prepare", {}).status_code == 403
         assert post("/invitations/2", {"displayName":"Founder two"}).status_code == 401
         owner = Account.create()
@@ -104,8 +111,55 @@ def exercise():
         assert post("/recipient-review/check", {}).status_code == 404
         desk = c.get(base + "/workspace").json()
         assert desk["session"]["wallet"].lower() == owner.address.lower() and desk["launch"]["network"] == "mainnet"
-        assert post("/invitations/2", {"displayName":"Founder two"}).json()["slot"] == 2
+        invitation = post("/invitations/2", {"displayName":"Founder two"}).json()
+        assert invitation["slot"] == 2
         assert post("/invitations/3", {"displayName":"Founder three"}).json()["slot"] == 3
+        store = get_genesis_store(get_settings())
+        assert c.get(base + "/recovery/status").json() == {"complete": False, "completedFounders": 0}
+
+        def recover(founder_index, daily_wallet, domain_version):
+            guardian = Account.create()
+            recovery = AugSchemeMPL.key_gen(bytes([100+founder_index])*32)
+            body = {"evmGuardian": guardian.address, "recoveryBlsPubkey":"0x"+bytes(recovery.get_g1()).hex()}
+            challenge = post("/recovery/drill", body)
+            assert challenge.status_code == 200, challenge.text
+            assert "no-store" in challenge.headers["cache-control"]
+            challenge = challenge.json()
+            typed = challenge["evmTypedData"]
+            assert typed["domain"]["chainId"] == 8453 and typed["domain"]["version"] == domain_version
+            assert typed["message"]["dailyWallet"] == daily_wallet.lower()
+            payload = store.recovery_drill(challenge["challengeId"])["public"]
+            proof = {"challengeId":challenge["challengeId"], "offlineCopyConfirmed":True, "secondDeviceConfirmed":True,
+                "evmSignature":"0x"+guardian.sign_message(encode_typed_data(full_message=typed)).signature.hex(),
+                "blsSignature":"0x"+bytes(AugSchemeMPL.sign(recovery,_drill_bls_digest(payload))).hex()}
+            assert post("/recovery/complete", {**proof,"secondDeviceConfirmed":False}).status_code == 409
+            wrong = Account.create()
+            assert post("/recovery/complete", {**proof,"evmSignature":"0x"+wrong.sign_message(
+                encode_typed_data(full_message=typed)).signature.hex()}).status_code == 409
+            assert c.get(base + "/recovery/status").json()["complete"] is False
+            response = post("/recovery/complete", proof)
+            assert response.status_code == 200, response.text
+            assert response.json() == {"complete": True, "completedFounders": founder_index}
+            assert post("/recovery/complete", proof).status_code == 409
+            assert post("/recovery/drill", body).status_code == 409
+
+        recover(1, owner.address, "2")
+        native_key = AugSchemeMPL.key_gen(bytes([33])*32)
+        native_address = "chia_bls:0x"+bytes(native_key.get_g1()).hex()
+        native_request = {"token":invitation["invitationFragment"].split("=",1)[1],"wallet":native_address}
+        native_review = post("/invitations/prepare", native_request).json()
+        def native_sign(message):
+            digest = Program.to(("Chia Signed Message", message.encode())).get_tree_hash()
+            return "0x"+bytes(AugSchemeMPL.sign(native_key,digest)).hex()
+        assert post("/invitations/accept",{**native_request,
+            "signature":native_sign(native_review["message"])}).json()["enrolled"]
+        native_challenge = post("/auth/challenge",{"wallet":native_address}).json()
+        assert post("/auth/login",{"wallet":native_address,"nonce":native_challenge["nonce"],
+            "signature":native_sign(native_challenge["message"])}).json()["authenticated"]
+        assert c.get(base + "/recovery/status").json() == {"complete": False, "completedFounders": 1}
+        recover(2, native_address, "3")
+        assert c.get(base + "/recipient-review").json()["proposedReceivingVault"] is None
+        assert c.post(prefix + "/admin/security/recovery-kit/drill", json={}).status_code == 404
         assert get_genesis_store(get_settings()).active()["state"] == "roster_open"
         assert not getattr(app.state, "faucet", None) and not getattr(app.state, "protocol_submitter", None)
 

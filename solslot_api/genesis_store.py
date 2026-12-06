@@ -3081,6 +3081,7 @@ class GenesisStore:
         backup_status: str,
         backup_revision: int | None,
         backup_ciphertext_hash: str | None,
+        founder_initial: bool = False,
         now: int | None = None,
     ) -> dict[str, Any]:
         if backup_status not in {"NOT_CONFIGURED", "VERIFIED"}:
@@ -3118,6 +3119,8 @@ class GenesisStore:
                 (ceremony_id, slot),
             ).fetchone()
             revision = int(public["revision"])
+            if founder_initial:
+                self._check_initial_founder_recovery(connection, ceremony_id, slot, public, existing)
             if existing is not None and revision != int(existing["revision"]) + 1:
                 raise GenesisConflict(
                     "replacement recovery kit must be the next revision"
@@ -3201,6 +3204,32 @@ class GenesisStore:
         if existing is None:
             return self.recovery_kit(ceremony_id, slot)
         return self.recovery_kit_candidate(challenge_id)
+
+    @staticmethod
+    def _check_initial_founder_recovery(connection, ceremony_id, slot, public, existing) -> None:
+        state = connection.execute(
+            "SELECT state FROM ceremonies WHERE ceremony_id=?", (ceremony_id,)
+        ).fetchone()
+        if state is None or state["state"] != "roster_open" or existing is not None or public["revision"] != 1:
+            raise GenesisConflict("The founding recovery kit is already recorded or the roster is closed.")
+        daily = {
+            row["slot"]: row["wallet_address"].lower()
+            for row in connection.execute(
+                "SELECT slot,wallet_address FROM invitations WHERE ceremony_id=? AND consumed_at IS NOT NULL",
+                (ceremony_id,),
+            )
+        }
+        guardian = public["evmGuardian"].lower()
+        recovery = public["recoveryBlsPubkey"].lower()
+        if (daily.get(slot) != public["dailyWallet"] or guardian in daily.values()
+                or "chia_bls:" + recovery in daily.values()):
+            raise GenesisConflict("The recovery kit must use keys separate from the enrolled daily wallets.")
+        if connection.execute(
+            "SELECT 1 FROM admin_recovery_kits WHERE ceremony_id=? AND "
+            "(lower(evm_guardian)=? OR lower(recovery_bls_pubkey)=?)",
+            (ceremony_id, guardian, recovery),
+        ).fetchone() is not None:
+            raise GenesisConflict("Each founder must use a distinct recovery kit.")
 
     def recovery_kit(self, ceremony_id: str, slot: int) -> dict[str, Any]:
         with self._connect() as connection:

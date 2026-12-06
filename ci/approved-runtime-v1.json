@@ -5,7 +5,7 @@
   "sourceRuntime": "AE302 exact candidate; publication and deployment require its approved envelope",
   "sourceRuntimeManifestSha256": "f1abb1de76a57346aadc20424b5027b3926e42380439e4ef76e4d4f80158f432",
   "parentApiCommit": "e99e24db221508fec37f9ca416a94213ababc9df",
-  "scope": "CI and proposed isolated runtime amendment; no live installation before explicit approval",
+  "scope": "CI pins include the filelock security amendment reviewed under AE-SOLSLOT-MAINNET-FOUNDER-RUNTIME-20261206-R1. The source runtime hash references the historical parent baseline.",
   "runtimePins": {
     "pyjwt": "2.15.0",
     "pyyaml": "6.0.3",
@@ -57,7 +57,7 @@
     "eth-utils": "6.0.0",
     "eth-abi": "6.0.0",
     "fastapi": "0.139.2",
-    "filelock": "4.2.1",
+    "filelock": "4.3.0",
     "frozenlist": "1.8.0",
     "h11": "0.16.0",
     "hexbytes": "2.0.0",
@@ -120,7 +120,7 @@
   "parentRuntime": "AE238",
   "securityPatchVersions": {
     "certifi": "2026.10.19",
-    "filelock": "4.2.1",
+    "filelock": "4.3.0",
     "msgpack": "1.2.3",
     "setuptools": "84.1.0"
   }
