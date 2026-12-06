@@ -61,7 +61,7 @@ from .admin_auth import (
 from .admin_operations import router as admin_operations_router
 from .identity_deployment_endpoints import router as identity_deployment_endpoints_router
 from .admin_key_changes import router as admin_key_changes_router
-from .admin_security import router as admin_security_router
+from .admin_security import founder_recovery_router, router as admin_security_router
 from .omnichain_ownership_activation import (
     router as omnichain_ownership_activation_router,
 )
@@ -964,6 +964,7 @@ app.include_router(genesis_router)
 app.include_router(launch_control_router)
 if _server_settings.mainnet_founder_enrollment_only:
     app.include_router(founder_consent_router)
+    app.include_router(founder_recovery_router)
 app.include_router(generation_preparation_router)
 app.include_router(generation_launch_router)
 app.include_router(generation_status_router)
