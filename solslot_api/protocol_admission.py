@@ -32,9 +32,9 @@ def primary_admission_state(response):
     return height, used, capacity, peak_time
 
 
-def admission_conditions(bundle, height, network):
-    if network != 'testnet11':
-        raise ProtocolSubmissionError('Native admission repair is restricted to Testnet11')
+def admission_conditions(bundle, height, network, *, mainnet_sols_batch=False):
+    if network != 'testnet11' and not (network == 'mainnet' and mainnet_sols_batch):
+        raise ProtocolSubmissionError('Native admission requires the selected Chia settlement profile')
     constants = DEFAULT_CONSTANTS.replace(AGG_SIG_ME_ADDITIONAL_DATA=AGG_SIG_ME_DATA[network])
     flags = MEMPOOL_MODE | get_flags_for_height_and_constants(height, constants)
     try:
@@ -71,7 +71,7 @@ def require_absolute_admission(conditions, *, height, peak_time):
         )
 
 
-async def require_relative_admission(conditions, bundle, *, provider, height, peak_time):
+async def require_relative_admission(conditions, bundle, *, provider, height, peak_time, network='testnet11'):
     """Check relative delays against exact primary-node coin birth evidence.
 
     This runs before fee selection as well as before broadcast. Consensus still
@@ -90,8 +90,8 @@ async def require_relative_admission(conditions, bundle, *, provider, height, pe
     records = []
     try:
         async with asyncio.timeout(15):
-            if (await provider.get_network_info_primary()).get('network_name') != 'testnet11':
-                raise ValueError('relative admission requires the primary Testnet11 node')
+            if (await provider.get_network_info_primary()).get('network_name') != network:
+                raise ValueError('relative admission requires the configured primary Chia network')
             for spend in timed:
                 identity = bytes32(spend.coin_id)
                 if identity not in inputs or identity in ephemeral:

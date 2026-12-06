@@ -333,8 +333,8 @@ async def test_existing_expiry_verifier_accepts_real_signed_fee_less_native_rese
     'last_peak_timestamp':now-5,'node_time_utc':int(time())}
   async def _primary_inputs_clear(self,bundle):
    assert bundle==native.to_json_dict();return True
- submitter=object.__new__(ProtocolBundleSubmitter);submitter.provider=Primary()
- submitter.policy=ProtocolFeePolicy();submitter.faucet=SimpleNamespace(network='testnet11')
+ submitter=ProtocolBundleSubmitter(
+  provider=Primary(),faucet=SimpleNamespace(network='testnet11'),policy=ProtocolFeePolicy())
  proof=await submitter.prove_expired_bundle(native)
  assert proof['bundleId']==bundle_id(native)and proof['absoluteExpiry']==context.purchase.quote_expires_at
  assert proof['allInputsUnspentAndClear']is True and proof['inputIds']==['0x'+source.name().hex()]

@@ -6,6 +6,7 @@ Client requests contain original offers and price attestations, never spends,
 private keys, arbitrary modules or a preassembled transaction to authorize.
 """
 import asyncio
+from .generation_sols_batch_assets import active_batch_cats, require_batch_tender
 from dataclasses import replace
 from hashlib import sha256
 import time
@@ -33,6 +34,7 @@ from .generation_chain_evidence import resolve_generation_chain,current_evidence
 from .generation_coin_evidence import read_confirmed_coin
 from .generation_registry_evidence import _spend
 from .generation_sols_batches import external_inputs,verify_order_signature,TESTNET11_SIGNATURE_DATA,parse_signed_order
+from .faucet import AGG_SIG_ME_DATA
 
 
 def h(v):return '0x'+v.hex()
@@ -132,13 +134,17 @@ async def inventory_lineage(item,provider,*,target=None):
     raise ValueError('PRIMARY_INVENTORY_HISTORY_LIMIT')
 
 
-async def resolve_batch(claim,*,settings,anchor,provider,clock=time.time,signature_data=TESTNET11_SIGNATURE_DATA):
+async def resolve_batch(claim,*,settings,anchor,provider,clock=time.time,signature_data=None):
     claim=PrimaryBatchClaim.model_validate_json(claim.model_dump_json(by_alias=True))
-    if (settings.network!='testnet11' or claim.generation_id!=settings.deployment_generation_id
+    if (settings.network not in AGG_SIG_ME_DATA or claim.generation_id!=settings.deployment_generation_id
             or claim.anchor_hash!=settings.generation_chain_anchor_hash
             or bytes32.from_hexstr(claim.generation_id)!=anchor.issuance.generation):
         raise ValueError('BATCH_GENERATION_BINDING_CHANGED')
-    if (await provider.get_network_info_primary()).get('network_name')!='testnet11':raise ValueError('BATCH_NETWORK_CHANGED')
+    if (await provider.get_network_info_primary()).get('network_name') != settings.network:
+        raise ValueError('BATCH_NETWORK_CHANGED')
+    native_signing_data = AGG_SIG_ME_DATA[settings.network]
+    if signature_data is not None and signature_data != native_signing_data:
+        raise ValueError('BATCH_SIGNATURE_NETWORK_CHANGED')
     now=int(clock());price=signed_price(claim.signed_price)
     if not now<claim.expires_at<=price.round.valid_until or price.round.valid_from>now:
         raise ValueError('BATCH_PRICE_REVIEW_EXPIRED')
@@ -153,16 +159,17 @@ async def resolve_batch(claim,*,settings,anchor,provider,clock=time.time,signatu
     records={kind:() for kind in RECORDS}
     for transition in sh.transitions:
         if transition.statute_kind:records[transition.statute_kind]=transition.statute_records
-    approved=frozenset(r.asset_id for r in records['ROUTE'] if r.active==1 and r.source_chain_id==pool.generation
-        and r.destination_chain_id==pool.generation and r.asset_id==r.remote_asset_id)
+    allowed=active_batch_cats(settings, pool, records['ROUTE'])
+    approved=frozenset(allowed)
     orders=[];inputs=[]
     for buyer in claim.buyers:
         asset=bytes32.from_hexstr(buyer.payment_asset) if buyer.payment_asset else None
+        require_batch_tender(asset,allowed,price.round)
         offer=parse_signed_order(buyer.offer)
         order=inspect_buyer_offer(offer,generation=pool.generation,sols_asset=pool.permanent.permanent_rules.sols_tail_hash,
             sols_driver=chia_cat_driver(pool.permanent.permanent_rules.sols_tail_hash),payment_asset=asset,
             destination_inner_hash=bytes32.from_hexstr(buyer.destination),approved_payment_assets=approved)
-        verify_order_signature(offer,additional_data=signature_data)
+        verify_order_signature(offer, additional_data=native_signing_data)
         for coin in external_inputs(offer):inputs.append(await unspent(provider,coin))
         orders.append(order)
     wanted={bytes32.from_hexstr(v) for v in claim.primary_coin_ids};items=[];lineages=[]
@@ -181,7 +188,11 @@ async def resolve_batch(claim,*,settings,anchor,provider,clock=time.time,signatu
     for transition in ph.transitions:
         if transition.inventory is not None:inventory=transition.inventory
     pool.economics.validate(inventory)
-    custody=reserve_inner(generation=pool.generation,registry_id=pool.registry_id,pool_id=pool.launcher_id,component_id=pool.component_id)
+    config=pool.config()
+    custody=reserve_inner(generation=pool.generation,registry_id=pool.registry_id,pool_id=pool.launcher_id,
+        component_id=pool.component_id,pool_kernel_version=config.kernel_version)
+    if custody.get_tree_hash()!=config.reserve_puzzle_hash:
+        raise ValueError('SOLS_RESERVE_CUSTODY_CHANGED')
     reserve_ph=construct_cat_puzzle(CAT_MOD,pool.permanent.permanent_rules.sols_tail_hash,custody).get_tree_hash()
     raw=await provider.get_coin_records_by_puzzle_hash_primary(h(reserve_ph),include_spent=False)
     if len(raw)!=1:raise ValueError('SOLS_RESERVE_NEEDS_REVIEWED_CONSOLIDATION')
@@ -196,13 +207,18 @@ async def resolve_batch(claim,*,settings,anchor,provider,clock=time.time,signatu
     if mod!=CAT_MOD or len(values)!=3 or values[1].as_atom()!=pool.permanent.permanent_rules.sols_tail_hash:raise ValueError('SOLS_RESERVE_ASSET_CHANGED')
     if reserve.coin not in compute_additions_with_cost(spend,max_cost=100_000_000)[0]:raise ValueError('SOLS_RESERVE_PARENT_CHANGED')
     inputs.append(reserve)
+    guarded={}
+    if config.pool_puzzle_version in (9, 10):
+        governance=evidence.governance.state
+        guarded=dict(governance=governance,governance_tip=evidence.governance.verified_tip(
+            pool.governance_id,governance.inner()))
     result=build_primary_batches(orders=tuple(orders),inventory_items=items,inventory_lineages=lineages,
         pool=pool,pool_tip=ph.verified_tip(pool.launcher_id,pool.inner()),statutes=statute,
         statutes_tip=sh.verified_tip(statute.launcher_id,statute.inner()),registry=registry,
         registry_tip=evidence.registry.verified_tip(registry.launcher_id,registry.inner()),sgt_bindings=anchor.issuance.bindings(),
         collections=records['COLLECTION'],oracles=records['ORACLE'],routes=records['ROUTE'],inventory=inventory,
         reserve_coin=reserve.coin,reserve_lineage=LineageProof(parent.coin.parent_coin_info,values[2].get_tree_hash(),parent.coin.amount),
-        decimals=price.round.asset_decimals,expires_at=claim.expires_at,signer_indices=claim.signer_indices,signed_price=price)
+        decimals=price.round.asset_decimals,expires_at=claim.expires_at,signer_indices=claim.signer_indices,signed_price=price,**guarded)
     if not await current_evidence_unchanged(evidence,provider=provider):raise ValueError('BATCH_AUTHORITIES_CHANGED')
     for record in inputs:
         if await unspent(provider,record.coin)!=record:raise ValueError('BATCH_INPUT_CHANGED')

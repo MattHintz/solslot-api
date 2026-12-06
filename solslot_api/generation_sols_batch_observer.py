@@ -8,8 +8,20 @@ from solslot_puzzles.generation_pool import GenerationPool
 from solslot_puzzles.generation_statutes import GenerationStatutes,RECORDS
 from .generation_sols_batch_execution import current_inventory,h
 from .payment_quotes import load_authorized_oracle_round
+from .generation_sols_batch_assets import active_batch_cats
 from chia_rs.sized_bytes import bytes32
 logger=logging.getLogger(__name__)
+
+
+def open_primary_editions(mint_history, governance):
+    """A permanently funded collection cannot enter the primary-sale queue."""
+    for transition in mint_history.transitions:
+        edition = transition.edition
+        if edition is None:
+            continue
+        if governance.reserve_status and governance.funded_key(edition.collection) in governance.closed.keys:
+            continue
+        yield transition.before.inventories(edition)
 
 
 class GenerationSolsBatchObserver:
@@ -49,9 +61,8 @@ class GenerationSolsBatchObserver:
         for transition in statutes[0].transitions:
             if transition.statute_kind:records[transition.statute_kind]=transition.statute_records
         rows=[];first_source=None
-        for transition in mints[0].transitions:
-            if transition.edition is None:continue
-            for original in transition.before.inventories(transition.edition):
+        for editions in open_primary_editions(mints[0], evidence.governance.state):
+            for original in editions:
                 if len(rows)>=100:break
                 try:
                     current,_,_=await current_inventory(original,self.provider)
@@ -61,36 +72,48 @@ class GenerationSolsBatchObserver:
                         'deedLauncherId':h(terms.deed_launcher_id),'collectionId':h(terms.collection_id),
                         'baseUsdMinor':str(terms.base_amount_minor),'subtotalUsdMinor':str(terms.subtotal_minor)})
                 except ValueError:continue
-        price=None;error=None
-        try:
-            value=load_authorized_oracle_round(self.settings,asset_id=bytes32.zeros,now=now)
-            # The native source checks its frozen roster again at preparation.
-            raw=value.public_evidence();raw['signatures']=raw['signatures'][:2];price=raw
-            if first_source is not None:
-                from .generation_sols_batch_execution import signed_price
-                from chia.types.blockchain_format.program import Program
-                bindings=list(first_source.inner.uncurry()[1].as_iter())[-1]
-                keys=tuple(v.as_atom() for v in bindings.at('rrrrrrrf').as_iter())
-                signed_price(raw).verify(keys,asset=bytes32.zeros,decimals=12,
-                    expires_at=value.round.valid_until,maximum_age=statutes[0].state.values[1])
-        except (ValueError,OSError,RuntimeError):price=None;error='SOLS_LIVE_PRICE_UNAVAILABLE'
-        reg=evidence.registry
-        from .generation_sols_policy import current_fee_policy,REVIEWED_FEES
-        fees=current_fee_policy(statutes[0].state.values)
-        if fees!=REVIEWED_FEES:error='SOLS_FEE_POLICY_REVIEW_REQUIRED'
-        matches=[]
-        if price and not error:
-            from .generation_sols_matching import suggest_matches
-            matches=suggest_matches(self.book.waiting(512),rows,price,limit=1)
-        self.book.save_catalog({'generationId':self.book.generation_id,'ready':bool(rows and price and not error and not reg.state.pause_mask&12),
-            'feePolicy':fees,
-            'lastCheckedAt':now,'errorCode':error,'inventory':rows,'signedPrice':price,'suggestedMatches':matches,
-            'anchorHash':self.settings.generation_chain_anchor_hash,'registryCoinId':h(reg.current.coin.name()),
+        assets = {asset: decimals for asset, decimals in active_batch_cats(
+            self.settings, pools[0].state, records['ROUTE']).items() if asset in self.book.approved_assets}
+        from .generation_sols_policy import current_fee_policy, REVIEWED_FEES
+        fees = current_fee_policy(statutes[0].state.values)
+        catalog = self.price_catalog(first_source, assets, statutes[0].state.values[1], now)
+        ready = bool(rows and catalog and fees == REVIEWED_FEES and not evidence.registry.state.pause_mask & 12)
+        error = ('SOLS_FEE_POLICY_REVIEW_REQUIRED' if fees != REVIEWED_FEES else
+                 None if catalog else 'SOLS_LIVE_PRICE_UNAVAILABLE')
+        from .generation_sols_matching import suggest_matches
+        matches = []
+        if ready:
+            waiting = self.book.waiting(512)
+            for price in catalog.values():
+                matches.extend(suggest_matches(waiting, rows, price, limit=1))
+        self.book.save_catalog({'generationId':self.book.generation_id,'ready':ready,
+            'feePolicy':fees, 'lastCheckedAt':now,'errorCode':error,'inventory':rows,
+            'signedPrice':catalog.get(h(bytes32.zeros)), 'signedPricesByAsset':catalog, 'suggestedMatches':matches,
+            'anchorHash':self.settings.generation_chain_anchor_hash,'registryCoinId':h(evidence.registry.current.coin.name()),
             'poolCoinId':h(pools[0].current.coin.name()),'statutesCoinId':h(statutes[0].current.coin.name()),
-            'approvedPaymentAssets':[{'assetId':h(r.asset_id),'decimals':r.decimals} for r in records['ROUTE']
-                if r.active==1 and r.source_chain_id==r.destination_chain_id==pools[0].state.generation
-                and r.asset_id==r.remote_asset_id and r.asset_id in self.book.approved_assets]})
+            'nativePaymentReady':h(bytes32.zeros) in catalog,
+            'approvedPaymentAssets':[{'assetId':h(asset),'decimals':decimals} for asset,decimals in assets.items()
+                                     if h(asset) in catalog]})
         return active
+
+    def price_catalog(self, source, assets, maximum_age, now):
+        if source is None:
+            return {}
+        from .generation_sols_batch_execution import signed_price
+        bindings = list(source.inner.uncurry()[1].as_iter())[-1]
+        keys = tuple(v.as_atom() for v in bindings.at('rrrrrrrf').as_iter())
+        prices = {}
+        for asset, decimals in {bytes32.zeros:12, **assets}.items():
+            try:
+                value = load_authorized_oracle_round(self.settings, asset_id=asset, now=now)
+                proof = value.public_evidence()
+                proof['signatures'] = proof['signatures'][:2]
+                signed_price(proof).verify(keys, asset=asset, decimals=decimals,
+                    expires_at=value.round.valid_until, maximum_age=maximum_age)
+                prices[h(asset)] = proof
+            except (ValueError, OSError, RuntimeError):
+                continue
+        return prices
 
     async def run(self):
         while True:

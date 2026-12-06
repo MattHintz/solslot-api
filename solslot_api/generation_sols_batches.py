@@ -53,23 +53,25 @@ def verify_order_signature(offer,*,additional_data=TESTNET11_SIGNATURE_DATA):
 
 
 class GenerationSolsOrderBook:
-    def __init__(self, path, generation_id, sols_asset, approved_assets=frozenset(),*,signature_data=TESTNET11_SIGNATURE_DATA):
+    def __init__(self, path, generation_id, sols_asset, approved_assets=frozenset(),*,signature_data=TESTNET11_SIGNATURE_DATA, network="testnet11"):
         self.generation_id = '0x' + generation_bytes(generation_id).hex()
         self.generation = bytes32(generation_bytes(generation_id))
         self.sols_asset = sols_asset
         self.approved_assets = frozenset(approved_assets)
         self.signature_data=signature_data
-        self.path = self.initialize_storage(path,self.generation_id)
+        self.network = network
+        self.path = self.initialize_storage(path,self.generation_id, network=network)
 
     @staticmethod
-    def initialize_storage(path,generation_id):
+    def initialize_storage(path,generation_id, *, network="testnet11"):
         generation_bytes(generation_id)
         path=generation_path(path,generation_id)
         Path(path).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         os.fchmod(fd, 0o600); os.close(fd)
         from contextlib import closing
-        with closing(connect_generation_sqlite(path,generation_id=generation_id,timeout=5)) as db,db:
+        with closing(connect_generation_sqlite(path,generation_id=generation_id,timeout=5,generation_network=network,
+            sols_batch_role="orders" if network == "mainnet" else None)) as db,db:
             db.executescript('''
               CREATE TABLE IF NOT EXISTS sols_orders (
                 order_id TEXT PRIMARY KEY, original_offer BLOB NOT NULL,
@@ -95,7 +97,8 @@ class GenerationSolsOrderBook:
 
     @contextmanager
     def db(self, write=False):
-        db = connect_generation_sqlite(self.path, generation_id=self.generation_id, isolation_level=None, timeout=5)
+        db = connect_generation_sqlite(self.path, generation_id=self.generation_id, isolation_level=None, timeout=5,
+            generation_network=self.network, sols_batch_role="orders" if self.network == "mainnet" else None)
         db.row_factory = sqlite3.Row
         try:
             db.execute('PRAGMA synchronous=FULL')
@@ -330,6 +333,11 @@ class GenerationSolsOrderBook:
                 'paymentAmount':str(o.payment_amount),'minimumSolsAmount':str(o.sols_amount)} for o in settlement.batch.orders],
             'issuanceBackingMojos':str(sum(r.deed_to_sols_quote.fresh_sols_mojos_minted for r in settlement.receipts)),
             'feeAllocations':[str(sum(r.allocations()[i] for r in settlement.routings)) for i in range(3)]}
+        if any(settlement.buyer_change) or self.network == "mainnet":
+            document['paymentDecimals'] = source_args.at('r'*8+'f').as_int()
+            for buyer, order, change in zip(document['buyers'], settlement.batch.orders, settlement.buyer_change, strict=True):
+                buyer['changeAmount'] = str(change)
+                buyer['netPaymentAmount'] = str(order.payment_amount - change)
         digest='0x'+sha256(canonical(document).encode()).hexdigest()
         # Hold the order-book write claim through the local journal commit.
         # A concurrent matcher cannot prepare another operation for these
