@@ -88,12 +88,20 @@ jobs:
       - name: Audit build dependencies
         run: python -m pip_audit -r solslot-protocol/build-constraints.lock
 
-      - name: Verify recovery dependencies and test-runner boundary
-        run: >-
-          python -m pytest -q
-          solslot-protocol/tests/test_recovery_dependencies.py
-          solslot-protocol/tests/test_dependency_provenance.py
-          solslot-protocol/tests/test_test_runner_security.py
+      - name: Verify retained Testnet runtime and recovery provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          retained="$(mktemp -d)"
+          trap 'rm -rf -- "$retained"' EXIT
+          # The historical Testnet manifest pins this wheel. Keep it out of
+          # the audited environment that runs the current founder/API tests.
+          printf '%s\n' 'filelock==4.2.1 --hash=sha256:7be2662e9e826b9bba28afc0f843a123280d799a2ea44bb5d35ccec67905ae44 --hash=sha256:c4c937ccac2a813cee448e662a56366cfb374c0f8702e75f295c412cc1c5d5a3' > "$retained/requirements.txt"
+          python -m pip install --target "$retained/packages" --no-deps --only-binary=:all: --require-hashes -r "$retained/requirements.txt"
+          PYTHONPATH="$retained/packages" python -m pytest -q \
+            solslot-protocol/tests/test_recovery_dependencies.py \
+            solslot-protocol/tests/test_dependency_provenance.py \
+            solslot-protocol/tests/test_test_runner_security.py
 
       - name: Compile and import
         run: |
