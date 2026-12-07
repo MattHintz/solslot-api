@@ -26,11 +26,11 @@ def current_customer_launch_bindings(settings, index, *, now: int) -> CustomerLa
     """
     from .generation_index import GenerationIndexReconciler
     from .generation_chain_evidence import GenerationChainEvidence
-    if (type(now) is not int or now <= 0 or settings.network != 'testnet11'
+    if (type(now) is not int or now <= 0 or settings.network not in ('testnet11', 'mainnet')
             or not isinstance(index, GenerationIndexReconciler) or not index.verified
             or not isinstance(index.evidence, GenerationChainEvidence)):
         raise CustomerRegistrationUnavailable('fresh primary-node generation evidence is required')
-    preparation = read_generation_preparation(settings)
+    preparation = read_generation_preparation(settings, include_mainnet=True)
     generation = bytes32.from_hexstr(preparation.generation_id)
     manifest = bytes32.from_hexstr(preparation.manifest_hash)
     anchor, evidence = index.anchor, index.evidence
@@ -38,6 +38,7 @@ def current_customer_launch_bindings(settings, index, *, now: int) -> CustomerLa
     checked = status.get('lastCheckedAt')
     if (status.get('generationId') != preparation.generation_id or status.get('status') != 'READY'
             or type(checked) is not int or not 0 <= now - checked <= 30
+            or anchor.network != preparation.network or index.store.network != preparation.network
             or anchor.issuance.generation != generation
             or anchor.issuance.preparation_manifest_hash != manifest
             or anchor.administrator is None
@@ -64,7 +65,8 @@ def customer_bindings_from_evidence(preparation, anchor, evidence) -> CustomerLa
     in-process index above; signers reconstruct their own evidence instead.
     """
     from .generation_chain_evidence import GenerationChainEvidence
-    if not isinstance(evidence, GenerationChainEvidence):
+    if (not isinstance(evidence, GenerationChainEvidence) or evidence.network != preparation.network
+            or anchor.network != preparation.network):
         raise CustomerRegistrationUnavailable('native generation evidence is required')
     generation = bytes32.from_hexstr(preparation.generation_id)
     manifest = bytes32.from_hexstr(preparation.manifest_hash)
@@ -86,7 +88,8 @@ def customer_bindings_from_evidence(preparation, anchor, evidence) -> CustomerLa
         raise CustomerRegistrationUnavailable('one current confirmed pool is required')
     history, = pools
     pool = history.state
-    module = load_puzzle('vault_singleton_inner_generation_v1.clsp').get_tree_hash()
+    from solslot_puzzles.generation_vault import vault_module
+    module = vault_module(preparation.network).get_tree_hash()
     if (pool.generation != generation or pool.launcher_id != coordinate('pool')
             or pool.registry_id != registry.launcher_id or pool.governance_id != registry.governance_id
             or pool.component() not in registry.components
@@ -104,4 +107,4 @@ def customer_bindings_from_evidence(preparation, anchor, evidence) -> CustomerLa
                 or record.coin.puzzle_hash != puzzle_for_singleton(launcher, inner).get_tree_hash()):
             raise CustomerRegistrationUnavailable('registration custody pins do not match confirmed native outputs')
     return CustomerLaunchBindings(generation, manifest, pool.launcher_id,
-        pool.permanent.permanent_rules.zkpassport_policy_hash, module).validate()
+        pool.permanent.permanent_rules.zkpassport_policy_hash, module, network=preparation.network).validate()

@@ -25,13 +25,13 @@ def read_consent(document):
              'bridgePolicyHash', 'vaultModuleHash', 'owner', 'authType', 'fundingCoinId',
              'vaultLauncherId', 'nonce', 'expiresAt', 'purpose'}
     if (not isinstance(document, dict) or set(document) != names
-            or document['network'] != 'testnet11'
+            or document['network'] not in ('testnet11', 'mainnet')
             or document['purpose'] != 'CREATE_FRESH_CUSTOMER_VAULT_REQUIRES_NEW_ID_CHECK'):
         raise ValueError('one canonical fresh registration consent is required')
     b = bytes32.from_hexstr
     result = CustomerLaunchConsent(CustomerLaunchBindings(b(document['generationId']),
         b(document['preparationManifest']), b(document['poolLauncherId']),
-        b(document['bridgePolicyHash']), b(document['vaultModuleHash'])),
+        b(document['bridgePolicyHash']), b(document['vaultModuleHash']), network=document['network']),
         b(document['nonce']), document['owner'], document['authType'],
         b(document['fundingCoinId']), b(document['vaultLauncherId']), document['expiresAt']).validate()
     if result.message() != document:
@@ -46,9 +46,10 @@ class CustomerRegistrationConflict(ValueError):
 class GenerationCustomerStore:
     MAX_RETAINED_BYTES = 64 * 1024 * 1024
 
-    def __init__(self, path, generation_id):
+    def __init__(self, path, generation_id, *, network='testnet11'):
         generation_bytes(generation_id)
         self.generation_id = '0x' + generation_bytes(generation_id).hex()
+        self.network = network
         self.path = generation_path(path, generation_id)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -76,6 +77,7 @@ class GenerationCustomerStore:
     @contextmanager
     def _db(self, write=False):
         db = connect_generation_sqlite(self.path, generation_id=self.generation_id,
+            generation_network=self.network, allow_mainnet=self.network == 'mainnet',
             timeout=5, isolation_level=None)
         db.row_factory = __import__('sqlite3').Row
         db.execute('PRAGMA synchronous=FULL')
@@ -98,7 +100,8 @@ class GenerationCustomerStore:
         document = json.loads(row['document'])
         consent = read_consent(document)
         identity = '0x' + sha256(canonical(document).encode()).hexdigest()
-        if (document['generationId'] != self.generation_id or identity != row['registration_id']
+        if (document['generationId'] != self.generation_id or consent.bindings.network != self.network
+                or identity != row['registration_id']
                 or row['funding_coin_id'] != document['fundingCoinId']
                 or row['nonce'] != document['nonce']
                 or row['owner_key'] != consent.auth_type + ':' + consent.owner.lower()
@@ -130,7 +133,7 @@ class GenerationCustomerStore:
     @staticmethod
     def _status(row, consent, now):
         return {'registrationId': row['registration_id'],
-            'generationId': consent.message()['generationId'], 'network': 'testnet11',
+            'generationId': consent.message()['generationId'], 'network': consent.bindings.network,
             'stage': 'CONSENT_EXPIRED' if row['stage'] == 'REVIEW_READY' and now >= consent.expires_at else row['stage'],
             'vaultLauncherId': consent.message()['vaultLauncherId'],
             'signBy': consent.expires_at, 'authorizationSavedAt': row['authorized_at'],
@@ -139,7 +142,7 @@ class GenerationCustomerStore:
 
     def reserve(self, consent: CustomerLaunchConsent, *, now: int, browser_hash: str | None = None):
         consent.validate()
-        if (consent.message()['generationId'] != self.generation_id
+        if (consent.message()['generationId'] != self.generation_id or consent.bindings.network != self.network
                 or type(now) is not int or not now < consent.expires_at <= now + 300):
             raise ValueError('reservation requires current generation and a five-minute consent window')
         raw = canonical(consent.message())
@@ -229,7 +232,7 @@ class GenerationCustomerStore:
                 (auth_type+':'+owner.lower(),)).fetchone()
             if row is None:return None
             consent=self._checked(row)
-            return {'generationId':self.generation_id,'network':'testnet11',
+            return {'generationId':self.generation_id,'network':consent.bindings.network,
                 'vaultLauncherId':consent.message()['vaultLauncherId'],'authType':consent.auth_type,
                 'registrationConfirmed':True,'owner':consent.owner,
                 'identityStatus':'CHECK_AFTER_SIGN_IN','requiresOwnerSignIn':True}

@@ -56,13 +56,13 @@ class OwnerChallenge:
 class CredentialLedger:
     """SQLite-backed V2 credential state machine and replay ledger."""
 
-    def __init__(self, path: str | Path, timeout: float = 10.0, *, generation_id: str | None = None, network: str = "testnet11") -> None:
+    def __init__(self, path: str | Path, timeout: float = 10.0, *, generation_id: str | None = None, network: str = "testnet11", allow_mainnet: bool = False) -> None:
         self.path = str(path) if path == ":memory:" else str(Path(path))
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = connect_generation_sqlite(
             self.path,
-            generation_id=generation_id, generation_network=network,
+            generation_id=generation_id, generation_network=network, allow_mainnet=allow_mainnet,
             timeout=timeout,
             isolation_level=None,
             check_same_thread=False,
@@ -71,7 +71,7 @@ class CredentialLedger:
         self._lock = threading.RLock()
         try:
             from .generation_storage import bind_generation
-            bind_generation(self._conn, generation_id, network)
+            bind_generation(self._conn, generation_id, network, allow_mainnet=allow_mainnet)
             self._configure()
             self._migrate()
             self._prepare_owner_challenge_retention()
@@ -1201,16 +1201,44 @@ _LEDGERS: dict[tuple[str, str | None, str], CredentialLedger] = {}
 _LEDGERS_LOCK = threading.Lock()
 
 
+def _mainnet_identity_ledger(settings, network, generation):
+    if network != 'mainnet' or generation is None:
+        return False
+    from .generation_customer_identity_context import read_current_identity_profile
+    if (not getattr(settings, 'generation_customer_identity_enabled', False)
+            or not getattr(settings, 'generation_customer_enabled', False)
+            or getattr(settings, 'alpha_writes_enabled', True)):
+        raise ValueError('Mainnet ID ledger requires reviewed current-generation custody')
+    profile = read_current_identity_profile(settings.generation_customer_identity_profile_path,
+        settings.generation_customer_identity_profile_hash)
+    if profile.network != network or profile.generation_id != generation:
+        raise ValueError('Mainnet ID ledger differs from its pinned network or generation')
+    return True
+
+
+def get_current_customer_session_ledger(settings: Any) -> CredentialLedger:
+    """The current native owner may log in while all fresh ID and fee work is closed."""
+    if (not getattr(settings, 'generation_customer_enabled', False)
+            or settings.network not in ('mainnet', 'testnet11') or not settings.deployment_generation_id):
+        raise ValueError('current customer session requires its native generation')
+    return _get_credential_ledger(settings, current_session=True)
+
+
 def get_credential_ledger(settings: Any) -> CredentialLedger:
+    return _get_credential_ledger(settings)
+
+
+def _get_credential_ledger(settings: Any, *, current_session=False) -> CredentialLedger:
     from .generation_storage import generation_path
     generation = getattr(settings, 'deployment_generation_id', None)
     network = getattr(settings, 'network', 'testnet11')
     path = generation_path(str(settings.zkpassport_ledger_db_path), generation)
+    allow_mainnet = network == 'mainnet' if current_session else _mainnet_identity_ledger(settings, network, generation)
     key = (path, generation, network)
     with _LEDGERS_LOCK:
         ledger = _LEDGERS.get(key)
         if ledger is None:
-            ledger = CredentialLedger(path, generation_id=generation, network=network)
+            ledger = CredentialLedger(path, generation_id=generation, network=network, allow_mainnet=allow_mainnet)
             _LEDGERS[key] = ledger
         return ledger
 
@@ -1222,11 +1250,12 @@ def get_existing_credential_ledger(settings: Any) -> CredentialLedger | None:
     generation = getattr(settings, 'deployment_generation_id', None)
     network = getattr(settings, 'network', 'testnet11')
     path = generation_path(str(settings.zkpassport_ledger_db_path), generation)
+    allow_mainnet = _mainnet_identity_ledger(settings, network, generation)
     key = (path, generation, network)
     with _LEDGERS_LOCK:
         ledger = _LEDGERS.get(key)
         if ledger is None and path != ":memory:" and Path(path).is_file():
-            ledger = CredentialLedger(path, generation_id=generation, network=network)
+            ledger = CredentialLedger(path, generation_id=generation, network=network, allow_mainnet=allow_mainnet)
             _LEDGERS[key] = ledger
         return ledger
 

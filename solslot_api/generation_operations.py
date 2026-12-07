@@ -19,6 +19,7 @@ import time
 
 from chia_rs import SpendBundle
 from solslot_puzzles.generation_transactions import NativeOperation
+from .generation_coin_evidence import primary_network_matches
 from .generation_context import generation_bytes
 from .generation_storage import connect_generation_sqlite, generation_path, admit_retained_bytes, GenerationRetentionFull
 from .protocol_submission import PreparedProtocolBundle, ProtocolSubmissionError
@@ -47,9 +48,10 @@ def bundle_id(bundle):
 class GenerationOperationJournal:
     MAX_RETAINED_BYTES = 256 * 1024 * 1024
     MAX_REVIEW_ALIASES = 10000
-    def __init__(self, path: str, generation_id: str):
+    def __init__(self, path: str, generation_id: str, *, network: str = 'testnet11'):
         generation_bytes(generation_id)
         self.generation_id = generation_id
+        self.network = network
         self.path = generation_path(path, generation_id)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -77,7 +79,8 @@ class GenerationOperationJournal:
 
     @contextmanager
     def _db(self, write=False):
-        db = connect_generation_sqlite(self.path, timeout=5, isolation_level=None, generation_id=self.generation_id)
+        db = connect_generation_sqlite(self.path, timeout=5, isolation_level=None, generation_id=self.generation_id,
+                                      generation_network=self.network, allow_mainnet=self.network == 'mainnet')
         db.row_factory = sqlite3.Row
         try:
             db.execute('PRAGMA synchronous=FULL')
@@ -130,10 +133,13 @@ class GenerationOperationJournal:
         if request_digest is not None:
             generation_bytes(request_digest)
         document=None
+        if self.network == 'mainnet' and operation.kind != 'CREATE_CUSTOMER_VAULT':
+            raise ValueError('the Mainnet customer journal accepts only a vault registration')
         if operation.kind=='CREATE_CUSTOMER_VAULT':
             from .generation_customer_execution import validate_customer_bundle
             _,_,output=validate_customer_bundle(protocol,request_document)
-            if (len(operation.successors)!=1 or operation.successors[0].coin!=output
+            if (request_document['consent']['network'] != self.network
+                    or len(operation.successors)!=1 or operation.successors[0].coin!=output
                     or operation.auxiliary_outputs):
                 raise ValueError('customer creation requires its exact native custody output')
             operation.successors[0].validate()
@@ -284,12 +290,15 @@ class GenerationOperationJournal:
             raise ValueError('saved operation review differs from its original commitment')
         action = ('REVIEW_NEW_MATCH' if row['stage'] == 'EXPIRED_RECONCILED' else 'COMPLETE' if row['stage'] == 'CONFIRMED' else
                   'CHECK_SAVED_TRANSACTION' if row['transaction_id'] else 'REVIEW_OPERATION')
-        return {'generationId': self.generation_id, 'network': 'testnet11', 'operationId': identity,
+        document = json.loads(review['document']) if review else None
+        if row['kind'] == 'CREATE_CUSTOMER_VAULT' and document['consent']['network'] != self.network:
+            raise ValueError('registration belongs to another network')
+        return {'generationId': self.generation_id, 'network': self.network, 'operationId': identity,
             'kind': row['kind'], 'intentHash': row['intent_hash'], 'stage': row['stage'],
             'transactionId': row['transaction_id'], 'feeCapMojos': str(row['fee_cap']),
             'createdAt': row['created_at'], 'updatedAt': row['updated_at'], 'lastCheckedAt': row['last_checked_at'],
             'errorCode': row['error_code'], 'confirmedHeight': row['confirmed_height'], 'nextAction': action,
-            'review':json.loads(review['document']) if review else None,
+            'review':document,
             'pollAfterSeconds': 30 if row['stage'] in ('CONFIRMED', 'PREPARED','EXPIRED_RECONCILED') else 5}
 
     def expiry_proof(self, identity):
@@ -334,7 +343,7 @@ class GenerationOperationJournal:
                 "WHERE transaction_id IS NOT NULL AND stage NOT IN ('CONFIRMED','EXPIRED_RECONCILED') ORDER BY updated_at,operation_id LIMIT ?",(limit,))]
 
 
-async def submit_saved_operation(journal, identity, submitter, *, clock, selection_purpose=None):
+async def submit_saved_operation(journal, identity, submitter, *, clock, selection_purpose=None, customer_network=None):
     """Explicit write only. Never called by status polling or automatic retry.
 
     The caller must authorize the exact operation and its fee cap first. The
@@ -345,17 +354,27 @@ async def submit_saved_operation(journal, identity, submitter, *, clock, selecti
         raise ProtocolSubmissionError('The saved price window is proven expired. Review a new match using the retained offers.',code='CHAIN_WINDOW_EXPIRED')
     if selection_purpose is not None and (selection_purpose != 'genesis' or status['kind'] not in ('CREATE_RECIPIENT_VAULT','INITIALIZE_GENERATION')):
         raise ValueError('special funding purpose is restricted to the exact launch ceremony')
+    network = status['network']
+    if customer_network is not None and (status['kind'] != 'CREATE_CUSTOMER_VAULT' or customer_network != network):
+        raise ValueError('customer dispatch must match the reviewed registration')
+    if network != 'testnet11' and (network != 'mainnet' or customer_network != network):
+        raise ValueError('only the customer registration service can dispatch its own mainnet review')
     if status['stage'] == 'CONFIRMED': return status
     if (submitter.funding_store is None or not submitter.policy.native_admission_enabled
-            or submitter.faucet.network != 'testnet11' or not submitter.policy.enabled
+            or submitter.faucet.network != network or not submitter.policy.enabled
             or submitter.policy.maximum_mojos > int(status['feeCapMojos'])
             or generation_path(submitter.funding_store.path, journal.generation_id) != submitter.funding_store.path):
         raise ValueError('generation dispatch requires durable native admission and the reviewed fee cap')
     expected_backing = int(status['review']['issuanceBackingMojos']) if status['kind']=='PRIMARY_SOLS_BATCH' else 0
     protocol = journal.protocol_bundle(identity)
+    if network == 'mainnet':
+        from .generation_customer_execution import validate_customer_bundle
+        validate_customer_bundle(protocol, status['review'])
+        if not primary_network_matches(await submitter.provider.get_network_info_primary(), network):
+            raise ValueError('customer dispatch requires the reviewed primary network')
     document = journal.saved_funding(identity)
     if document is not None:
-        retained = submitter.funding_store.lookup('testnet11', bundle_id(protocol),
+        retained = submitter.funding_store.lookup(network, bundle_id(protocol),
             {'feeTill': submitter.faucet.address_hex, 'purpose': selection_purpose, 'backingMojos': expected_backing})
         if retained is None or any(retained.get(k) != v for k, v in document.items()):
             raise ValueError('saved dispatch requires its original funding journal; no replacement can be built')
@@ -378,8 +397,9 @@ async def reconcile_saved_operation(journal, identity, provider, *, clock):
     try:
         import asyncio
         async with asyncio.timeout(20):
-            if (await provider.get_network_info_primary()).get('network_name') != 'testnet11':
-                raise ValueError('operation reconciliation requires the primary Testnet11 node')
+            network = journal.status(identity)['network']
+            if not primary_network_matches(await provider.get_network_info_primary(), network):
+                raise ValueError('operation reconciliation requires its reviewed primary network')
             receipt = await provider.observe_exact_protocol_bundle(document['spendBundle'])
         if receipt is None:
             journal.fail(identity, 'RECONCILIATION_REQUIRED', int(clock()))
@@ -401,7 +421,8 @@ class GenerationOperationReconciler:
         self._lock=asyncio.Lock()
 
     async def run_once(self):
-        async with self._lock:
+        from .mainnet_registration_provider import registration_chain_scope
+        async with self._lock, registration_chain_scope(self.provider):
             identities=self.journal.pending_ids()
             async def observe(identity):
                 try:

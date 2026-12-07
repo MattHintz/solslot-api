@@ -4,6 +4,7 @@ import asyncio,hashlib,json,re,secrets,time,logging
 from dataclasses import dataclass
 from chia_rs.sized_bytes import bytes32
 from solslot_puzzles.vault_driver import puzzle_for_p2_vault
+from .generation_coin_evidence import primary_network_matches
 from .generation_customer_context import current_customer_launch_bindings
 from .generation_customer_launch import CustomerLaunchConsent
 from .generation_customer_execution import prepare_customer_operation,saved_customer_operation,verify_customer_creation,validate_customer_bundle
@@ -18,7 +19,7 @@ def customer_binding_profile(generation,b):
     """Fingerprint the native bindings already validated for this read."""
     fields={'generationId':generation,'preparationManifest':'0x'+b.preparation_manifest.hex(),
         'poolLauncherId':'0x'+b.pool_launcher.hex(),'bridgePolicyHash':'0x'+b.bridge_policy.hex(),
-        'vaultModuleHash':'0x'+b.vault_module.hex(),'network':'testnet11'}
+        'vaultModuleHash':'0x'+b.vault_module.hex(),'network':b.network}
     digest='0x'+hashlib.sha256(json.dumps(fields,sort_keys=True,separators=(',',':')).encode()).hexdigest()
     return fields,digest
 
@@ -42,9 +43,10 @@ class CustomerCreationPolicy:
     expires_at:int
     allowed_fee_ids:frozenset[str]=frozenset()
     maximum_fee_parent_mojos:int=1_000_000_000
+    network:str='testnet11'
 
     def validate(self,generation,now):
-        if (self.generation_id!=generation or not isinstance(self.allowed_parent_ids,frozenset)
+        if (self.network not in ('testnet11','mainnet') or self.generation_id!=generation or not isinstance(self.allowed_parent_ids,frozenset)
                 or not 1<=len(self.allowed_parent_ids)<=32
                 or any(re.fullmatch(r'0x[0-9a-f]{64}',v) is None for v in self.allowed_parent_ids)
                 or not isinstance(self.allowed_fee_ids,frozenset) or not 1<=len(self.allowed_fee_ids)<=32
@@ -71,18 +73,21 @@ class GenerationCustomerRuntime:
         self.observer_health={'lastCheckedAt':None,'status':'STARTING','pendingCount':0,'errorCount':0}
         if store.generation_id!=journal.generation_id or store.generation_id!=settings.deployment_generation_id:
             raise ValueError('customer runtime stores must share the exact generation')
+        if store.network != settings.network or journal.network != settings.network:
+            raise ValueError('customer runtime stores must share the reviewed network')
 
     def profile(self):
         """Only the already verified background projection supplies authority."""
         generation=self.store.generation_id
-        base={'schema':'solslot.current-customer-profile.v1','generationId':generation,'network':'testnet11',
+        base={'schema':'solslot.current-customer-profile.v1','generationId':generation,'network':self.settings.network,
             'registrationEnabled':False,'requiresFreshIdCheck':True,'earlierVaultsAdmitted':False,
             'pollAfterSeconds':30}
         try:
             b=current_customer_launch_bindings(self.settings,self.index,now=int(self.clock()))
             fields,digest=customer_binding_profile(generation,b)
             enabled=bool(getattr(self.settings,'generation_customer_enabled',False) and self.faucet is not None
-                and self.policy is not None and self.submitter is not None)
+                and self.policy is not None and self.submitter is not None
+                and self.policy.network == b.network and getattr(self.faucet,'network',None) == b.network)
             if enabled:
                 try:self.policy.validate(generation,int(self.clock()))
                 except ValueError:enabled=False
@@ -98,11 +103,15 @@ class GenerationCustomerRuntime:
             raise ValueError('fresh customer registration is not enabled for this generation')
         if self.faucet is None or self.policy is None:raise ValueError('the separate customer signer is unavailable')
         self.policy.validate(generation,int(self.clock()))
-        if getattr(self.faucet,'network',None)!='testnet11':raise ValueError('customer funding requires Testnet11')
+        if self.policy.network != self.settings.network or getattr(self.faucet,'network',None) != self.policy.network:
+            raise ValueError('customer funding must match the approved network')
         return current_customer_launch_bindings(self.settings,self.index,now=int(self.clock()))
 
     async def prepare_review(self,owner,auth_type,generation,browser_hash):
         owner=normalized_owner(owner,auth_type)
+        approved_owner = getattr(self.settings, 'generation_customer_creation_owner', None)
+        if approved_owner and owner != normalized_owner(approved_owner, auth_type):
+            raise ValueError('Creation funding is reserved for the selected wallet')
         async with self.guard:
             b=self._writable(generation);now=int(self.clock())
             self.store.expire_unsigned(now=now)
@@ -116,7 +125,8 @@ class GenerationCustomerRuntime:
             held=self.store.held_funding_ids()|self.journal.reserved_input_coin_ids()
             from .generation_recipient_execution import _funding_coin
             async with asyncio.timeout(20):
-                if (await self.provider.get_network_info_primary()).get('network_name')!='testnet11':raise ValueError('primary Testnet11 node is required')
+                if not primary_network_matches(await self.provider.get_network_info_primary(), b.network):
+                    raise ValueError('the primary node must match the approved customer network')
                 for identity in sorted(self.policy.allowed_parent_ids-held):
                     raw=await self.provider.get_coin_record_by_name_primary(identity)
                     try:coin=_funding_coin(raw,identity)
@@ -187,7 +197,8 @@ class GenerationCustomerRuntime:
             op=saved_customer_operation(self.store,self.journal,identity)
             if op is None:raise ValueError('the exact signed customer operation is not prepared')
             if self.submitter is None:raise ValueError('the reviewed customer fee submitter is unavailable')
-            await submit_saved_operation(self.journal,op['operationId'],self.submitter,clock=self.clock)
+            await submit_saved_operation(self.journal,op['operationId'],self.submitter,clock=self.clock,
+                customer_network=self.settings.network)
             return self.status(identity,browser_hash)
 
     async def reconcile_once(self):
@@ -240,7 +251,7 @@ class GenerationCustomerRuntime:
         signed_consent,signature,authorized_at=self.store.authorized_material(identity)
         owner_pubkey,_=signed_consent.verified_owner(signature,authorized_at)
         return {**saved,'schema':'solslot.current-customer-session.v1',
-            'generationId':self.store.generation_id,'network':'testnet11',
+            'generationId':self.store.generation_id,'network':bindings.network,
             'owner':consent.owner,'authType':consent.auth_type,
             'ownerPublicKey':'0x'+owner_pubkey.hex(),
             'registrationId':identity,'profileHash':customer_binding_profile(self.store.generation_id,bindings)[1],
@@ -265,8 +276,11 @@ class GenerationCustomerRuntime:
             return 1
 
     async def run(self):
+        from .mainnet_registration_provider import registration_chain_scope
         while True:
-            try:await self.reconcile_once()
+            try:
+                async with registration_chain_scope(self.provider):
+                    await self.reconcile_once()
             except Exception as exc:
                 self.observer_health={**self.observer_health,'lastCheckedAt':int(self.clock()),'status':'UNAVAILABLE'}
                 logger.error('customer observer unavailable (%s)',type(exc).__name__)

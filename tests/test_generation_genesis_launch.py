@@ -92,6 +92,11 @@ def launch_artifact(c):
     raw.update(custodyPolicy='SEGREGATED_COMPANY_REVENUE_V1',
         treasuryPuzzleHash='0x'+BackingCustody(gen).inner().get_tree_hash().hex(),
         companyRevenuePuzzleHash='0x'+CompanyRevenue(gen,bytes32.from_hexstr(c.prep.coordinates['authority'].launcher_id)).inner().get_tree_hash().hex())
+    if c.prep.network == 'mainnet':
+        from solslot_api.generation_genesis_core import MainnetGenerationLaunchArtifact
+        return MainnetGenerationLaunchArtifact.model_validate({
+            **raw, 'network': 'mainnet', 'defaultVotingSeconds': 3 * 86400,
+        })
     return GenerationLaunchArtifact.model_validate(raw)
 
 

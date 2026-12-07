@@ -14,9 +14,8 @@ from chia_rs import AugSchemeMPL, G1Element, G2Element
 from chia_rs.sized_bytes import bytes32
 from eth_keys import keys
 
-from solslot_puzzles import load_puzzle
 from solslot_puzzles.generation_transactions import NativeOperation, SingletonTip
-from solslot_puzzles.generation_vault import vault_inner
+from solslot_puzzles.generation_vault import vault_inner, vault_module
 from solslot_puzzles.vault_driver import (
     AUTH_TYPE_BLS, AUTH_TYPE_SECP256K1, one_leaf_merkle_root, puzzle_for_p2_vault,
 )
@@ -32,13 +31,14 @@ class CustomerLaunchBindings:
     pool_launcher: bytes32
     bridge_policy: bytes32
     vault_module: bytes32
+    network: str = "testnet11"
 
     def validate(self):
         fields = (self.generation, self.preparation_manifest, self.pool_launcher,
                   self.bridge_policy, self.vault_module)
         if any(not isinstance(v, bytes32) or v == bytes32.zeros for v in fields):
             raise ValueError('fresh customer launch requires exact nonzero generation bindings')
-        if self.vault_module != load_puzzle('vault_singleton_inner_generation_v1.clsp').get_tree_hash():
+        if self.vault_module != vault_module(self.network).get_tree_hash():
             raise ValueError('customer launch requires the reviewed generation custody module')
         return self
 
@@ -81,7 +81,7 @@ class CustomerLaunchConsent:
         h = lambda v: '0x' + v.hex()
         return {'generationId': h(self.bindings.generation),
                 'preparationManifest': h(self.bindings.preparation_manifest),
-                'network': 'testnet11', 'poolLauncherId': h(self.bindings.pool_launcher),
+                'network': self.bindings.network, 'poolLauncherId': h(self.bindings.pool_launcher),
                 'bridgePolicyHash': h(self.bindings.bridge_policy),
                 'vaultModuleHash': h(self.bindings.vault_module),
                 'owner': self.owner, 'authType': self.auth_type,
@@ -100,12 +100,16 @@ class CustomerLaunchConsent:
         # Owner is an address in the typed message, never a string selected by
         # the service after signing. The generation is also the domain salt.
         next(row for row in types if row['name'] == 'owner')['type'] = 'address'
-        return {'types': {'EIP712Domain': [
-                    {'name': 'name', 'type': 'string'}, {'name': 'version', 'type': 'string'},
-                    {'name': 'salt', 'type': 'bytes32'}], 'SolslotFreshVaultRegistration': types},
+        domain_types = [{"name": "name", "type": "string"}, {"name": "version", "type": "string"}]
+        domain = {"name": "Solslot fresh Testnet vault", "version": "1"}
+        if self.bindings.network == "mainnet":
+            domain = {"name": "Solslot fresh Mainnet vault", "version": "1", "chainId": 1}
+            domain_types.append({"name": "chainId", "type": "uint256"})
+        domain_types.append({"name": "salt", "type": "bytes32"})
+        domain["salt"] = "0x" + self.bindings.generation.hex()
+        return {'types': {'EIP712Domain': domain_types, 'SolslotFreshVaultRegistration': types},
                 'primaryType': 'SolslotFreshVaultRegistration',
-                'domain': {'name': 'Solslot fresh Testnet vault', 'version': '1',
-                           'salt': '0x' + self.bindings.generation.hex()}, 'message': message}
+                'domain': domain, 'message': message}
 
     def bls_message(self):
         if self.auth_type != 'chia_bls':
@@ -147,6 +151,8 @@ def assemble_customer_launch(*, bindings: CustomerLaunchBindings,
     native validation; this assembler neither selects fees nor broadcasts.
     """
     bindings.validate()
+    if faucet.network != bindings.network:
+        raise ValueError("registration funding belongs to another Chia network")
     if consent.bindings != bindings:
         raise ValueError('registration consent belongs to another confirmed generation')
     owner, auth = consent.verified_owner(signature, now)
@@ -160,7 +166,7 @@ def assemble_customer_launch(*, bindings: CustomerLaunchBindings,
         faucet_coin_json=funding_coin.to_json_dict(), owner_pubkey=owner,
         auth_type=auth, pool_launcher_id=bindings.pool_launcher,
         zkpassport_bridge_policy_hash=bindings.bridge_policy, generation_vault=True)
-    inner = vault_inner(vault_launcher_id=launcher.name(), owner_pubkey=owner,
+    inner = vault_inner(network=bindings.network,vault_launcher_id=launcher.name(), owner_pubkey=owner,
         auth_type=auth, members_merkle_root=one_leaf_merkle_root(owner),
         pool_launcher_id=bindings.pool_launcher, zkpassport_bridge_policy_hash=bindings.bridge_policy)
     if (launched.vault_launcher_id != launcher.name()

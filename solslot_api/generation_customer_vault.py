@@ -16,6 +16,7 @@ from chia_rs.sized_ints import uint64
 from solslot_puzzles.generation_vault import vault_inner
 from solslot_puzzles.vault_driver import DEFAULT_IDENTITY_ATTEST_ROOT,one_leaf_merkle_root
 from .vault_chain_evidence import read_vault_coin
+from .generation_coin_evidence import primary_network_matches
 from .generation_registry_evidence import _spend
 
 MAX_CURRENT_VAULT_HISTORY=512
@@ -36,6 +37,7 @@ class CurrentCustomerVault:
     bridge_coin_id:bytes32|None
     stamp_height:int|None
     parent_spend:object|None
+    network: str = 'testnet11'
 
     @property
     def identity_verified(self):
@@ -44,7 +46,7 @@ class CurrentCustomerVault:
             and type(self.stamp_height)is int and self.stamp_height>0)
 
     def public(self):
-        return {'generationId':h(self.generation),'network':'testnet11',
+        return {'generationId':h(self.generation),'network':self.network,
             'vaultLauncherId':h(self.launcher),'currentCoinId':h(self.coin.name()),
             'currentPuzzleHash':h(self.coin.puzzle_hash),'confirmedHeight':self.confirmed_height,
             'identityVerified':self.identity_verified,
@@ -56,7 +58,7 @@ class CurrentCustomerVault:
 async def trace_current_customer_vault(*,bindings,launcher,owner_pubkey,auth_type,initial_coin,provider):
     """Internal primitive: caller first proves this registration's creation."""
     bindings.validate()
-    if (await provider.get_network_info_primary()).get('network_name')!='testnet11':
+    if not primary_network_matches(await provider.get_network_info_primary(), bindings.network):
         raise ValueError('CURRENT_CUSTOMER_VAULT_NETWORK_CHANGED')
     if not isinstance(launcher,bytes32) or initial_coin.parent_coin_info!=launcher:
         raise ValueError('CURRENT_CUSTOMER_VAULT_ORIGIN_CHANGED')
@@ -64,7 +66,7 @@ async def trace_current_customer_vault(*,bindings,launcher,owner_pubkey,auth_typ
         return vault_inner(vault_launcher_id=launcher,owner_pubkey=owner_pubkey,
             auth_type=auth_type,members_merkle_root=one_leaf_merkle_root(owner_pubkey),
             pool_launcher_id=bindings.pool_launcher,identity_attest_root=root,
-            zkpassport_bridge_policy_hash=bindings.bridge_policy)
+            zkpassport_bridge_policy_hash=bindings.bridge_policy, network=bindings.network)
     async def read(coin_id):
         return read_vault_coin(await provider.get_coin_record_by_name_primary(h(coin_id)),coin_id)
     expected=initial_coin;root=DEFAULT_IDENTITY_ATTEST_ROOT;verified=[];bridges=[]
@@ -86,7 +88,7 @@ async def trace_current_customer_vault(*,bindings,launcher,owner_pubkey,auth_typ
                     if await read(prior.coin.name())!=prior:
                         raise ValueError('CURRENT_CUSTOMER_VAULT_CHANGED_DURING_READ')
                 return CurrentCustomerVault(bindings.generation,launcher,expected,current_inner,root,
-                    record.confirmed_height,stamp_id,bridge_id,stamp_height,parent)
+                    record.confirmed_height,stamp_id,bridge_id,stamp_height,parent,bindings.network)
             if step==MAX_CURRENT_VAULT_HISTORY:
                 raise ValueError('CURRENT_CUSTOMER_VAULT_HISTORY_LIMIT')
             spend=_spend(await provider.get_puzzle_and_solution_primary(h(expected.name()),record.spent_height),expected)
@@ -151,7 +153,7 @@ async def resolve_native_identity_vault(*,bindings,launcher,provider):
     async def read(value):
         return read_vault_coin(await provider.get_coin_record_by_name_primary(h(value)),value)
     async with asyncio.timeout(30):
-        if (await provider.get_network_info_primary()).get('network_name')!='testnet11':
+        if not primary_network_matches(await provider.get_network_info_primary(), bindings.network):
             raise ValueError('CURRENT_ID_NATIVE_VAULT_NETWORK_CHANGED')
         origin=await read(launcher)
         if origin.coin.puzzle_hash!=SINGLETON_LAUNCHER_HASH or origin.coin.amount!=1 or not origin.spent_height:
@@ -175,7 +177,7 @@ async def resolve_native_identity_vault(*,bindings,launcher,provider):
         owner,auth=fields[1].as_atom(),fields[2].as_int()
         expected=vault_inner(vault_launcher_id=launcher,owner_pubkey=owner,auth_type=auth,
             members_merkle_root=one_leaf_merkle_root(owner),pool_launcher_id=bindings.pool_launcher,
-            zkpassport_bridge_policy_hash=bindings.bridge_policy)
+            zkpassport_bridge_policy_hash=bindings.bridge_policy, network=bindings.network)
         if bytes(revealed.puzzle_reveal)!=bytes(puzzle_for_singleton(launcher,expected)):
             raise ValueError('CURRENT_ID_NATIVE_VAULT_BINDINGS_CHANGED')
         result=await trace_current_customer_vault(bindings=bindings,launcher=launcher,owner_pubkey=owner,

@@ -18,7 +18,10 @@ from pydantic import BaseModel, Field, field_validator
 from solslot_puzzles.vault_driver import AUTH_TYPE_BLS, AUTH_TYPE_SECP256K1
 
 from .config import Settings
-from .credential_ledger import LedgerConflict, LedgerRateLimited, OwnerChallenge, get_credential_ledger, get_existing_credential_ledger
+from .credential_ledger import (
+    LedgerConflict, LedgerRateLimited, OwnerChallenge, get_credential_ledger,
+    get_current_customer_session_ledger, get_existing_credential_ledger,
+)
 from .evm_auth import recover_evm_signer
 from .state import VaultRecord, get_registry
 
@@ -379,7 +382,7 @@ def _require_credential_action(settings: Settings, action: str, vault: str, *, c
     # and live native ancestry. This authorizes sign-in, never relay or spending.
     if (current_customer_session and action=='session_login' and
             getattr(settings,'generation_customer_enabled',False) and
-            settings.network=='testnet11' and settings.deployment_generation_id):
+            settings.network in ('testnet11','mainnet') and settings.deployment_generation_id):
         return
     if action == 'session_login' and not settings.alpha_writes_enabled:
         # A write freeze must not lock an owner out of an existing receipt.
@@ -411,7 +414,10 @@ def issue_owner_challenge(
         )
     payload_hash = credential_payload_hash(request.action, vault, request.payload)
     try:
-        challenge = get_credential_ledger(settings).issue_owner_challenge(
+        ledger = (get_current_customer_session_ledger(settings)
+                  if current_customer_session and request.action == "session_login"
+                  else get_credential_ledger(settings))
+        challenge = ledger.issue_owner_challenge(
             vault_launcher_id=vault,
             action=request.action,
             payload_hash=payload_hash,
@@ -451,7 +457,9 @@ def verify_owner_auth(
     _require_credential_action(settings, action, vault,current_customer_session=current_customer_session)
     record = require_vault_record(vault)
     payload_hash = credential_payload_hash(action, vault, payload)
-    ledger = get_credential_ledger(settings)
+    ledger = (get_current_customer_session_ledger(settings)
+              if current_customer_session and action == "session_login"
+              else get_credential_ledger(settings))
     challenge = ledger.get_owner_challenge(owner_auth.challengeId)
     if challenge is None:
         raise HTTPException(status_code=409, detail="Owner challenge is unknown or consumed.")

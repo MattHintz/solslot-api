@@ -20,7 +20,7 @@ from .protocol_funding_store import ProtocolFundingStore
 from .protocol_submission import ProtocolBundleSubmitter, ProtocolFeePolicy
 
 
-def load_customer_policy(path, expected_hash, generation, *, now, allow_expired_read_context=False):
+def load_customer_policy(path, expected_hash, generation, *, now, allow_expired_read_context=False, network='testnet11'):
     if not isinstance(expected_hash,str) or re.fullmatch(r'0x[0-9a-f]{64}',expected_hash) is None:
         raise ValueError('customer funding needs a frozen policy hash')
     raw=Path(path).read_bytes()
@@ -29,7 +29,15 @@ def load_customer_policy(path, expected_hash, generation, *, now, allow_expired_
     data=json.loads(raw)
     names={'schema','generationId','fundingPuzzleHash','creationParentIds','feeParentIds',
         'maximumCreationParentMojos','maximumFeeParentMojos','maximumFeeMojos','issuedAt','expiresAt'}
-    if (not isinstance(data,dict) or set(data)!=names or data['schema']!='solslot.customer-funding-policy.v1'
+    if network not in ('testnet11','mainnet'):
+        raise ValueError('unsupported customer funding network')
+    schema='solslot.customer-funding-policy.v1'
+    if network=='mainnet':
+        schema='solslot.customer-funding-policy.v2'
+        names.add('network')
+        if not isinstance(data,dict) or data.get('network')!=network:
+            raise ValueError('Mainnet requires its own network-bound customer funding policy')
+    if (not isinstance(data,dict) or set(data)!=names or data['schema']!=schema
             or not isinstance(data['creationParentIds'],list) or not isinstance(data['feeParentIds'],list)
             or len(data['creationParentIds'])!=len(set(data['creationParentIds']))
             or len(data['feeParentIds'])!=len(set(data['feeParentIds']))
@@ -38,7 +46,7 @@ def load_customer_policy(path, expected_hash, generation, *, now, allow_expired_
         raise ValueError('one exact bounded customer policy is required')
     policy=CustomerCreationPolicy(data['generationId'],frozenset(data['creationParentIds']),
         data['maximumCreationParentMojos'],data['maximumFeeMojos'],data['issuedAt'],data['expiresAt'],
-        frozenset(data['feeParentIds']),data['maximumFeeParentMojos'])
+        frozenset(data['feeParentIds']),data['maximumFeeParentMojos'],network)
     validation_time=now
     if allow_expired_read_context and type(policy.issued_at)is int and type(policy.expires_at)is int:
         # Structural validation remains exact. An expired policy may reopen
@@ -66,26 +74,32 @@ def protected_customer_faucet(path):
         os.close(descriptor)
 
 
-def configured_generation_customers(settings,*,index,provider,journal,registry,clock=time.time):
+def configured_generation_customers(settings,*,index,provider,journal,registry,clock=time.time,mainnet_registration_signer=None):
     if not getattr(settings,'generation_customer_enabled',False):
         return None
-    if settings.network!='testnet11' or not settings.deployment_generation_id or index is None or journal is None:
+    if settings.network not in ('testnet11','mainnet') or not settings.deployment_generation_id or index is None or journal is None:
         raise ValueError('customer runtime needs its current native generation and journal')
     policy,puzzle=load_customer_policy(settings.generation_customer_policy_path,
         settings.generation_customer_policy_hash,settings.deployment_generation_id,now=int(clock()),
-        allow_expired_read_context=True)
+        allow_expired_read_context=True,network=settings.network)
     if not policy.issued_at<=int(clock())<policy.expires_at:
         from .generation_storage import generation_path
         if not Path(generation_path(settings.generation_customer_db_path,settings.deployment_generation_id)).is_file():
             return None
-        store=GenerationCustomerStore(settings.generation_customer_db_path,settings.deployment_generation_id)
+        store=GenerationCustomerStore(settings.generation_customer_db_path,settings.deployment_generation_id,network=policy.network)
         return GenerationCustomerRuntime(settings=settings,index=index,provider=provider,store=store,
             journal=journal,registry=registry,clock=clock)
-    faucet=protected_customer_faucet(settings.generation_customer_signer_key_path)
+    if settings.network=='mainnet':
+        faucet = (mainnet_registration_signer() if callable(mainnet_registration_signer)
+                  else mainnet_registration_signer)
+        if faucet is None or faucet.network != policy.network:
+            raise ValueError('the dedicated Mainnet registration signer is unavailable')
+    else:
+        faucet=protected_customer_faucet(settings.generation_customer_signer_key_path)
     if faucet.address_hex!=puzzle:
         raise ValueError('customer signer differs from the reviewed funding puzzle')
-    store=GenerationCustomerStore(settings.generation_customer_db_path,settings.deployment_generation_id)
-    funding=ProtocolFundingStore(settings.generation_customer_fee_db_path)
+    store=GenerationCustomerStore(settings.generation_customer_db_path,settings.deployment_generation_id,network=policy.network)
+    funding=ProtocolFundingStore(settings.generation_customer_fee_db_path,generation_id=policy.generation_id,network=policy.network)
     try:
         faucet.add_coin_reservation_source(store.held_funding_ids)
         faucet.add_coin_reservation_source(journal.reserved_input_coin_ids)
@@ -94,6 +108,7 @@ def configured_generation_customers(settings,*,index,provider,journal,registry,c
             policy=ProtocolFeePolicy(enabled=True,minimum_mojos=1,
                 maximum_mojos=policy.fee_cap_mojos,
                 maximum_funding_coin_mojos=policy.maximum_fee_parent_mojos,native_admission_enabled=True,
+                native_admission_network=policy.network,
                 cost_fee_tiers_enabled=bool(getattr(settings,'protocol_fee_cost_tiers_enabled',False))))
         return GenerationCustomerRuntime(settings=settings,index=index,provider=provider,store=store,
             journal=journal,registry=registry,faucet=faucet,policy=policy,submitter=sender,clock=clock)

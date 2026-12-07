@@ -12,6 +12,7 @@ from eth_account import Account
 from eth_account.messages import encode_typed_data
 
 from solslot_puzzles import load_puzzle
+from solslot_puzzles.generation_vault import vault_module
 from solslot_puzzles.vault_driver import AUTH_TYPE_BLS, one_leaf_merkle_root, puzzle_for_vault_inner
 from solslot_api.faucet import Faucet
 from solslot_api.singleton_launcher import launcher_coin_for_parent
@@ -20,12 +21,12 @@ from solslot_api.generation_customer_launch import (
 )
 
 
-def fixture(auth='chia_bls'):
-    faucet = Faucet.from_seed_hex('42' * 32, 'testnet11')
+def fixture(auth='chia_bls', network='testnet11'):
+    faucet = Faucet.from_seed_hex('42' * 32, network)
     funding = Coin(bytes32(b'f' * 32), faucet.address_puzzle_hash, uint64(10000))
     bindings = CustomerLaunchBindings(bytes32(b'g' * 32), bytes32(b'm' * 32),
         bytes32(b'p' * 32), bytes32(b'b' * 32),
-        load_puzzle('vault_singleton_inner_generation_v1.clsp').get_tree_hash())
+        vault_module(network).get_tree_hash(), network)
     secret = AugSchemeMPL.key_gen(b'k' * 32) if auth == 'chia_bls' else Account.from_key(b'e' * 32)
     owner = '0x' + bytes(secret.get_g1()).hex() if auth == 'chia_bls' else secret.address
     consent = CustomerLaunchConsent(bindings, bytes32(b'n' * 32), owner, auth,
@@ -49,8 +50,9 @@ def assemble(data, consent=None, signature=None, now=1000):
 
 
 @pytest.mark.parametrize('auth', ['chia_bls', 'evm'])
-def test_fresh_generation_launch_preserves_exact_owner_and_destination(auth):
-    data = fixture(auth)
+@pytest.mark.parametrize('network', ['testnet11', 'mainnet'])
+def test_fresh_generation_launch_preserves_exact_owner_and_destination(auth, network):
+    data = fixture(auth, network)
     operation = assemble(data)
     _, funding, bindings, consent, _ = data
     tip, = operation.successors
@@ -64,6 +66,9 @@ def test_fresh_generation_launch_preserves_exact_owner_and_destination(auth):
     mod, args = tip.inner.uncurry()
     assert mod.get_tree_hash() == bindings.vault_module
     assert bytes(bindings.pool_launcher) in [v.atom for v in args.as_iter() if v.atom is not None]
+    assert consent.message()['network'] == network
+    if network == 'mainnet' and auth == 'evm':
+        assert consent.typed_data()['domain']['chainId'] == 1
     assert consent.message()['purpose'] == 'CREATE_FRESH_CUSTOMER_VAULT_REQUIRES_NEW_ID_CHECK'
 
 
@@ -154,3 +159,15 @@ def test_identity_bls_public_key_and_wrong_network_are_not_accepted():
     # This assembler exposes only the Testnet11 network. A request cannot
     # select another network through an unvalidated optional field.
     assert data[3].message()['network'] == 'testnet11'
+
+
+@pytest.mark.parametrize("auth", ["chia_bls", "evm"])
+def test_mainnet_registration_rejects_testnet_funding_consent_and_custody_module(auth):
+    main = fixture(auth, "mainnet")
+    test = fixture(auth, "testnet11")
+    with pytest.raises(ValueError, match="another Chia network"):
+        assemble((test[0], *main[1:]))
+    with pytest.raises(ValueError, match="another owner"):
+        main[3].verified_owner(sign(test[3], test[4]), 1000)
+    with pytest.raises(ValueError, match="reviewed generation custody"):
+        replace(main[2], vault_module=test[2].vault_module).validate()

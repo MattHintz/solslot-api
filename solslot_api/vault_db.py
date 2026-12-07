@@ -102,7 +102,9 @@ class VaultStore:
         non-blocking guard since the event loop yields between awaits.
     """
 
-    def __init__(self, path: str | Path, timeout: float = 5.0) -> None:
+    def __init__(self, path: str | Path, timeout: float = 5.0, *, generation_id=None, network='testnet11') -> None:
+        if network == 'mainnet' and generation_id is None:
+            raise ValueError('a Mainnet vault registry requires its generation')
         self.path = str(path) if path == ":memory:" else str(Path(path))
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
@@ -112,6 +114,7 @@ class VaultStore:
         # so long as concurrent operations are externally coordinated.
         self._conn = connect_generation_sqlite(
             self.path,
+            generation_id=generation_id, generation_network=network, allow_mainnet=network == 'mainnet',
             timeout=timeout,
             isolation_level=None,            # explicit transactions
             check_same_thread=False,
