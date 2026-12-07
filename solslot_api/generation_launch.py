@@ -264,7 +264,7 @@ async def assemble_current(store,provider,faucet,issued_at):
 
 async def assemble_with_public_funding_puzzle(p, artifact, signatures, provider, funding_puzzle,
                                              approved_puzzle_hash, issued_at, *, network_fee_mojos=0,
-                                             founder_enrollment=None):
+                                             founder_enrollment=None, fee_funding_coin_id=None):
     """Read reserved coins and build their unsigned conditions using only a public puzzle."""
     if funding_puzzle.get_tree_hash() != approved_puzzle_hash:
         raise ValueError('funding puzzle differs from the approved wallet')
@@ -278,15 +278,19 @@ async def assemble_with_public_funding_puzzle(p, artifact, signatures, provider,
             settings, enrollment = founder_enrollment
             evidence = await verify_enrolled_founder_custody(p, settings=settings, enrollment=enrollment, provider=provider)
         ids={name:p.sgt_funding_coin_id if name=='sgt' else p.coordinates[name].funding_coin_id for name in NAMES}
-        before=await asyncio.gather(*(provider.get_coin_record_by_name_primary(ids[n]) for n in NAMES))
-        coins={n:_funding_coin(row,ids[n]) for n,row in zip(NAMES,before,strict=True)}
+        if fee_funding_coin_id is not None:
+            if p.network != 'mainnet' or not network_fee_mojos or fee_funding_coin_id in ids.values():
+                raise ValueError('Supplemental fee funding needs a distinct reviewed mainnet coin')
+            ids['network-fee'] = fee_funding_coin_id
+        before=await asyncio.gather(*(provider.get_coin_record_by_name_primary(coin_id) for coin_id in ids.values()))
+        coins={n:_funding_coin(row,ids[n]) for n,row in zip(ids,before,strict=True)}
         if any(c.puzzle_hash!=approved_puzzle_hash for c in coins.values()):raise ValueError('reserved launch input is not owned by the approved funder')
         arguments=dict(preparation=p,artifact=artifact,evidence=evidence,trusted_preparation_hash=p.manifest_hash,
             trusted_artifact_hash=artifact.artifact_hash,consent_issued_at=issued_at,network_fee_mojos=network_fee_mojos)
         requests=genesis_launch_funding_requests(**arguments,funding_coins=coins)
         spends={r.name:make_spend(r.coin,funding_puzzle,Program.to([0,Program.to((1,r.conditions)),0])) for r in requests}
         built=assemble_genesis_launch(**arguments,funding_spends=spends)
-        after=await asyncio.gather(*(provider.get_coin_record_by_name_primary(ids[n]) for n in NAMES))
+        after=await asyncio.gather(*(provider.get_coin_record_by_name_primary(coin_id) for coin_id in ids.values()))
         if before!=after:raise ValueError('launch inputs changed during source review')
         return built,evidence,coins
 
