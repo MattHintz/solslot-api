@@ -7,10 +7,48 @@ own proposed destination. A proposal does not establish live custody or payment.
 from pathlib import Path
 
 from solslot_puzzles.generation_sgt import ADMINISTRATOR_GRANT, INITIAL_RESERVE, TOTAL_SGT
+from solslot_puzzles.vault_driver import AUTH_TYPE_BLS, AUTH_TYPE_SECP256K1
 
 from .generation_preparation import MainnetGenerationPreparation
 from .genesis_store import GenesisConflict
 from .mainnet_founder_enrollment import mainnet_invitation, selected_mainnet_founder_release
+from .native_admin_identity import is_native, verified
+
+
+def verified_enrollment(settings, store, slot):
+    row = store.get_invitation(store.generation_id, slot)
+    consumed = row["consumed_at"]
+    if (row["ceremony_id"] != store.generation_id or row["slot"] != slot
+            or type(consumed) is not int or not row["created_at"] <= consumed <= row["expires_at"]):
+        raise GenesisConflict("The founder's enrollment receipt could not be verified.")
+    wallet = row["wallet_address"]
+    signer = verified(mainnet_invitation(settings, store, row, wallet), row["enrollment_signature"])
+    if signer.address.lower() != wallet or signer.compressed_pubkey_hex.lower() != row["compressed_pubkey"]:
+        raise GenesisConflict("The founder's enrollment signature differs from the saved wallet.")
+    return signer, consumed
+
+
+def verify_fixed_founder_allocation(settings, store, preparation):
+    """Bind the selected, already launched vaults to the original signed enrollments."""
+    if not settings.mainnet_founder_enrollment_only or type(preparation) is not MainnetGenerationPreparation:
+        raise GenesisConflict("The original mainnet founder enrollment is required.")
+    selection, _ = selected_mainnet_founder_release(settings, store)
+    pinned = read_selected_preparation(settings.mainnet_founder_allocation_path,
+                                       settings.mainnet_founder_allocation_hash, selection)
+    if pinned.manifest_hash != preparation.manifest_hash:
+        raise GenesisConflict("The founding allocation differs from the fixed destinations.")
+    for admin in pinned.administrators:
+        signer, enrolled_at = verified_enrollment(settings, store, admin.slot)
+        auth_type = AUTH_TYPE_BLS if is_native(signer.address) else AUTH_TYPE_SECP256K1
+        if (admin.wallet != signer.address.lower() or admin.custody_auth_type != auth_type
+                or admin.custody_owner_public_key != signer.compressed_pubkey_hex.lower()):
+            raise GenesisConflict("The fixed vault is not controlled by the enrolled founder.")
+        recovery = store.recovery_kit(store.generation_id, admin.slot)
+        if (recovery["drillChallengeHash"] != admin.recovery_drill_hash
+                or recovery["drillVerifiedAt"] < enrolled_at
+                or not recovery["offlineCopyConfirmed"] or not recovery["secondDeviceConfirmed"]):
+            raise GenesisConflict("The verified recovery receipt differs from the founding allocation.")
+    return pinned
 
 
 def reviewed_allocation(settings, store, session):
@@ -26,21 +64,8 @@ def reviewed_allocation(settings, store, session):
     path = settings.mainnet_founder_allocation_path
     pin = settings.mainnet_founder_allocation_hash
 
-    def verified_enrollment(slot):
-        row = store.get_invitation(session.ceremony_id, slot)
-        consumed = row["consumed_at"]
-        if (row["ceremony_id"] != session.ceremony_id or row["slot"] != slot
-                or type(consumed) is not int or not row["created_at"] <= consumed <= row["expires_at"]):
-            raise GenesisConflict("The founder's enrollment receipt could not be verified.")
-        wallet = row["wallet_address"]
-        message = mainnet_invitation(settings, store, row, wallet)
-        from .native_admin_identity import verified
-        signer = verified(message, row["enrollment_signature"])
-        if (signer.address.lower() != wallet or signer.compressed_pubkey_hex.lower() != row["compressed_pubkey"]):
-            raise GenesisConflict("The founder's enrollment signature differs from the saved wallet.")
-        return wallet
-
-    wallet = verified_enrollment(session.slot)
+    signer, _ = verified_enrollment(settings, store, session.slot)
+    wallet = signer.address.lower()
     if wallet != session.wallet.lower():
         raise GenesisConflict("Sign in with the enrolled wallet for this mainnet ceremony.")
     result = dict(network="mainnet", generationId=store.generation_id, releaseHash=release_hash,
@@ -50,7 +75,11 @@ def reviewed_allocation(settings, store, session):
         return {**result, "status":"awaiting_reviewed_destinations", "proposedReceivingVault":None}, None
     prep = read_selected_preparation(path, pin, selection)
     for admin in prep.administrators:
-        if admin.wallet != (wallet if admin.slot == session.slot else verified_enrollment(admin.slot)):
+        founder_wallet = wallet
+        if admin.slot != session.slot:
+            other_signer, _ = verified_enrollment(settings, store, admin.slot)
+            founder_wallet = other_signer.address.lower()
+        if admin.wallet != founder_wallet:
             raise GenesisConflict("The proposal differs from the enrolled administrators.")
     admin = prep.administrators[session.slot-1]
     return {**result, "status":"proposed_destination", "preparationHash":pin,
