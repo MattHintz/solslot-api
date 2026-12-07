@@ -31,12 +31,13 @@ async def rehearse(settings,intake,primary,o,tip,evidence,auth,monkeypatch,tmp_p
     monkeypatch.setattr(http,'create_chia_provider',lambda _:primary)
     session={}
     writes=[]
-    flag={'drop':True,'callback':True,'funded':False}
+    flag={'drop':True,'callback':True,'funded':False,'payouts':True}
     def answer(r):
         assert r.url.host=='api.stripe.com'
         path=r.url.path
         if path=='/v1/account':
-            return httpx.Response(200,json={'object':'account','id':o.account_id,'charges_enabled':True})
+            return httpx.Response(200,json={'object':'account','id':o.account_id,'charges_enabled':True,
+                                            'payouts_enabled':flag['payouts']})
         if path=='/v1/webhook_endpoints/we_Synthetic':
             return httpx.Response(200,json={'id':'we_Synthetic','object':'webhook_endpoint','url':hosted.CALLBACK,'livemode':True,
                                             'status':'enabled' if flag['callback'] else 'disabled','enabled_events':sorted(ALERTS|{PAID})})
@@ -101,6 +102,10 @@ async def rehearse(settings,intake,primary,o,tip,evidence,auth,monkeypatch,tmp_p
             flag.update(funded=True,callback=False)
             assert (await go()).json()['paymentAvailable'] is False
             flag['callback']=True
+            flag['payouts']=False
+            assert (await go()).json()['paymentAvailable'] is False
+            assert not writes and checkout_readback().session_id is None
+            flag['payouts']=True
             stage.return_value=('PENDING',None)
             assert (await go()).status_code==409
             stage.return_value=('CONFIRMED',120)
@@ -111,7 +116,12 @@ async def rehearse(settings,intake,primary,o,tip,evidence,auth,monkeypatch,tmp_p
             assert not writes and checkout_readback().session_id is None
             assert (await go()).status_code==503
             assert len(writes)==1 and checkout_readback().session_id is None
-            flag['drop']=False
+            flag.update(payouts=False,drop=False)
+            accepted=dict(session)
+            session.clear()
+            assert (await go()).status_code==503
+            assert len(writes)==1 and checkout_readback().session_id is None
+            session.update(accepted)
             re=await go()
             assert re.status_code==200,re.text
             opened=re.json()

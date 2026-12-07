@@ -36,8 +36,12 @@ class CheckoutProvider(VaultCardProvider):
                 or re.fullmatch(r'/v1/checkout/sessions/cs_live_[A-Za-z0-9]+',path))):
             raise ValueError('Unsupported hosted checkout operation')
         return await super()._api(method,path,key=key,params=params,data=data)
-    async def available(self):
-        if (await self.account()).get('charges_enabled') is not True: return False
+    async def available(self, *, require_payouts):
+        account = await self.account()
+        if account.get('charges_enabled') is not True:
+            return False
+        if require_payouts and account.get('payouts_enabled') is not True:
+            return False
         endpoint=await self._resource('webhook_endpoints',self.settings.mainnet_card_stripe_destination_id,'we_[A-Za-z0-9]+')
         ev=endpoint.get('enabled_events')
         return (endpoint.get('object')=='webhook_endpoint' and endpoint.get('status')=='enabled'
@@ -160,10 +164,11 @@ async def hosted_request(request,s,vault,collection):
             if deadline<=now:return present('EXPIRED',True)
             if not dispatch and now>=card_intake_deadline(o.expires_at):return present('EXPIRED',True)
             provider=live_provider(s)
-            if (not receiver_ready(s,CardInbox(s.payment_purchase_db_path),int(time.time()))
-                    or not await provider.available() or not await probe(o,deadline)):
-                return present('AWAITING_RESERVATION',True)
             checked=int(time.time())
+            if (not receiver_ready(s,CardInbox(s.payment_purchase_db_path),int(time.time()))
+                    or not await provider.available(require_payouts=dispatch is None and not o.session_id)
+                    or not await probe(o,deadline)):
+                return present('AWAITING_RESERVATION',True)
             async def current_owner():
                 latest=await state.mainnet_receipt_custody.current(bytes32.from_hexstr(vault))
                 if latest.coin!=tip.coin or match_owner(first,vault,latest,s.deployment_generation_id)!=(auth,key,dest):
@@ -172,7 +177,10 @@ async def hosted_request(request,s,vault,collection):
                 if retained()!=row: raise HTTPException(409,'The original reservation changed.')
             async def before_send():
                 # A search for a previously dispatched Session can cross the worker freshness window.
-                if (int(time.time())-checked>=15 and (not await probe(o,deadline) or
+                stale=int(time.time())-checked>=15
+                if (dispatch is not None or stale) and not await provider.available(require_payouts=True):
+                    raise HTTPException(503,'Card checkout is temporarily unavailable.')
+                if (stale and (not await probe(o,deadline) or
                         await native.stage(evidence,admission.provider)!=('CONFIRMED',row.inventory_confirmation_height))):
                     raise HTTPException(503,'Delivery coverage needs a new check.')
                 await current_owner()
