@@ -50,6 +50,7 @@ founder_recovery_router = APIRouter(prefix="/admin/launch/recovery", tags=["foun
 
 AUTHORITY_EVM_CHAIN_ID = 84_532
 DRILL_TTL_SECONDS = 15 * 60
+FOUNDER_DRILL_TTL_SECONDS = 60 * 60
 RECOVERY_BLS_PATH = "m/12381/8444/2/0-unhardened"
 RECOVERY_EVM_PATH = "m/44'/60'/0'/0/0"
 HEX32_LENGTH = 64
@@ -461,7 +462,7 @@ async def prepare_recovery_drill(
 
 def _prepare_recovery_drill(
     body: RecoveryDrillPrepareRequest, store: GenesisStore, actor: SecurityActor,
-    *, selected_chain: int | None = None,
+    *, selected_chain: int | None = None, ttl_seconds: int = DRILL_TTL_SECONDS,
 ) -> RecoveryDrillChallenge:
     try:
         guardian = normalize_evm_address(
@@ -494,7 +495,7 @@ def _prepare_recovery_drill(
                 ),
             )
         revision = int(existing["revision"]) + 1 if existing else 1
-        expires_at = int(time.time()) + DRILL_TTL_SECONDS
+        expires_at = int(time.time()) + ttl_seconds
         nonce = "0x" + secrets.token_hex(32)
         challenge_id = "0x" + secrets.token_hex(32)
         payload = _drill_payload(
@@ -695,7 +696,8 @@ def prepare_founder_drill(body: FounderDrillPrepare, response: Response, store: 
             raise ValueError()
     except ValueError as exc:
         raise HTTPException(422, detail="Use a valid Chia key from your recovery kit.") from exc
-    return _prepare_recovery_drill(body, store, actor, selected_chain=8453)
+    return _prepare_recovery_drill(body, store, actor, selected_chain=8453,
+                                   ttl_seconds=FOUNDER_DRILL_TTL_SECONDS)
 
 
 @founder_recovery_router.post("/complete")

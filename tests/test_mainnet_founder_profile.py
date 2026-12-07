@@ -117,7 +117,7 @@ def exercise():
         store = get_genesis_store(get_settings())
         assert c.get(base + "/recovery/status").json() == {"complete": False, "completedFounders": 0}
 
-        def recover(founder_index, daily_wallet, domain_version):
+        def recover(founder_index, daily_wallet, domain_version, sign_login):
             guardian = Account.create()
             recovery = AugSchemeMPL.key_gen(bytes([100+founder_index])*32)
             body = {"evmGuardian": guardian.address, "recoveryBlsPubkey":"0x"+bytes(recovery.get_g1()).hex()}
@@ -125,6 +125,8 @@ def exercise():
             assert challenge.status_code == 200, challenge.text
             assert "no-store" in challenge.headers["cache-control"]
             challenge = challenge.json()
+            import time
+            assert 3590 <= challenge["expiresAt"] - time.time() <= 3600
             typed = challenge["evmTypedData"]
             assert typed["domain"]["chainId"] == 8453 and typed["domain"]["version"] == domain_version
             assert typed["message"]["dailyWallet"] == daily_wallet.lower()
@@ -137,13 +139,18 @@ def exercise():
             assert post("/recovery/complete", {**proof,"evmSignature":"0x"+wrong.sign_message(
                 encode_typed_data(full_message=typed)).signature.hex()}).status_code == 409
             assert c.get(base + "/recovery/status").json()["complete"] is False
+            c.cookies.clear()
+            assert post("/recovery/complete", proof).status_code == 401
+            login = post("/auth/challenge", {"wallet":daily_wallet}).json()
+            assert post("/auth/login", {"wallet":daily_wallet, "nonce":login["nonce"],
+                                        "signature":sign_login(login)}).json()["authenticated"]
             response = post("/recovery/complete", proof)
             assert response.status_code == 200, response.text
             assert response.json() == {"complete": True, "completedFounders": founder_index}
             assert post("/recovery/complete", proof).status_code == 409
             assert post("/recovery/drill", body).status_code == 409
 
-        recover(1, owner.address, "2")
+        recover(1, owner.address, "2", lambda login: sign(login["typedData"]))
         native_key = AugSchemeMPL.key_gen(bytes([33])*32)
         native_address = "chia_bls:0x"+bytes(native_key.get_g1()).hex()
         native_request = {"token":invitation["invitationFragment"].split("=",1)[1],"wallet":native_address}
@@ -157,7 +164,7 @@ def exercise():
         assert post("/auth/login",{"wallet":native_address,"nonce":native_challenge["nonce"],
             "signature":native_sign(native_challenge["message"])}).json()["authenticated"]
         assert c.get(base + "/recovery/status").json() == {"complete": False, "completedFounders": 1}
-        recover(2, native_address, "3")
+        recover(2, native_address, "3", lambda login: native_sign(login["message"]))
         assert c.get(base + "/recipient-review").json()["proposedReceivingVault"] is None
         assert c.post(prefix + "/admin/security/recovery-kit/drill", json={}).status_code == 404
         assert get_genesis_store(get_settings()).active()["state"] == "roster_open"
