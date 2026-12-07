@@ -241,3 +241,63 @@ async def test_review_with_public_key_and_the_same_wallets_prepared_to_receive(c
     read.get_blockchain_state_primary=no_sync
     with pytest.raises(ValueError,match='synced'):
         await review_mainnet_genesis(**args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('core', [('mainnet', (2,))], indirect=True)
+async def test_supplemental_fee_preserves_genesis_outputs_and_requires_both_spends(core, tmp_path):
+    from solslot_api.mainnet_genesis_public_funder import _review_and_unsigned
+
+    core.sim.pass_time(uint64(1000))
+    await core.sim.farm_block(core.faucet.address_puzzle_hash)
+    candidates = await core.client.get_coin_records_by_puzzle_hash(core.faucet.address_puzzle_hash)
+    coin = next(record.coin for record in candidates if not record.spent and record.coin.amount > 100_000_000)
+    fee_id = '0x' + coin.name().hex()
+    raw = launch_artifact(core).model_dump(mode='json', by_alias=True)
+    raw['dailyPublicKeys'][1] = '0x' + bytes(core.native_keys[2].get_g1()).hex()
+    artifact = MainnetGenerationLaunchArtifact.model_validate(dict(raw, network='mainnet',
+        defaultVotingSeconds=259200, primaryPaymentProfile=PROFILE, reserveSettlementAsset=CHIA_CAT))
+    async def status():
+        return {'blockchain_state': {'sync': {'synced': True, 'sync_mode': False}}}
+    provider = SimpleNamespace(get_blockchain_state_primary=status,
+        get_network_info_primary=core.provider.get_network_info_primary,
+        get_coin_record_by_name_primary=core.provider.get_coin_record_by_name_primary,
+        get_puzzle_and_solution_primary=core.provider.get_puzzle_and_solution_primary)
+    args = dict(preparation=core.prep, artifact=artifact, selected_generation=core.prep.generation_id,
+        selected_preparation_hash=core.prep.manifest_hash, selected_artifact_hash=artifact.artifact_hash,
+        founder_enrollment=enrolled_founders(tmp_path, core), funding_puzzle_reveal=bytes(core.faucet.key.puzzle),
+        selected_funding_puzzle_hash='0x'+core.faucet.address_puzzle_hash.hex(), provider=provider,
+        issued_at=int(core.sim.timestamp)-1)
+    initial, _ = await _review_and_unsigned(**args)
+    fee = 75_000_000
+    with pytest.raises(ValueError, match='Insufficient'):
+        await _review_and_unsigned(**args, network_fee_mojos=fee)
+    chosen, bundle_bytes = await _review_and_unsigned(**args, network_fee_mojos=fee, fee_funding_coin_id=fee_id)
+    assert chosen['sgtOutputs'] == initial['sgtOutputs']
+    assert set(chosen['fundingInputs']) == set(initial['fundingInputs']) | {fee_id}
+    assert chosen['fundingChangeMojos'] == initial['fundingChangeMojos'] + coin.amount - fee
+    unsigned = SpendBundle.from_bytes(bundle_bytes)
+
+    def select_bundle(with_base, with_fee):
+        spends = []
+        signatures = []
+        for spend in unsigned.coin_spends:
+            sponsor = spend.coin == coin
+            if not (with_fee if sponsor else with_base):
+                continue
+            spends.append(spend)
+            if spend.coin.puzzle_hash == core.faucet.address_puzzle_hash:
+                conditions = Program.from_bytes(bytes(spend.solution)).rest().first().rest()
+                signatures.append(G2Element.from_bytes(core.faucet.sign_delegated_spend(
+                    spend.coin, conditions, purpose='genesis')))
+        return SpendBundle(spends, AugSchemeMPL.aggregate(signatures))
+
+    for parts in ((True, False), (False, True)):
+        assert (await core.client.push_tx(select_bundle(*parts)))[0] != MempoolInclusionStatus.SUCCESS
+    signed = select_bundle(True, True)
+    assert inspect_funding_wallet_reply(review=chosen, selected_review_digest=commitment(chosen),
+        bundle_bytes=bytes(signed), mainnet_height=9_000_000, now=args['issued_at']+1)['consensusCost'] > 0
+    assert await core.client.push_tx(signed) == (MempoolInclusionStatus.SUCCESS, None)
+    await core.sim.farm_block()
+    receipt = await verify_mainnet_genesis_receipt(review=chosen, selected_review_digest=commitment(chosen), provider=provider)
+    assert receipt['fundingCoinsSpent'] == 9 and receipt['sgtOutputs'] == initial['sgtOutputs']

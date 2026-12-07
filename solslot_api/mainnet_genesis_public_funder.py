@@ -28,7 +28,8 @@ async def review_mainnet_genesis(**selection):
 async def _review_and_unsigned(*, preparation, artifact, selected_generation,
                                  selected_preparation_hash, selected_artifact_hash,
                                  funding_puzzle_reveal, selected_funding_puzzle_hash, provider, issued_at,
-                                 acknowledgements=None, network_fee_mojos=0, founder_enrollment=None):
+                                 acknowledgements=None, network_fee_mojos=0, founder_enrollment=None,
+                                 fee_funding_coin_id=None):
     if type(preparation) is not MainnetGenerationPreparation or type(artifact) is not MainnetGenerationLaunchArtifact:
         raise ValueError('mainnet preparation and launch artifact are required')
     prep = MainnetGenerationPreparation.model_validate_json(preparation.model_dump_json(by_alias=True))
@@ -55,9 +56,12 @@ async def _review_and_unsigned(*, preparation, artifact, selected_generation,
         raise ValueError('funding puzzle differs from the selected wallet')
     if (acknowledgements is None) == (founder_enrollment is None):
         raise ValueError('Select one source of receiving vault evidence')
+    if fee_funding_coin_id is not None:
+        checked_digest(fee_funding_coin_id)
     await check_primary_network(provider, 'mainnet')
     built, _, inputs = await assemble_with_public_funding_puzzle(prep, art, acknowledgements, provider, puzzle,
-        funder, issued_at, network_fee_mojos=network_fee_mojos, founder_enrollment=founder_enrollment)
+        funder, issued_at, network_fee_mojos=network_fee_mojos, founder_enrollment=founder_enrollment,
+        fee_funding_coin_id=fee_funding_coin_id)
     await check_primary_network(provider, 'mainnet')
     if built.operation.aggregated_signature != G2Element() or not built.complete_assembly:
         raise ValueError('expected a complete unsigned mainnet assembly')
@@ -66,7 +70,7 @@ async def _review_and_unsigned(*, preparation, artifact, selected_generation,
     input_ids = {coin.name() for coin in inputs.values()}
     change = [coin for coin in bundle.additions() if coin.parent_coin_info in input_ids and coin.puzzle_hash == funder]
     outputs = [state.coin for state in built.operation.successors] + list(built.operation.auxiliary_outputs) + change
-    return {'purpose':'UNSIGNED_MAINNET_GENESIS_PREVIEW', 'canBroadcast':False,
+    review = {'purpose':'UNSIGNED_MAINNET_GENESIS_PREVIEW', 'canBroadcast':False,
             'fundingPuzzleHash':'0x'+funder.hex(), 'assemblyHash':'0x'+built.operation.commitment.hex(),
             'generationId':result['generationId'], 'preparationManifest':result['preparationManifest'],
             'artifactHash':result['artifactHash'], 'network':result['network'], 'sgtOutputs':result['sgtOutputs'],
@@ -75,7 +79,10 @@ async def _review_and_unsigned(*, preparation, artifact, selected_generation,
             'expectedOutputs':sorted('0x'+coin.name().hex() for coin in outputs),
             'networkFeeMojos':network_fee_mojos,'fundingChangeMojos':sum(c.amount for c in change),
             'supply':result['supply'], 'sgtTailHash':result['sgtTailHash'],
-            'defaultVotingSeconds':result['defaultVotingSeconds'], 'reserveSettlementAsset':art.reserve_settlement_asset}, bytes(bundle)
+            'defaultVotingSeconds':result['defaultVotingSeconds'], 'reserveSettlementAsset':art.reserve_settlement_asset}
+    if fee_funding_coin_id is not None:
+        review['networkFeeFundingCoin'] = fee_funding_coin_id
+    return review, bytes(bundle)
 
 
 async def verify_mainnet_genesis_receipt(*, review, selected_review_digest, provider):
@@ -90,7 +97,10 @@ async def verify_mainnet_genesis_receipt(*, review, selected_review_digest, prov
         raise ValueError('Expected the independently selected mainnet genesis review')
     inputs, outputs = doc['fundingInputs'], doc['expectedOutputs']
     sgt = doc['sgtOutputs']
-    if (len(inputs) != 8 or not 4 <= len(outputs) <= 128 or len(sgt) != 4
+    fee_input = doc.get('networkFeeFundingCoin')
+    if (len(inputs) != (9 if fee_input is not None else 8)
+            or (fee_input is not None and (fee_input not in inputs or doc['networkFeeMojos'] <= 0))
+            or not 4 <= len(outputs) <= 128 or len(sgt) != 4
             or sorted(c['amount'] for c in sgt) != [10000, 10000, 10000, 970000]
             or len({c['coinId'] for c in sgt}) != 4
             or not {c['coinId'] for c in sgt}.issubset(outputs)

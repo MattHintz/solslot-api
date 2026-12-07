@@ -352,12 +352,20 @@ def _templates(graph: _CoreGraph, funding_coins: dict[str, Coin], consent_issued
             or not 0 < consent_issued_at < 2**63-86400):
         raise ValueError('final launch consent requires an exact 24-hour interval')
     names=(*CORE_FUNDING_NAMES,'pool') if graph.complete else CORE_FUNDING_NAMES
+    if 'network-fee' in funding_coins:
+        if not network_fee_mojos or not graph.complete or graph.preparation.network != 'mainnet':
+            raise ValueError('Supplemental funding is only for a reviewed mainnet network fee')
+        names = (*names, 'network-fee')
     if set(funding_coins) != set(names):
         raise ValueError('genesis requires every distinct reserved funding parent')
     prep, anchor, authority, issue = graph.preparation, graph.anchor, graph.authority, graph.issuance
     if len({c.name() for c in funding_coins.values()}) != len(names):
         raise ValueError('core funding parents cannot be reused')
     for name, coin in funding_coins.items():
+        if name == 'network-fee':
+            if coin.puzzle_hash != funding_coins['pool'].puzzle_hash or coin.amount < network_fee_mojos:
+                raise ValueError('The fee coin must cover the fee and belong to the launch wallet')
+            continue
         expected = prep.sgt_funding_coin_id if name == 'sgt' else prep.coordinates[name].funding_coin_id
         minimum = TOTAL_SGT if name == 'sgt' else ADMIN_AUTHORITY_FUNDING_AMOUNT if name == 'authority' else 2 if name=='pool' else 1
         if '0x'+coin.name().hex() != expected or coin.amount < minimum:
@@ -369,7 +377,10 @@ def _templates(graph: _CoreGraph, funding_coins: dict[str, Coin], consent_issued
     requests, launches = [], []
     for name in names:
         parent = funding_coins[name]
-        if name == 'sgt':
+        if name == 'network-fee':
+            conditions = [Program.to([52, network_fee_mojos])]
+            required_amount = network_fee_mojos
+        elif name == 'sgt':
             conditions = [Program.to([51, issue.eve_coin.puzzle_hash, TOTAL_SGT])]
             required_amount = TOTAL_SGT
         else:
@@ -385,7 +396,7 @@ def _templates(graph: _CoreGraph, funding_coins: dict[str, Coin], consent_issued
                 seed=sols_seed(anchor.economic_components[2],parent)
                 conditions.append(Program.to([51,seed.eve.puzzle_hash,1]));required_amount+=1
         change = int(parent.amount)-required_amount
-        if name == 'pool' and network_fee_mojos:
+        if name == 'pool' and network_fee_mojos and 'network-fee' not in funding_coins:
             # The existing wallet-owned funding parent pays. Reserve assets and SGT never pay this fee.
             if network_fee_mojos > change:
                 raise ValueError('Insufficient funding-wallet change for the selected network fee')
