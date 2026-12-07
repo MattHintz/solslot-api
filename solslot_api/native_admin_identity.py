@@ -42,7 +42,7 @@ def checked_digest(value):
 
 def message(purpose, *, wallet, generation, slot, commitment, fields):
     native_key(wallet)
-    if purpose not in ("enroll","founder-sign-in","admin-sign-in","receive-founding-sgt"):
+    if purpose not in ("enroll","founder-sign-in","admin-sign-in","receive-founding-sgt","authorize-mainnet-genesis"):
         raise ValueError("Unknown founder message purpose")
     if type(slot) is not int or slot not in (1,2,3):
         raise ValueError("Invalid founder slot")

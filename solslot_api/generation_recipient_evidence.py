@@ -54,6 +54,13 @@ async def verify_recipient_custody(preparation: GenerationPreparation, signature
     return await _verify_custody(preparation,(1,2,3),trusted_preparation_hash=trusted_preparation_hash,provider=provider)
 
 
+async def verify_enrolled_founder_custody(preparation, *, settings, enrollment, provider) -> RecipientEvidence:
+    from .mainnet_founder_allocation_review import verify_fixed_founder_allocation
+
+    pinned = verify_fixed_founder_allocation(settings, enrollment, preparation)
+    return await _verify_custody(pinned, (1, 2, 3), trusted_preparation_hash=pinned.manifest_hash, provider=provider)
+
+
 async def verify_single_recipient(preparation: GenerationPreparation, slot: int,
                                    *, trusted_preparation_hash: str, provider) -> ConfirmedRecipient:
     if type(slot) is not int or slot not in (1,2,3):

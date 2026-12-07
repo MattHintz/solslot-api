@@ -344,7 +344,10 @@ def _graph(preparation, artifact, evidence, *, trusted_preparation_hash, trusted
     return _CoreGraph(prep, art, authority, anchor, issuance, core_hash, complete)
 
 
-def _templates(graph: _CoreGraph, funding_coins: dict[str, Coin], consent_issued_at=None):
+def _templates(graph: _CoreGraph, funding_coins: dict[str, Coin], consent_issued_at=None, network_fee_mojos=0):
+    if (type(network_fee_mojos) is not int or not 0 <= network_fee_mojos < 2**64
+            or network_fee_mojos and (not graph.complete or graph.preparation.network != 'mainnet' or consent_issued_at is None)):
+        raise ValueError('An explicit fee requires a complete timed mainnet review')
     if consent_issued_at is not None and (not graph.complete or type(consent_issued_at) is not int
             or not 0 < consent_issued_at < 2**63-86400):
         raise ValueError('final launch consent requires an exact 24-hour interval')
@@ -382,6 +385,12 @@ def _templates(graph: _CoreGraph, funding_coins: dict[str, Coin], consent_issued
                 seed=sols_seed(anchor.economic_components[2],parent)
                 conditions.append(Program.to([51,seed.eve.puzzle_hash,1]));required_amount+=1
         change = int(parent.amount)-required_amount
+        if name == 'pool' and network_fee_mojos:
+            # The existing wallet-owned funding parent pays. Reserve assets and SGT never pay this fee.
+            if network_fee_mojos > change:
+                raise ValueError('Insufficient funding-wallet change for the selected network fee')
+            conditions.append(Program.to([52, network_fee_mojos]))  # RESERVE_FEE
+            change -= network_fee_mojos
         if change:
             conditions.append(Program.to([51, parent.puzzle_hash, change]))
         # All core parents authorize the same plan and require every other
@@ -414,26 +423,26 @@ def assemble_genesis_core(preparation: GenerationPreparation, artifact: Generati
 
 def genesis_launch_funding_requests(preparation: GenerationPreparation, artifact: GenerationLaunchArtifact,
         evidence: RecipientEvidence,funding_coins:dict[str,Coin],*,trusted_preparation_hash:str,trusted_artifact_hash:str,
-        consent_issued_at=None):
+        consent_issued_at=None,network_fee_mojos=0):
     graph=_graph(preparation,artifact,evidence,trusted_preparation_hash=trusted_preparation_hash,
         trusted_artifact_hash=trusted_artifact_hash,complete=True)
-    return _templates(graph,dict(funding_coins),consent_issued_at)[0]
+    return _templates(graph,dict(funding_coins),consent_issued_at,network_fee_mojos)[0]
 
 
 def assemble_genesis_launch(preparation: GenerationPreparation, artifact: GenerationLaunchArtifact,
         evidence: RecipientEvidence,funding_spends:dict[str,CoinSpend],*,trusted_preparation_hash:str,
-        trusted_artifact_hash:str,aggregated_signature:G2Element=G2Element(),consent_issued_at=None)->GenerationCoreAssembly:
+        trusted_artifact_hash:str,aggregated_signature:G2Element=G2Element(),consent_issued_at=None,network_fee_mojos=0)->GenerationCoreAssembly:
     return _assemble(preparation,artifact,evidence,funding_spends,trusted_preparation_hash=trusted_preparation_hash,
         trusted_artifact_hash=trusted_artifact_hash,aggregated_signature=aggregated_signature,complete=True,
-        consent_issued_at=consent_issued_at)
+        consent_issued_at=consent_issued_at,network_fee_mojos=network_fee_mojos)
 
 
 def _assemble(preparation,artifact,evidence,funding_spends,*,trusted_preparation_hash,
-        trusted_artifact_hash,aggregated_signature,complete,consent_issued_at=None):
+        trusted_artifact_hash,aggregated_signature,complete,consent_issued_at=None,network_fee_mojos=0):
     graph = _graph(preparation, artifact, evidence, trusted_preparation_hash=trusted_preparation_hash,
                    trusted_artifact_hash=trusted_artifact_hash,complete=complete)
     spends = dict(funding_spends)
-    requests, launches = _templates(graph, {k: v.coin for k, v in spends.items()},consent_issued_at)
+    requests, launches = _templates(graph, {k: v.coin for k, v in spends.items()},consent_issued_at,network_fee_mojos)
     for request in requests:
         spend = spends[request.name]
         puzzle = Program.from_bytes(bytes(spend.puzzle_reveal))
@@ -480,7 +489,7 @@ def _assemble(preparation,artifact,evidence,funding_spends,*,trusted_preparation
     operation = NativeOperation(graph.anchor.issuance.generation, 'INITIALIZE_GENERATION' if complete else 'INITIALIZE_GENERATION_CORE',
         tuple(native_spends), tuple(tips), tuple(auxiliary)+graph.issuance.coins, aggregated_signature)
     bundle = operation.bundle()
-    if sum(c.amount for c in bundle.removals()) != sum(c.amount for c in bundle.additions()):
+    if sum(c.amount for c in bundle.removals()) - sum(c.amount for c in bundle.additions()) != network_fee_mojos:
         raise ValueError('genesis core cannot hide an implicit fee or create value')
     return GenerationCoreAssembly(operation, graph.anchor, graph.authority, graph.issuance,
         graph.commitment, graph.preparation.manifest_hash, graph.artifact.artifact_hash,complete,consent_issued_at)

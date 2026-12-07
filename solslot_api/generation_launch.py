@@ -22,7 +22,7 @@ from eth_account.messages import encode_typed_data
 from pydantic import Field, model_validator
 from .generation_preparation import PreparationModel, GenerationPreparation, SOURCE_KEYS, commitment
 from .generation_genesis_core import GenerationLaunchArtifact, CORE_FUNDING_NAMES, genesis_launch_funding_requests, assemble_genesis_launch
-from .generation_recipient_evidence import verify_recipient_custody
+from .generation_recipient_evidence import verify_enrolled_founder_custody, verify_recipient_custody
 from .generation_recipient_execution import _funding_coin
 from .generation_storage import connect_generation_sqlite, generation_path, admit_retained_bytes
 from .generation_operations import canonical
@@ -257,18 +257,34 @@ def request_document(store,review):
 
 async def assemble_current(store,provider,faucet,issued_at):
     """Unsigned, exact assembly from primary inputs and acknowledged vaults."""
-    p=store.preparation
+    return await assemble_with_public_funding_puzzle(
+        store.preparation, store.artifact, store.preparation_store.signatures(),
+        provider, faucet.key.puzzle, faucet.address_puzzle_hash, issued_at)
+
+
+async def assemble_with_public_funding_puzzle(p, artifact, signatures, provider, funding_puzzle,
+                                             approved_puzzle_hash, issued_at, *, network_fee_mojos=0,
+                                             founder_enrollment=None):
+    """Read reserved coins and build their unsigned conditions using only a public puzzle."""
+    if funding_puzzle.get_tree_hash() != approved_puzzle_hash:
+        raise ValueError('funding puzzle differs from the approved wallet')
     async with asyncio.timeout(30):
-        evidence=await verify_recipient_custody(p,store.preparation_store.signatures(),
-            trusted_preparation_hash=p.manifest_hash,provider=provider)
+        if founder_enrollment is None:
+            evidence = await verify_recipient_custody(p, signatures,
+                trusted_preparation_hash=p.manifest_hash, provider=provider)
+        else:
+            if signatures is not None:
+                raise ValueError('Select only one source of receiving vault evidence')
+            settings, enrollment = founder_enrollment
+            evidence = await verify_enrolled_founder_custody(p, settings=settings, enrollment=enrollment, provider=provider)
         ids={name:p.sgt_funding_coin_id if name=='sgt' else p.coordinates[name].funding_coin_id for name in NAMES}
         before=await asyncio.gather(*(provider.get_coin_record_by_name_primary(ids[n]) for n in NAMES))
         coins={n:_funding_coin(row,ids[n]) for n,row in zip(NAMES,before,strict=True)}
-        if any(c.puzzle_hash!=faucet.address_puzzle_hash for c in coins.values()):raise ValueError('reserved launch input is not owned by the approved funder')
-        arguments=dict(preparation=p,artifact=store.artifact,evidence=evidence,trusted_preparation_hash=p.manifest_hash,
-            trusted_artifact_hash=store.artifact.artifact_hash,consent_issued_at=issued_at)
+        if any(c.puzzle_hash!=approved_puzzle_hash for c in coins.values()):raise ValueError('reserved launch input is not owned by the approved funder')
+        arguments=dict(preparation=p,artifact=artifact,evidence=evidence,trusted_preparation_hash=p.manifest_hash,
+            trusted_artifact_hash=artifact.artifact_hash,consent_issued_at=issued_at,network_fee_mojos=network_fee_mojos)
         requests=genesis_launch_funding_requests(**arguments,funding_coins=coins)
-        spends={r.name:make_spend(r.coin,faucet.key.puzzle,Program.to([0,Program.to((1,r.conditions)),0])) for r in requests}
+        spends={r.name:make_spend(r.coin,funding_puzzle,Program.to([0,Program.to((1,r.conditions)),0])) for r in requests}
         built=assemble_genesis_launch(**arguments,funding_spends=spends)
         after=await asyncio.gather(*(provider.get_coin_record_by_name_primary(ids[n]) for n in NAMES))
         if before!=after:raise ValueError('launch inputs changed during source review')
