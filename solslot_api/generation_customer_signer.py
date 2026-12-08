@@ -56,10 +56,11 @@ class ReviewedCustomerSigner:
 class CustomerFeeFaucet:
     """Only fingerprinted fee parents, one bounded fee and unchanged change.
 
-    No creation parent or returned fee change becomes a new spending budget.
+    Exact confirmed same-puzzle change may continue the existing public budget.
     The submitter is private to registration and retains every funded bundle.
     """
-    def __init__(self, faucet, policy, clock, store, journal):
+    def __init__(self, faucet, policy, clock, store, journal, public_funding=None):
+        self.public_funding=public_funding
         self._faucet, self._policy, self._clock = faucet, policy, clock
         self._store,self._journal=store,journal
         self.network = faucet.network
@@ -73,17 +74,21 @@ class CustomerFeeFaucet:
     def select_coin(self, records, **kwargs):
         self._policy.validate(self._policy.generation_id, int(self._clock()))
         from chia_rs import Coin
+        heads=self.public_funding.heads('fee') if self.public_funding else None
         selected = []
         for record in records:
             coin = Coin.from_json_dict(record.get('coin') or record)
-            if '0x'+coin.name().hex() in self._policy.allowed_fee_ids:
+            identity='0x'+coin.name().hex()
+            if ((heads is not None and heads.get(identity)==int(coin.amount)) or
+                    (heads is None and identity in self._policy.allowed_fee_ids)):
                 selected.append(record)
         return self._faucet.select_coin(selected, **kwargs)
 
     def sign_delegated_spend(self, coin, conditions, *, purpose=None):
         self._policy.validate(self._policy.generation_id, int(self._clock()))
         if (purpose is not None or self.network != self._policy.network
-                or '0x'+coin.name().hex() not in self._policy.allowed_fee_ids
+                or (self.public_funding.heads('fee').get('0x'+coin.name().hex()) != int(coin.amount)
+                    if self.public_funding else '0x'+coin.name().hex() not in self._policy.allowed_fee_ids)
                 or coin.puzzle_hash != self.address_puzzle_hash
                 or coin.amount > self._policy.maximum_fee_parent_mojos):
             raise ValueError('customer fee signer rejects an unreviewed parent')
