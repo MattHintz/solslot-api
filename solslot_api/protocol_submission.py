@@ -618,7 +618,7 @@ class ProtocolBundleSubmitter:
             raise ProtocolSubmissionError(str(exc)) from exc
         if selected is None:
             raise ProtocolSubmissionError(
-                "protocol fee till has no eligible confirmed, unreserved coin"
+                "protocol fee till has no eligible confirmed, unreserved coin", code="NO_ELIGIBLE_FEE_COIN"
             )
         return selected
 

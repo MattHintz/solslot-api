@@ -10,6 +10,9 @@ from .generation_customer_runtime import GenerationCustomerRuntime,normalized_ow
 from .generation_customer_store import CustomerRegistrationConflict
 from .generation_storage import GenerationRetentionFull
 from .protocol_submission import ProtocolSubmissionError
+from .public_registration_funding import PublicRegistrationError, decode_preview, encode_preview
+from .credential_auth import _vault_session_secret
+from .generation_customer_store import read_consent
 
 router=APIRouter(prefix='/customer/registration',tags=['current-customer-registration'])
 Hash=Annotated[str,Field(pattern=r'^0x[0-9a-f]{64}$')]
@@ -47,7 +50,12 @@ def _browser_hash(request,settings,*,new=False):
         token=secrets.token_hex(32)
     digest=hashlib.sha256((str(settings.deployment_generation_id)+':'+token).encode()).hexdigest()
     return token,digest
+def _preview(request,settings,browser):
+    return decode_preview(request.cookies.get(_cookie_name(settings)+'_preview'),browser,_vault_session_secret(settings))
+
 def _failure(exc):
+    if isinstance(exc,PublicRegistrationError):
+        return HTTPException(exc.status, detail={'code':exc.code,'message':str(exc)})
     if isinstance(exc,GenerationRetentionFull):
         return HTTPException(503,detail={'code':'CUSTOMER_SAVED_STATE_CAPACITY',
             'message':'Saved progress is preserved. New registrations are paused while capacity is reviewed.'})
@@ -85,9 +93,15 @@ async def review(body:ReviewRequest,request:Request,response:Response,
         settings:Annotated[Settings,Depends(get_settings)]):
     _origin(request,settings);token,browser=_browser_hash(request,settings,new=True)
     try:
-        result=await _runtime(request,settings).prepare_review(body.owner,body.auth_type,body.generation_id,browser)
+        runtime=_runtime(request,settings)
+        result=await runtime.prepare_review(body.owner,body.auth_type,body.generation_id,browser,
+                    _preview(request,settings,browser) if runtime.public_funding else None)
     except (ValueError,OSError,TimeoutError,RuntimeError,sqlite3.Error) as exc:raise _failure(exc) from exc
     customer_path = '/protocol-api/mainnet/customer' if settings.network == 'mainnet' else '/protocol-api/next/customer'
+    if runtime.public_funding and result['stage']=='REVIEW_READY':
+        response.set_cookie(_cookie_name(settings)+'_preview',
+            encode_preview(read_consent(result['review']),browser,_vault_session_secret(settings)),max_age=600,
+            path=customer_path+'/registration',secure=True,httponly=True,samesite='strict')
     response.set_cookie(_cookie_name(settings),token,max_age=86400,path=customer_path,
         secure=True,httponly=True,samesite='strict')
     response.headers['Cache-Control']='no-store'
@@ -98,7 +112,9 @@ async def progress(identity:Identity,request:Request,response:Response,
         settings:Annotated[Settings,Depends(get_settings)]):
     _,browser=_browser_hash(request,settings)
     response.headers['Cache-Control']='no-store'
-    try:return _runtime(request,settings).status(identity,browser)
+    try:
+        runtime=_runtime(request,settings)
+        return runtime.status(identity,browser,_preview(request,settings,browser) if runtime.public_funding else None)
     except (ValueError,OSError,sqlite3.Error) as exc:raise _failure(exc) from exc
 
 @router.post('/reviews/{identity}/authorize')
@@ -106,7 +122,10 @@ async def authorize(identity:Identity,body:SignatureRequest,request:Request,resp
         settings:Annotated[Settings,Depends(get_settings)]):
     _origin(request,settings);_,browser=_browser_hash(request,settings)
     response.headers['Cache-Control']='no-store'
-    try:return await _runtime(request,settings).authorize(identity,body.signature,browser,body.generation_id)
+    try:
+        runtime=_runtime(request,settings)
+        return await runtime.authorize(identity,body.signature,browser,body.generation_id,
+            _preview(request,settings,browser) if runtime.public_funding else None)
     except (ValueError,OSError,TimeoutError,RuntimeError,sqlite3.Error) as exc:raise _failure(exc) from exc
 
 @router.post('/reviews/{identity}/submit')
@@ -191,11 +210,11 @@ async def current_session_challenge(launcher:Identity,body:CurrentGeneration,req
     if body.generation_id!=runtime.store.generation_id:
         raise HTTPException(409,detail={'code':'CUSTOMER_GENERATION_CHANGED'})
     try:
-        runtime.current_vault_snapshot(launcher)
+        await runtime.login_snapshot(launcher)
         return issue_owner_challenge(settings,vault_launcher_id=launcher,
             request=OwnerChallengeRequest(action='session_login',payload=vault_session_payload(settings)),
             current_customer_session=True)
-    except (ValueError,OSError,sqlite3.Error) as exc:raise _failure(exc) from exc
+    except (ValueError,OSError,TimeoutError,RuntimeError,sqlite3.Error) as exc:raise _failure(exc) from exc
 
 
 @session_router.post('/{launcher}/connect')
@@ -208,7 +227,7 @@ async def current_session_connect(launcher:Identity,body:SessionSignature,reques
     if body.generation_id!=runtime.store.generation_id:
         raise HTTPException(409,detail={'code':'CUSTOMER_GENERATION_CHANGED'})
     try:
-        snapshot=runtime.current_vault_snapshot(launcher)
+        snapshot=await runtime.login_snapshot(launcher)
         owner=verify_owner_auth(settings,vault_launcher_id=launcher,action='session_login',
             payload=vault_session_payload(settings),owner_auth=body.ownerAuth,current_customer_session=True)
         if snapshot['owner'].lower()!=owner.owner_key.lower() or snapshot['authType']!=owner.auth_type:

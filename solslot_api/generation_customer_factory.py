@@ -35,6 +35,11 @@ def load_customer_policy(path, expected_hash, generation, *, now, allow_expired_
     if network=='mainnet':
         schema='solslot.customer-funding-policy.v2'
         names.add('network')
+        if isinstance(data,dict) and data.get('schema')=='solslot.public-registration-funding.v3':
+            schema=data['schema']
+            names.remove('expiresAt')
+            names.update(('seedAmountsMojos','allocatedMojos'))
+            if not isinstance(data.get('seedAmountsMojos'),dict):raise ValueError('expected exact Mainnet funding seeds')
         if not isinstance(data,dict) or data.get('network')!=network:
             raise ValueError('Mainnet requires its own network-bound customer funding policy')
     if (not isinstance(data,dict) or set(data)!=names or data['schema']!=schema
@@ -45,8 +50,9 @@ def load_customer_policy(path, expected_hash, generation, *, now, allow_expired_
             or re.fullmatch(r'0x[0-9a-f]{64}',data['fundingPuzzleHash']) is None):
         raise ValueError('one exact bounded customer policy is required')
     policy=CustomerCreationPolicy(data['generationId'],frozenset(data['creationParentIds']),
-        data['maximumCreationParentMojos'],data['maximumFeeMojos'],data['issuedAt'],data['expiresAt'],
-        frozenset(data['feeParentIds']),data['maximumFeeParentMojos'],network)
+        data['maximumCreationParentMojos'],data['maximumFeeMojos'],data['issuedAt'],data.get('expiresAt'),
+        frozenset(data['feeParentIds']),data['maximumFeeParentMojos'],network,
+        data.get('allocatedMojos',0),tuple(data.get('seedAmountsMojos',{}).items()))
     validation_time=now
     if allow_expired_read_context and type(policy.issued_at)is int and type(policy.expires_at)is int:
         # Structural validation remains exact. An expired policy may reopen
@@ -82,7 +88,10 @@ def configured_generation_customers(settings,*,index,provider,journal,registry,c
     policy,puzzle=load_customer_policy(settings.generation_customer_policy_path,
         settings.generation_customer_policy_hash,settings.deployment_generation_id,now=int(clock()),
         allow_expired_read_context=True,network=settings.network)
-    if not policy.issued_at<=int(clock())<policy.expires_at:
+    if policy.public and (not getattr(settings,'mainnet_customer_registration_only',False) or
+            getattr(settings,'generation_customer_creation_owner',None)):
+        raise ValueError('public funding requires the isolated Mainnet registration service')
+    if not policy.public and not policy.issued_at<=int(clock())<policy.expires_at:
         from .generation_storage import generation_path
         if not Path(generation_path(settings.generation_customer_db_path,settings.deployment_generation_id)).is_file():
             return None
@@ -101,17 +110,19 @@ def configured_generation_customers(settings,*,index,provider,journal,registry,c
     store=GenerationCustomerStore(settings.generation_customer_db_path,settings.deployment_generation_id,network=policy.network)
     funding=ProtocolFundingStore(settings.generation_customer_fee_db_path,generation_id=policy.generation_id,network=policy.network)
     try:
+        from .public_registration_funding import PublicFunding
+        public = PublicFunding(policy,store) if policy.public else None
         faucet.add_coin_reservation_source(store.held_funding_ids)
         faucet.add_coin_reservation_source(journal.reserved_input_coin_ids)
         sender=ProtocolBundleSubmitter(provider=provider,
-            faucet=CustomerFeeFaucet(faucet,policy,clock,store,journal),funding_store=funding,
+            faucet=CustomerFeeFaucet(faucet,policy,clock,store,journal,public_funding=public),funding_store=funding,
             policy=ProtocolFeePolicy(enabled=True,minimum_mojos=1,
                 maximum_mojos=policy.fee_cap_mojos,
                 maximum_funding_coin_mojos=policy.maximum_fee_parent_mojos,native_admission_enabled=True,
                 native_admission_network=policy.network,
                 cost_fee_tiers_enabled=bool(getattr(settings,'protocol_fee_cost_tiers_enabled',False))))
         return GenerationCustomerRuntime(settings=settings,index=index,provider=provider,store=store,
-            journal=journal,registry=registry,faucet=faucet,policy=policy,submitter=sender,clock=clock)
+            journal=journal,registry=registry,faucet=faucet,policy=policy,submitter=sender,clock=clock,public_funding=public)
     except BaseException:
         funding.close()
         raise

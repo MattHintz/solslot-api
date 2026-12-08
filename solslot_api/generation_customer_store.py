@@ -140,8 +140,9 @@ class GenerationCustomerStore:
             'review': consent.message(), 'identityVerified': False,
             'registrationConfirmed': False, 'transactionId': None}
 
-    def reserve(self, consent: CustomerLaunchConsent, *, now: int, browser_hash: str | None = None):
+    def reserve(self, consent: CustomerLaunchConsent, *, now: int, browser_hash: str | None = None, verified_signature: str | None = None):
         consent.validate()
+        if verified_signature is not None:consent.verified_owner(verified_signature,now)
         if (consent.message()['generationId'] != self.generation_id or consent.bindings.network != self.network
                 or type(now) is not int or not now < consent.expires_at <= now + 300):
             raise ValueError('reservation requires current generation and a five-minute consent window')
@@ -164,9 +165,14 @@ class GenerationCustomerStore:
                     (consent.message()['fundingCoinId'], consent.message()['nonce'])).fetchone():
                 raise CustomerRegistrationConflict('the funding parent or challenge is already held by another registration')
             retained = db.execute('SELECT coalesce(sum(length(document)+coalesce(length(signature),0)),0) FROM customer_registration_consents').fetchone()[0]
-            admit_retained_bytes(db, retained, len(raw), self.MAX_RETAINED_BYTES)
-            db.execute('INSERT INTO customer_registration_consents VALUES (?,?,?,?,?,?,?,NULL,NULL)',
-                (identity, owner, consent.message()['fundingCoinId'], consent.message()['nonce'], raw, 'REVIEW_READY', now))
+            admit_retained_bytes(db, retained, len(raw)+len(verified_signature or ''), self.MAX_RETAINED_BYTES)
+            db.execute('INSERT INTO customer_registration_consents VALUES (?,?,?,?,?,?,?,?,?)',
+                (identity, owner, consent.message()['fundingCoinId'], consent.message()['nonce'], raw,
+                'AUTHORIZED' if verified_signature else 'REVIEW_READY', now,verified_signature,now if verified_signature else None))
+            if verified_signature is not None:
+                # This wallet's explicit create instruction and its exact authorized
+                # bytes must survive a browser disconnect or a process restart together.
+                db.execute('INSERT INTO customer_public_launch_requests VALUES (?)',(identity,))
             if browser_hash is not None:
                 db.execute('INSERT INTO customer_browser_access VALUES (?,?)',(identity,browser_hash))
             row = db.execute('SELECT * FROM customer_registration_consents WHERE registration_id=?', (identity,)).fetchone()
@@ -184,6 +190,10 @@ class GenerationCustomerStore:
         row=db.execute('SELECT browser_hash FROM customer_browser_access WHERE registration_id=?',(identity,)).fetchone()
         if row is None or not hmac.compare_digest(row['browser_hash'],browser_hash):
             raise CustomerRegistrationConflict('this browser cannot access that registration')
+
+    def has_registration(self,identity):
+        with self._db() as db:
+            return db.execute('SELECT 1 FROM customer_registration_consents WHERE registration_id=?',(identity,)).fetchone() is not None
 
     def require_browser(self,identity,browser_hash):
         with self._db() as db:
@@ -240,9 +250,10 @@ class GenerationCustomerStore:
     def registered_vault(self, launcher):
         """Only creation-confirmed records in this generation; never import old registries."""
         with self._db() as db:
-            rows=db.execute('''SELECT c.* FROM customer_registration_consents c
-                JOIN customer_creation_confirmations v USING(registration_id)''').fetchall()
-            for row in rows:
+            row=db.execute('''SELECT c.* FROM customer_registration_consents c
+                JOIN customer_creation_confirmations v USING(registration_id)
+                WHERE json_extract(c.document,'$.vaultLauncherId')=?''',(launcher,)).fetchone()
+            if row is not None:
                 consent=self._checked(row)
                 if consent.message()['vaultLauncherId']==launcher:
                     return row['registration_id'],consent
@@ -328,7 +339,9 @@ class GenerationCustomerStore:
 
     def held_funding_ids(self):
         with self._db() as db:
-            rows = db.execute("SELECT * FROM customer_registration_consents WHERE stage IN ('REVIEW_READY','AUTHORIZED')").fetchall()
+            rows = db.execute("""SELECT c.* FROM customer_registration_consents c
+                LEFT JOIN customer_creation_confirmations v USING(registration_id)
+                WHERE c.stage IN ('REVIEW_READY','AUTHORIZED') AND v.registration_id IS NULL""").fetchall()
             for row in rows:
                 self._checked(row)
             # A saved authorization is never released merely because sign-by
