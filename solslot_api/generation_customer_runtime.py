@@ -81,11 +81,12 @@ class CustomerCreationPolicy:
         return self
 
 class GenerationCustomerRuntime:
-    def __init__(self,*,settings,index,provider,store,journal,registry,faucet=None,policy=None,submitter=None,clock=time.time, public_funding=None):
+    def __init__(self,*,settings,index,provider,store,journal,registry,faucet=None,policy=None,submitter=None,clock=time.time, public_funding=None, genesis_vaults=None):
         self.settings,self.index,self.provider=settings,index,provider
         self.store,self.journal,self.registry=store,journal,registry
         self.faucet,self.policy,self.submitter=faucet,policy,submitter
         self.public_funding = public_funding
+        self.genesis_vaults = genesis_vaults
         self.public_last_attempt = {}
         self.login_observation_guard = asyncio.Lock()
         self.clock=clock;self.guard=asyncio.Lock()
@@ -129,6 +130,21 @@ class GenerationCustomerRuntime:
             raise ValueError('customer funding must match the approved network')
         return current_customer_launch_bindings(self.settings,self.index,now=int(self.clock()))
 
+    def genesis_owner(self, owner, auth_type):
+        return self.genesis_vaults.by_owner.get((auth_type, owner)) if self.genesis_vaults else None
+
+    def genesis_launcher(self, launcher):
+        return self.genesis_vaults.by_launcher.get(launcher) if self.genesis_vaults else None
+
+    async def lookup_owner(self, owner, auth_type):
+        genesis=self.genesis_owner(owner,auth_type)
+        if not genesis:
+            return self.store.confirmed_owner(owner,auth_type)
+        await self.genesis_vaults.observe(self,genesis)
+        return dict(generationId=self.store.generation_id,network=self.settings.network,
+            vaultLauncherId='0x'+genesis.launcher.hex(),authType=auth_type,owner=owner,registrationConfirmed=True,
+            identityStatus='CHECK_AFTER_SIGN_IN',requiresOwnerSignIn=True,origin='GENESIS')
+
     async def prepare_review(self,owner,auth_type,generation,browser_hash,preview=None):
         owner=normalized_owner(owner,auth_type)
         approved_owner = getattr(self.settings, 'generation_customer_creation_owner', None)
@@ -137,7 +153,7 @@ class GenerationCustomerRuntime:
         async with self.guard:
             b=self._writable(generation);now=int(self.clock())
             if not self.public_funding:self.store.expire_unsigned(now=now)
-            if self.store.confirmed_owner(owner,auth_type):raise CustomerRegistrationConflict('reconnect the existing current-generation vault')
+            if self.genesis_owner(owner,auth_type) or self.store.confirmed_owner(owner,auth_type):raise CustomerRegistrationConflict('reconnect the existing current-generation vault')
             existing=(self.registry.get_by_evm(owner) if auth_type=='evm'
                 else self.registry.get_by_bls(bytes.fromhex(owner[2:])))
             if existing is not None:
@@ -219,7 +235,8 @@ class GenerationCustomerRuntime:
                 _,auth=preview.verified_owner(signature,now)
                 registered=(self.registry.get_by_bls(bytes.fromhex(preview.owner[2:])) if auth==AUTH_TYPE_BLS
                             else self.registry.get_by_evm(preview.owner))
-                if registered is not None or self.store.confirmed_owner(preview.owner,preview.auth_type):
+                if (self.genesis_owner(preview.owner,preview.auth_type) or registered is not None or
+                        self.store.confirmed_owner(preview.owner,preview.auth_type)):
                     raise CustomerRegistrationConflict('reconnect the existing vault')
                 try:self.store.reserve(preview,now=now,browser_hash=browser_hash,verified_signature=signature)
                 except CustomerRegistrationConflict:raise superseded()
@@ -322,6 +339,10 @@ class GenerationCustomerRuntime:
 
     async def login_snapshot(self,launcher):
         """On explicit sign-in, refresh a known owner's observation if the background batch is behind."""
+        genesis=self.genesis_launcher(launcher)
+        if genesis:
+            await self.genesis_vaults.observe(self,genesis,register=True)
+            return self.current_vault_snapshot(launcher)
         if not self.public_funding:
             return self.current_vault_snapshot(launcher)
         async with self.login_observation_guard:
@@ -338,6 +359,9 @@ class GenerationCustomerRuntime:
         """Cached native projection only; never constructs or submits a spend."""
         now=int(self.clock())
         bindings=current_customer_launch_bindings(self.settings,self.index,now=now)
+        genesis=self.genesis_launcher(launcher)
+        if genesis:
+            return self.genesis_vaults.snapshot(self,genesis,bindings)
         identity,consent=self.store.registered_vault(launcher)
         verified=self.verified_observations.get(identity)
         checked=verified[0] if verified is not None else None

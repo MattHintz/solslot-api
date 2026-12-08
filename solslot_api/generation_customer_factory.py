@@ -112,6 +112,11 @@ def configured_generation_customers(settings,*,index,provider,journal,registry,c
     try:
         from .public_registration_funding import PublicFunding
         public = PublicFunding(policy,store) if policy.public else None
+        genesis_vaults = None
+        if public:
+            from .genesis_customer_vaults import GenesisCustomerVaults
+            from .generation_preparation import read_generation_preparation
+            genesis_vaults = GenesisCustomerVaults(read_generation_preparation(settings, include_mainnet=True))
         faucet.add_coin_reservation_source(store.held_funding_ids)
         faucet.add_coin_reservation_source(journal.reserved_input_coin_ids)
         sender=ProtocolBundleSubmitter(provider=provider,
@@ -122,7 +127,7 @@ def configured_generation_customers(settings,*,index,provider,journal,registry,c
                 native_admission_network=policy.network,
                 cost_fee_tiers_enabled=bool(getattr(settings,'protocol_fee_cost_tiers_enabled',False))))
         return GenerationCustomerRuntime(settings=settings,index=index,provider=provider,store=store,
-            journal=journal,registry=registry,faucet=faucet,policy=policy,submitter=sender,clock=clock,public_funding=public)
+            journal=journal,registry=registry,faucet=faucet,policy=policy,submitter=sender,clock=clock,public_funding=public,genesis_vaults=genesis_vaults)
     except BaseException:
         funding.close()
         raise

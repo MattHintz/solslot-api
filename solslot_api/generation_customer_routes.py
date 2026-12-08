@@ -84,7 +84,7 @@ async def lookup(request:Request,response:Response,owner:str,authType:Literal['e
     response.headers['Cache-Control']='no-store'
     try:
         runtime=_runtime(request,settings);canonical=normalized_owner(owner,authType)
-        result=runtime.store.confirmed_owner(canonical,authType)
+        result=await runtime.lookup_owner(canonical,authType)
         return {'generationId':runtime.store.generation_id,'network':settings.network,'vault':result}
     except (ValueError,OSError,TimeoutError,RuntimeError,sqlite3.Error) as exc:raise _failure(exc) from exc
 
@@ -192,6 +192,9 @@ async def current_session(launcher:Identity,request:Request,response:Response,
     runtime=_runtime(request,settings)
     owner=verify_vault_session(settings,request,launcher)
     try:
+        genesis=runtime.genesis_launcher(launcher)
+        if genesis:
+            await runtime.genesis_vaults.observe(runtime,genesis)
         snapshot=runtime.current_vault_snapshot(launcher)
         if (snapshot['authType']!=owner.auth_type or
                 snapshot['owner'].lower()!=owner.owner_key.lower()):
@@ -234,7 +237,11 @@ async def current_session_connect(launcher:Identity,body:SessionSignature,reques
             raise ValueError('CURRENT_CUSTOMER_SESSION_OWNER_CHANGED')
         # An explicit reconnect verifies current chain state before issuing a
         # session. Polling does not execute this path or renew authorization.
-        await runtime.observe_current_vault(snapshot['registrationId'])
+        genesis=runtime.genesis_launcher(launcher)
+        if genesis:
+            await runtime.genesis_vaults.observe(runtime,genesis,fresh=True)
+        else:
+            await runtime.observe_current_vault(snapshot['registrationId'])
         token,session=issue_vault_session(settings,owner)
     except (ValueError,OSError,TimeoutError,RuntimeError,sqlite3.Error) as exc:raise _failure(exc) from exc
     response.set_cookie(VAULT_SESSION_COOKIE,token,max_age=settings.vault_session_ttl_seconds,
