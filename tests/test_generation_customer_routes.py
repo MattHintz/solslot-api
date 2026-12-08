@@ -34,6 +34,7 @@ from tests.test_generation_genesis_launch import complete
 from tests.test_generation_recipient_execution import Node
 
 
+BASE = '/protocol-api/next/customer/registration'
 
 @pytest_asyncio.fixture
 async def customer(core, tmp_path, monkeypatch):
