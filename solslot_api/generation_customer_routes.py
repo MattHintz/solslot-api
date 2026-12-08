@@ -84,7 +84,8 @@ async def lookup(request:Request,response:Response,owner:str,authType:Literal['e
     response.headers['Cache-Control']='no-store'
     try:
         runtime=_runtime(request,settings);canonical=normalized_owner(owner,authType)
-        result=await runtime.lookup_owner(canonical,authType)
+        result=(await runtime.lookup_owner(canonical,authType) if settings.network=='mainnet'
+                else runtime.store.confirmed_owner(canonical,authType))
         return {'generationId':runtime.store.generation_id,'network':settings.network,'vault':result}
     except (ValueError,OSError,TimeoutError,RuntimeError,sqlite3.Error) as exc:raise _failure(exc) from exc
 
@@ -192,7 +193,7 @@ async def current_session(launcher:Identity,request:Request,response:Response,
     runtime=_runtime(request,settings)
     owner=verify_vault_session(settings,request,launcher)
     try:
-        genesis=runtime.genesis_launcher(launcher)
+        genesis=runtime.genesis_launcher(launcher) if settings.network=='mainnet' else None
         if genesis:
             await runtime.genesis_vaults.observe(runtime,genesis)
         snapshot=runtime.current_vault_snapshot(launcher)
@@ -213,7 +214,8 @@ async def current_session_challenge(launcher:Identity,body:CurrentGeneration,req
     if body.generation_id!=runtime.store.generation_id:
         raise HTTPException(409,detail={'code':'CUSTOMER_GENERATION_CHANGED'})
     try:
-        await runtime.login_snapshot(launcher)
+        if settings.network=='mainnet':await runtime.login_snapshot(launcher)
+        else:runtime.current_vault_snapshot(launcher)
         return issue_owner_challenge(settings,vault_launcher_id=launcher,
             request=OwnerChallengeRequest(action='session_login',payload=vault_session_payload(settings)),
             current_customer_session=True)
@@ -230,14 +232,15 @@ async def current_session_connect(launcher:Identity,body:SessionSignature,reques
     if body.generation_id!=runtime.store.generation_id:
         raise HTTPException(409,detail={'code':'CUSTOMER_GENERATION_CHANGED'})
     try:
-        snapshot=await runtime.login_snapshot(launcher)
+        snapshot=(await runtime.login_snapshot(launcher) if settings.network=='mainnet'
+                  else runtime.current_vault_snapshot(launcher))
         owner=verify_owner_auth(settings,vault_launcher_id=launcher,action='session_login',
             payload=vault_session_payload(settings),owner_auth=body.ownerAuth,current_customer_session=True)
         if snapshot['owner'].lower()!=owner.owner_key.lower() or snapshot['authType']!=owner.auth_type:
             raise ValueError('CURRENT_CUSTOMER_SESSION_OWNER_CHANGED')
         # An explicit reconnect verifies current chain state before issuing a
         # session. Polling does not execute this path or renew authorization.
-        genesis=runtime.genesis_launcher(launcher)
+        genesis=runtime.genesis_launcher(launcher) if settings.network=='mainnet' else None
         if genesis:
             await runtime.genesis_vaults.observe(runtime,genesis,fresh=True)
         else:
