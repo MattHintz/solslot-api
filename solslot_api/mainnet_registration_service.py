@@ -17,6 +17,7 @@ from .generation_customer_factory import configured_generation_customers
 from .generation_customer_routes import registration_sessions, router, session_router
 from .generation_index import GenerationIndexReconciler, GenerationIndexStore, load_generation_read_anchor
 from .generation_operations import GenerationOperationJournal, GenerationOperationReconciler
+from .mainnet_registration_csrf import MainnetRegistrationCsrf
 from .mainnet_registration_provider import COINSET_URL, create_registration_provider, registration_chain_scope
 from .state import get_registry
 
@@ -112,6 +113,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None,
                   dependencies=[Depends(chain_scope)])
+    app.add_middleware(MainnetRegistrationCsrf, secret=get_settings().vault_session_jwt_secret)
     app.include_router(router)
     app.include_router(registration_sessions, prefix=router.prefix)
     app.include_router(session_router)

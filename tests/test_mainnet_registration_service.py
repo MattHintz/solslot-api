@@ -15,6 +15,13 @@ from tests.test_generation_customer_routes import (
 from tests.test_generation_genesis_core import core
 
 
+async def browser_bootstrap(client):
+    from solslot_api.mainnet_registration_csrf import READABLE
+    bootstrap = await client.get('/protocol-api/mainnet/customer/registration/profile')
+    assert bootstrap.status_code == 200
+    client.headers['X-XSRF-TOKEN'] = client.cookies[READABLE]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('core', ['mainnet'], indirect=True)
 async def test_dedicated_service_creates_and_reopens_the_same_vault(customer, tmp_path, monkeypatch):
@@ -64,6 +71,7 @@ async def test_dedicated_service_creates_and_reopens_the_same_vault(customer, tm
         context.journal, context.funding = runtime.journal, runtime.submitter.funding_store
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=root),
                         base_url='https://solslot.com', headers={'Origin': 'https://solslot.com'}) as client:
+            await browser_bootstrap(client)
             context.client = client
             assert (await client.get('/protocol-api/mainnet/admin/launch/workspace')).status_code == 404
             reviews = []
@@ -71,6 +79,7 @@ async def test_dedicated_service_creates_and_reopens_the_same_vault(customer, tm
                 owner = '0x'+bytes(AugSchemeMPL.key_gen(seed).get_g1()).hex()
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=root),
                                 base_url=client.base_url, headers=dict(client.headers)) as new_customer:
+                    await browser_bootstrap(new_customer)
                     review = await new_customer.post('/protocol-api/mainnet/customer/registration/reviews',
                         json={'generationId': settings.deployment_generation_id,
                               'owner': owner, 'authType': 'chia_bls'})
@@ -150,6 +159,7 @@ async def test_customer_resumes_exact_transaction_after_provider_switch(customer
         await runtime.index.run_once()
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=root), base_url='https://solslot.com',
                                      headers={'Origin': 'https://solslot.com'}) as client:
+            await browser_bootstrap(client)
             base = '/protocol-api/mainnet/customer/registration'
             sk = AugSchemeMPL.key_gen(b'c' * 32)
             body = {'generationId': settings.deployment_generation_id}

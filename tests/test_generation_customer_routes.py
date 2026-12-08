@@ -177,6 +177,11 @@ async def test_native_public_registration_and_restart_without_duplicate_transact
     assert not saved['identityVerified'] and not saved['registrationConfirmed']
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=p.app), base_url=p.client.base_url,
             headers={'Origin':p.settings.generation_customer_public_origin}) as stranger:
+        # An unrelated visitor can obtain their own browser token but still cannot open the owner's review.
+        profile_response = await stranger.get(base+'/profile')
+        if profile_response.headers.get('x-solslot-http-boundary') == 'xsrf-v1':
+            from solslot_api.mainnet_registration_csrf import READABLE
+            stranger.headers['X-XSRF-TOKEN'] = stranger.cookies[READABLE]
         assert (await stranger.get(path)).status_code == 401
         assert (await stranger.post(path+'/connect',json={'generationId':generation})).status_code == 401
     assert (await p.client.post(path+'/connect',json={'generationId':generation})).status_code == 409
