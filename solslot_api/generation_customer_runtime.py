@@ -131,9 +131,13 @@ class GenerationCustomerRuntime:
         return current_customer_launch_bindings(self.settings,self.index,now=int(self.clock()))
 
     def genesis_owner(self, owner, auth_type):
+        if getattr(self.settings, 'network', None) != 'mainnet':
+            return None
         return self.genesis_vaults.by_owner.get((auth_type, owner)) if self.genesis_vaults else None
 
     def genesis_launcher(self, launcher):
+        if getattr(self.settings, 'network', None) != 'mainnet':
+            return None
         return self.genesis_vaults.by_launcher.get(launcher) if self.genesis_vaults else None
 
     async def lookup_owner(self, owner, auth_type):

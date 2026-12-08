@@ -103,3 +103,15 @@ async def test_original_three_reopen_without_retail_creation_or_permissions(cust
     monkeypatch.setattr(p.node,'get_coin_record_by_name_primary',malformed)
     again=await p.client.get(base+'/lookup',params=req)
     assert again.status_code==503 and again.json()['detail']['code']=='CUSTOMER_REGISTRATION_TEMPORARILY_UNAVAILABLE'
+
+
+@pytest.mark.parametrize('network', [None, 'testnet11'])
+def test_genesis_index_is_never_consulted_outside_mainnet(network):
+    from types import SimpleNamespace
+    from solslot_api.generation_customer_runtime import GenerationCustomerRuntime
+    runtime=GenerationCustomerRuntime.__new__(GenerationCustomerRuntime)
+    runtime.settings=SimpleNamespace(**({'network':network} if network else {}))
+    # Neither lookup may access a production manifest from an unbound or staging runtime.
+    runtime.genesis_vaults=object()
+    assert runtime.genesis_launcher('0x'+'03'*32) is None
+    assert runtime.genesis_owner('0x'+'01'*20,'evm') is None
