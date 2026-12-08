@@ -460,8 +460,10 @@ async def prepare_consent(request,*,anchor,provider,store,clock=time.time,settin
                 'requiredVotes':quorum(chain.holdings.state[0].root.eligible) if bill is not None else None,
                 'holdingsRoot':h(chain.holdings.state[0].root.hash),'pauseEpoch':registry.pause_epoch,
                 'scope':request.scope,'expectedInputs':request.expected_inputs.model_dump(mode='json',by_alias=True)}
-            if bill is not None and gov.kernel_revision == 2:
-                review['votingSeconds'] = gov.proposal_duration(request.voting_seconds)
+            if bill is not None:
+                duration = gov.proposal_duration(request.voting_seconds)
+                if duration is not None:
+                    review['votingSeconds'] = duration
             if mint_source:review['mintSource']=mint_source
             records=(*chain.current_records,*admins.current_records,*mint_records,*redemption_records[:1])
             def raw_record(record):

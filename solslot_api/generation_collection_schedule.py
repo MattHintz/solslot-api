@@ -10,9 +10,9 @@ from .generation_deed_swap import current_collections
 def scheduled_governance(governance):
     # The existing kernel predates the optional revision field.
     revision = getattr(governance, 'kernel_revision', 1)
-    if type(revision) is not int or revision not in (1, 2, 3):
+    if type(revision) is not int or revision not in (1, 2, 3, 4):
         raise ValueError('unsupported collection governance revision')
-    return revision in (2, 3)
+    return revision in (2, 3, 4)
 
 
 def usable_window(record, statutes, *, now, voting_seconds):

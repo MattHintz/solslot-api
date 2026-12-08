@@ -10,10 +10,9 @@ from dataclasses import dataclass
 from chia.types.blockchain_format.program import Program
 from chia.wallet.util.compute_additions import compute_additions_with_cost
 from chia_rs.sized_bytes import bytes32
-from solslot_puzzles import load_puzzle
 from solslot_puzzles.generation_registry import singleton_struct
 from solslot_puzzles.generation_transactions import MAX_NATIVE_COST
-from solslot_puzzles.generation_vault import sgt_owner
+from solslot_puzzles.generation_vault import sgt_owner, vault_module
 from .generation_chain_evidence import _history
 
 
@@ -24,19 +23,20 @@ class HolderCustodyAnchor:
     inner:Program
     pool_id:bytes32
     bridge_policy_hash:bytes32
+    network:str='testnet11'
 
     def fields(self,inner=None):
         inner=self.inner if inner is None else inner
         mod,args=inner.uncurry();v=list(args.as_iter())
         if (self.generation==bytes32.zeros or self.launcher_id==bytes32.zeros
                 or self.pool_id==bytes32.zeros
-                or mod.get_tree_hash()!=load_puzzle('vault_singleton_inner_generation_v1.clsp').get_tree_hash()
+                or mod.get_tree_hash()!=vault_module(self.network).get_tree_hash()
                 or len(v)!=9 or Program.to(v)!=args or v[0]!=singleton_struct(self.launcher_id)
                 or v[2].as_int() not in (1,3) or v[3].as_atom()!=Program.to(v[1].as_atom()).get_tree_hash()
                 or v[5].as_atom()!=self.bridge_policy_hash or v[7].as_atom()!=self.pool_id):
             raise ValueError('holder custody requires a frozen supported single-owner generation policy')
         from solslot_puzzles.generation_vault import vault_inner
-        expected=vault_inner(vault_launcher_id=self.launcher_id,owner_pubkey=v[1].as_atom(),auth_type=v[2].as_int(),
+        expected=vault_inner(network=self.network,vault_launcher_id=self.launcher_id,owner_pubkey=v[1].as_atom(),auth_type=v[2].as_int(),
             members_merkle_root=bytes32(v[3].as_atom()),identity_attest_root=bytes32(v[4].as_atom()),
             pool_launcher_id=self.pool_id,zkpassport_bridge_policy_hash=self.bridge_policy_hash)
         if expected!=inner:raise ValueError('holder custody bindings differ from canonical vault construction')
@@ -50,7 +50,7 @@ def preparation_custody_anchors(preparation):
     return tuple(HolderCustodyAnchor(bytes32.from_hexstr(preparation.generation_id),
         bytes32.from_hexstr(a.custody.launcher_id),preparation.custody_inner(a),
         bytes32.from_hexstr(preparation.coordinates['pool'].launcher_id),
-        bytes32.from_hexstr(preparation.bridge_policy_hash)) for a in preparation.administrators)
+        bytes32.from_hexstr(preparation.bridge_policy_hash),preparation.network) for a in preparation.administrators)
 
 
 async def resolve_holder_custody(anchor,*,provider):
@@ -71,17 +71,17 @@ async def resolve_holder_custody(anchor,*,provider):
         next_fields=list(fields);tag=action.as_atom()
         if tag==b'k':
             module,key,auth,members,_,_,_=exact_list(args,7)
-            if module.as_atom()!=load_puzzle('vault_singleton_inner_generation_v1.clsp').get_tree_hash():
+            if module.as_atom()!=vault_module(anchor.network).get_tree_hash():
                 raise ValueError('key rotation cannot replace the frozen vault module')
             next_fields[1:4]=[key,Program.to(uint(auth)),members]
         elif tag==b'z':
             module,identity_root,_,_,_,_=exact_list(args,6)
-            if module.as_atom()!=load_puzzle('vault_singleton_inner_generation_v1.clsp').get_tree_hash():
+            if module.as_atom()!=vault_module(anchor.network).get_tree_hash():
                 raise ValueError('identity stamp cannot replace the frozen vault module')
             next_fields[4]=identity_root
         elif tag not in (b'o',b'i',b'a',b's',b'd',b'v',b'g',b'm',b't'):
             raise ValueError('unsupported custody transition')
-        next_inner=load_puzzle('vault_singleton_inner_generation_v1.clsp').curry(*next_fields)
+        next_inner=vault_module(anchor.network).curry(*next_fields)
         anchor.fields(next_inner)
         # Execute the confirmed puzzle, rather than trusting a projected child
         # or taking a caller's proposed key/credential as current authority.
