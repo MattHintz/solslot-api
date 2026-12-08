@@ -25,8 +25,9 @@ class SignatureRequest(CurrentGeneration):
 
 def _runtime(request,settings):
     runtime=getattr(request.app.state,'generation_customers',None)
-    if (not isinstance(runtime,GenerationCustomerRuntime) or settings.network!=runtime.settings.network or settings.network not in ('testnet11','mainnet')
-            or runtime.store.generation_id!=settings.deployment_generation_id):
+    if (not isinstance(runtime, GenerationCustomerRuntime) or settings.network not in ('testnet11', 'mainnet')
+            or runtime.store.generation_id != settings.deployment_generation_id
+            or getattr(runtime.store, 'network', 'testnet11') != settings.network):
         raise HTTPException(503,detail={'code':'CURRENT_CUSTOMER_REGISTRATION_UNAVAILABLE',
             'message':'Vault registration is temporarily unavailable. You can keep browsing.'})
     return runtime
@@ -233,5 +234,3 @@ async def disconnect_current_session(body:CurrentGeneration,request:Request,resp
         secure=True,httponly=True,samesite='strict')
     response.headers['Cache-Control']='private, no-store'
     return {'generationId':settings.deployment_generation_id,'disconnected':True}
-
-router.include_router(registration_sessions)

@@ -291,8 +291,12 @@ class GenerationOperationJournal:
         action = ('REVIEW_NEW_MATCH' if row['stage'] == 'EXPIRED_RECONCILED' else 'COMPLETE' if row['stage'] == 'CONFIRMED' else
                   'CHECK_SAVED_TRANSACTION' if row['transaction_id'] else 'REVIEW_OPERATION')
         document = json.loads(review['document']) if review else None
-        if row['kind'] == 'CREATE_CUSTOMER_VAULT' and document['consent']['network'] != self.network:
-            raise ValueError('registration belongs to another network')
+        if row['kind'] == 'CREATE_CUSTOMER_VAULT':
+            if document is None:
+                if self.network == 'mainnet':
+                    raise ValueError('Mainnet registration is missing its original review')
+            elif document['consent'].get('network', 'testnet11') != self.network:
+                raise ValueError('registration belongs to another network')
         return {'generationId': self.generation_id, 'network': self.network, 'operationId': identity,
             'kind': row['kind'], 'intentHash': row['intent_hash'], 'stage': row['stage'],
             'transactionId': row['transaction_id'], 'feeCapMojos': str(row['fee_cap']),

@@ -84,7 +84,7 @@ async def initialize_and_upgrade(c,path,*,initialized=None):
     return built,chain
 
 
-def launch_artifact(c):
+def launch_artifact(c, *, mainnet=False):
     raw=c.artifact.model_dump(mode='json',by_alias=True);raw['purpose']='GENERATION_LAUNCH_PREPARATION'
     from solslot_puzzles.generation_revenue import CompanyRevenue, BackingCustody
     from chia_rs.sized_bytes import bytes32
@@ -92,7 +92,7 @@ def launch_artifact(c):
     raw.update(custodyPolicy='SEGREGATED_COMPANY_REVENUE_V1',
         treasuryPuzzleHash='0x'+BackingCustody(gen).inner().get_tree_hash().hex(),
         companyRevenuePuzzleHash='0x'+CompanyRevenue(gen,bytes32.from_hexstr(c.prep.coordinates['authority'].launcher_id)).inner().get_tree_hash().hex())
-    if c.prep.network == 'mainnet':
+    if mainnet:
         from solslot_api.generation_genesis_core import MainnetGenerationLaunchArtifact
         return MainnetGenerationLaunchArtifact.model_validate({
             **raw, 'network': 'mainnet', 'defaultVotingSeconds': 3 * 86400,
@@ -100,8 +100,8 @@ def launch_artifact(c):
     return GenerationLaunchArtifact.model_validate(raw)
 
 
-def complete(c, *, long_governance=False):
-    artifact=launch_artifact(c)
+def complete(c, *, long_governance=False, mainnet=False):
+    artifact=launch_artifact(c, mainnet=mainnet) if mainnet else launch_artifact(c)
     if long_governance:
         artifact = GenerationLaunchArtifact.model_validate({
             **artifact.model_dump(mode='json', by_alias=True), 'defaultVotingSeconds': 3 * 86400,

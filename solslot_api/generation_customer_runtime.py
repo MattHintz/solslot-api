@@ -19,7 +19,7 @@ def customer_binding_profile(generation,b):
     """Fingerprint the native bindings already validated for this read."""
     fields={'generationId':generation,'preparationManifest':'0x'+b.preparation_manifest.hex(),
         'poolLauncherId':'0x'+b.pool_launcher.hex(),'bridgePolicyHash':'0x'+b.bridge_policy.hex(),
-        'vaultModuleHash':'0x'+b.vault_module.hex(),'network':b.network}
+        'vaultModuleHash':'0x'+b.vault_module.hex(),'network':getattr(b, 'network', 'testnet11')}
     digest='0x'+hashlib.sha256(json.dumps(fields,sort_keys=True,separators=(',',':')).encode()).hexdigest()
     return fields,digest
 
@@ -250,11 +250,12 @@ class GenerationCustomerRuntime:
             raise ValueError('CURRENT_CUSTOMER_CUSTODY_OBSERVATION_UNAVAILABLE')
         signed_consent,signature,authorized_at=self.store.authorized_material(identity)
         owner_pubkey,_=signed_consent.verified_owner(signature,authorized_at)
+        binding_fields, profile_hash = customer_binding_profile(self.store.generation_id, bindings)
         return {**saved,'schema':'solslot.current-customer-session.v1',
-            'generationId':self.store.generation_id,'network':bindings.network,
+            'generationId':self.store.generation_id,'network':binding_fields['network'],
             'owner':consent.owner,'authType':consent.auth_type,
             'ownerPublicKey':'0x'+owner_pubkey.hex(),
-            'registrationId':identity,'profileHash':customer_binding_profile(self.store.generation_id,bindings)[1],
+            'registrationId':identity,'profileHash':profile_hash,
             'p2VaultPuzzleHash':'0x'+puzzle_for_p2_vault(consent.vault_launcher_id).get_tree_hash().hex(),
             'pollAfterSeconds':30}
 

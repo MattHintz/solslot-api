@@ -43,7 +43,7 @@ async def customer(core, tmp_path, monkeypatch):
         from chia_rs.sized_ints import uint64
         c.sim.pass_time(uint64(1000))
         await c.sim.farm_block()
-    _, _, built = complete(c)
+    _, _, built = complete(c, mainnet=c.prep.network == 'mainnet')
     assert await c.client.push_tx(built.operation.bundle()) == (MempoolInclusionStatus.SUCCESS, None)
     await c.sim.farm_block()
     prep = tmp_path / 'preparation.json'
@@ -110,6 +110,9 @@ async def customer(core, tmp_path, monkeypatch):
     funding=runtime.submitter.funding_store
     app = FastAPI()
     app.include_router(router)
+    if c.prep.network == 'mainnet':
+        from solslot_api.generation_customer_routes import registration_sessions
+        app.include_router(registration_sessions, prefix=router.prefix)
     app.include_router(session_router)
     import solslot_api.credential_auth as auth_module
     from solslot_api.credential_ledger import reset_credential_ledgers_for_tests
