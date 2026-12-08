@@ -27,7 +27,7 @@ from solslot_puzzles.vault_driver import puzzle_for_p2_vault
 from solslot_puzzles.vault_sols_v1 import puzzle_for_vault_sols_cat
 
 from .generation_chain_evidence import current_evidence_unchanged
-from .generation_coin_evidence import read_confirmed_coin
+from .generation_coin_evidence import primary_network_matches, read_confirmed_coin
 from .generation_registry_evidence import _spend
 from .sols_market import _singleton_tip
 
@@ -80,8 +80,9 @@ class PrimarySingletonReader:
             identities, include_spent=include_spent)
 
 
-async def _unspent(provider, puzzle_hash):
-    raw = await provider.get_coin_records_by_puzzle_hash_primary(h(puzzle_hash), include_spent=False)
+async def _unspent(provider, puzzle_hash, *, network):
+    raw = await provider.get_coin_records_by_puzzle_hash_primary(h(puzzle_hash), include_spent=False,
+        **({'require_complete':True} if network=='mainnet' else {}))
     if not isinstance(raw, list) or len(raw) > MAX_COINS:
         raise ValueError('portfolio coin evidence exceeds its bound')
     records = []
@@ -96,9 +97,9 @@ async def _unspent(provider, puzzle_hash):
     return records
 
 
-async def _sols_balance(provider, config, launcher, observed):
+async def _sols_balance(provider, config, launcher, observed, *, network):
     puzzle = puzzle_for_vault_sols_cat(config=config, vault_launcher_id=launcher)
-    records = await _unspent(provider, puzzle.get_tree_hash())
+    records = await _unspent(provider, puzzle.get_tree_hash(), network=network)
     total, rejected = 0, 0
     for record in records:
         if record.coin.amount == 0:
@@ -131,12 +132,13 @@ async def _sols_balance(provider, config, launcher, observed):
 
 
 async def read_current_portfolio(*, snapshot, evidence, sgt_bindings, provider,
-                                 metadata_for_edition, checked_at=None):
+                                 metadata_for_edition, checked_at=None, expected_network='testnet11'):
     generation = bytes32.from_hexstr(snapshot['generationId'])
     launcher = bytes32.from_hexstr(snapshot['vault']['vaultLauncherId'])
-    if (snapshot['network'] != 'testnet11' or sgt_bindings.generation != generation
+    if (expected_network not in ('mainnet','testnet11') or snapshot['network'] != expected_network
+            or evidence.network != expected_network or sgt_bindings.generation != generation
             or evidence.registry.state.generation != generation
-            or (await provider.get_network_info_primary()).get('network_name') != 'testnet11'):
+            or not primary_network_matches(await provider.get_network_info_primary(), expected_network)):
         raise ValueError('portfolio generation or primary network changed')
     pools = [history.state for history in evidence.economic_components.values()
              if isinstance(history.state, GenerationPool)]
@@ -154,7 +156,7 @@ async def read_current_portfolio(*, snapshot, evidence, sgt_bindings, provider,
             or vault_record.confirmed_height != snapshot['vault']['confirmedHeight']):
         raise ValueError('portfolio vault changed since its native observation')
     observed = [vault_record]
-    sols, rejected = await _sols_balance(provider, pool.config(), launcher, observed)
+    sols, rejected = await _sols_balance(provider, pool.config(), launcher, observed,network=expected_network)
     tree, _ = evidence.holdings.state
     owner = sgt_owner(generation, launcher).get_tree_hash()
     sgt = locked = 0
@@ -192,7 +194,7 @@ async def read_current_portfolio(*, snapshot, evidence, sgt_bindings, provider,
             structure = Program.to((SINGLETON_MOD_HASH,
                 (terms.deed_launcher_id, terms.deed_launcher_puzzle_hash)))
             expected = SINGLETON_MOD.curry(structure, puzzle_for_p2_vault(launcher)).get_tree_hash()
-            candidates = await _unspent(provider, expected)
+            candidates = await _unspent(provider, expected,network=expected_network)
             if not candidates:
                 return None
             tip = await _singleton_tip(primary, h(terms.deed_launcher_id))
@@ -229,11 +231,11 @@ async def read_current_portfolio(*, snapshot, evidence, sgt_bindings, provider,
     if not await current_evidence_unchanged(evidence, provider=provider):
         raise ValueError('portfolio generation authority changed during observation')
     closed = {'available': False, 'state': 'NOT_YET_AVAILABLE',
-        'reason': 'This action is not enabled for the current Testnet release.', 'path': '/'}
+        'reason': 'This action is not enabled for the current release.', 'path': '/'}
     verified = snapshot['vault']['identityVerified']
     checked = int(time.time()) if checked_at is None else checked_at
     capabilities = {name: dict(closed) for name in ('primaryPurchase', 'solsToDeed', 'deedToSols', 'bridge', 'liquidity')}
-    if holdings:
+    if holdings and expected_network=='testnet11':
         by_deed = {h(item.terms.deed_launcher_id): edition.collection for edition, _, item in originals}
         statutes = next((item for item in evidence.economic_components.values() if isinstance(item.state, GenerationStatutes)), None)
         current_values = {r.collection_id for r in current_collections(statutes)
@@ -251,16 +253,16 @@ async def read_current_portfolio(*, snapshot, evidence, sgt_bindings, provider,
             else:
                 reason = 'Your SmartDeeds are in this vault. A current, approved collection value is required to quote a swap.'
         capabilities['deedToSols']['reason'] = reason
-    return {'schemaVersion': 1, 'network': 'testnet11',
+    return {'schemaVersion': 1, 'network': expected_network,
         'vault': {'launcherId': h(launcher), 'authType': snapshot['authType'],
             'identityConfirmed': verified, 'eligibilityReason': None if verified else 'FRESH_ID_REQUIRED'},
         'balances': {'solsMojos': str(sols), 'solsCoverage': 'CURRENT_GENERATION_VAULT',
             'sgtMojos': str(sgt), 'sgtLockedMojos': str(locked), 'sgtCoverage': 'CURRENT_GENERATION_LEDGER'},
         'holdings': holdings, 'vouchers': [], 'pendingOperations': [], 'recentActivity': [],
         'opportunities': [], 'capabilities': capabilities,
-        'recommendedAction': {'kind': 'EXPLORE' if verified else 'VERIFY_IDENTITY',
-            'label': 'Explore properties' if verified else 'Continue private ID check',
-            'path': '/' if verified else '/verify-identity'},
+        'recommendedAction': {'kind': 'EXPLORE' if verified or expected_network=='mainnet' else 'VERIFY_IDENTITY',
+            'label': 'Explore properties' if verified or expected_network=='mainnet' else 'Continue private ID check',
+            'path': '/' if verified or expected_network=='mainnet' else '/verify-identity'},
         'verification': {'holdingsSource': 'CURRENT_GENERATION_PRIMARY_NODE',
             'generationId': h(generation), 'checkedAt': checked,
             'verifiedHoldingCount': len(holdings), 'rejectedHoldingCandidateCount': rejected,

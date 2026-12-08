@@ -78,6 +78,7 @@ class CoinsetClient:
         include_spent: bool = False,
         start_height: Optional[int] = None,
         end_height: Optional[int] = None,
+        require_complete: bool = False,
     ) -> list[dict[str, Any]]:
         """Fetch coin records for a puzzle hash from coinset.org.
 
@@ -108,6 +109,8 @@ class CoinsetClient:
         if end_height is not None:
             body["end_height"] = end_height
         r = await self._post("/get_coin_records_by_puzzle_hash", body)
+        if require_complete and (not isinstance(r,dict) or r.get("success") is not True or not isinstance(r.get("coin_records"),list)):
+            raise ValueError("A complete coin record response is required for holdings")
         records = r.get("coin_records") or []
         # POP-CANON-010 defensive log: warn (don't fail) when the response is
         # large enough to suggest the caller should be using a height cursor.

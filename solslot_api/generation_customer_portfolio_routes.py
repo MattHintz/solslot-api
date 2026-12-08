@@ -1,5 +1,6 @@
 """Current-generation private dashboard route, under the owner cookie path."""
 import asyncio
+import httpx
 import sqlite3
 import time
 from typing import Literal
@@ -8,7 +9,7 @@ from .generation_execution import Hash, Model
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from .config import Settings, get_settings
-from .credential_auth import verify_vault_session, vault_session_fingerprint
+from .credential_auth import VAULT_SESSION_COOKIE, verify_vault_session, vault_session_fingerprint
 from .generation_customer_routes import Identity, _runtime
 from .generation_deed_swap_scope import require_exchange_scope
 from .generation_deed_swap_wallet import BuyerDepositFeeTooLow, BuyerSelection, WalletReturn, wallet_review
@@ -18,6 +19,10 @@ from .generation_public_catalog import confirmed_catalog_entry
 from .collection_endpoints import get_collection_store
 from .collection_store import CollectionStoreError
 
+from .mainnet_registration_provider import registration_chain_scope
+
+# Use this router alone for a holdings-only deployment.
+holdings_router = APIRouter(prefix='/customer/vaults', tags=['current-customer-portfolio'])
 router = APIRouter(prefix='/customer/vaults', tags=['current-customer-portfolio'])
 
 
@@ -26,6 +31,10 @@ async def _owner_context(launcher: Identity, request: Request, settings: Setting
     owner = verify_vault_session(settings, request, launcher)
     runtime = _runtime(request, settings)
     try:
+        if settings.network=='mainnet' and (genesis:=runtime.genesis_launcher(launcher)):
+            # Read-only verification, never populate or change a founder record here.
+            async with registration_chain_scope(runtime.provider):
+                await runtime.genesis_vaults.observe(runtime,genesis)
         snapshot = runtime.current_vault_snapshot(launcher)
         if (snapshot['owner'].lower() != owner.owner_key.lower()
                 or snapshot['authType'] != owner.auth_type):
@@ -44,14 +53,52 @@ async def _portfolio_settings(context=Depends(_owner_context), settings: Setting
 async def current_portfolio(launcher: Identity, request: Request, response: Response,
         context=Depends(_owner_context), settings: Settings = Depends(_portfolio_settings),
         collections=Depends(get_collection_store)):
-    response.headers['Cache-Control'] = 'no-store'
+    return await _read_portfolio(launcher,request,response,context,settings,collections)
+
+
+async def _mainnet_owner_context(launcher: Identity, request: Request, settings: Settings = Depends(get_settings)):
+    headers = {'Cache-Control': 'private, no-store'}
+    if settings.network != 'mainnet':
+        raise HTTPException(503, detail={'code': 'CURRENT_PORTFOLIO_UNAVAILABLE'}, headers=headers)
+    if not request.cookies.get(VAULT_SESSION_COOKIE):
+        raise HTTPException(401, detail='A signed-in vault owner is required.', headers=headers)
+    try:
+        return await _owner_context(launcher, request, settings)
+    except HTTPException as exc:
+        exc.headers = {**(exc.headers or {}), **headers}
+        if exc.status_code == 503:
+            exc.headers['Retry-After'] = '30'
+        raise
+    except (RuntimeError, TimeoutError, httpx.HTTPError) as exc:
+        raise HTTPException(503, detail={'code': 'CURRENT_PORTFOLIO_UNAVAILABLE'},
+                            headers={**headers, 'Retry-After': '30'}) from exc
+
+
+@holdings_router.get('/{launcher}/journey')
+async def mainnet_portfolio(launcher: Identity, request: Request, response: Response,
+        context=Depends(_mainnet_owner_context), settings: Settings = Depends(get_settings)):
+    if settings.network!='mainnet':
+        raise HTTPException(503, detail={'code':'CURRENT_PORTFOLIO_UNAVAILABLE'},headers={'Cache-Control':'no-store'})
+    # A GET never creates a collection DB or opens the administration/treasury dependencies.
+    # Only issued deeds that are actually held need the sealed, private read-only collection view.
+    collections=getattr(request.app.state,'portfolio_readonly_collections',None)
+    return await _read_portfolio(launcher,request,response,context,settings,collections)
+
+
+async def _read_portfolio(launcher,request,response,context,settings,collections):
+    cache = 'private, no-store' if settings.network == 'mainnet' else 'no-store'
+    response.headers['Cache-Control'] = cache
     runtime, snapshot = context
-    index, evidence = runtime.index, runtime.index.evidence
+    index = runtime.index
+    evidence = getattr(index, 'evidence', None)
+    if evidence is None:
+        raise HTTPException(503, detail={'code': 'CURRENT_PORTFOLIO_UNAVAILABLE'},
+                            headers={'Cache-Control': 'no-store', 'Retry-After': '30'})
     reviews = getattr(request.app.state, 'generation_mint_reviews', None)
     journal = getattr(request.app.state, 'generation_operations', None)
 
     def metadata(edition):
-        if (reviews is None or journal is None or reviews.generation_id != snapshot['generationId']
+        if (collections is None or reviews is None or journal is None or reviews.generation_id != snapshot['generationId']
                 or journal.generation_id != snapshot['generationId']):
             raise ValueError('portfolio public metadata authority is unavailable')
         found = []
@@ -67,9 +114,10 @@ async def current_portfolio(launcher: Identity, request: Request, response: Resp
 
     try:
         async with asyncio.timeout(15):
-            result = await read_current_portfolio(snapshot=snapshot, evidence=evidence,
-                sgt_bindings=index.anchor.issuance.bindings(), provider=runtime.provider,
-                metadata_for_edition=metadata)
+            async with registration_chain_scope(runtime.provider):
+                result = await read_current_portfolio(snapshot=snapshot, evidence=evidence,
+                    sgt_bindings=index.anchor.issuance.bindings(), provider=runtime.provider,
+                    metadata_for_edition=metadata,expected_network=settings.network)
         # Long reads cannot outlive native authority freshness or a wallet's
         # observed custody. This getter never refreshes a session or signs.
         latest = runtime.current_vault_snapshot(launcher)
@@ -78,10 +126,10 @@ async def current_portfolio(launcher: Identity, request: Request, response: Resp
             raise ValueError('portfolio owner or native custody changed during read')
         return result
     except (ValueError, KeyError, TypeError, OSError, RuntimeError, TimeoutError,
-            sqlite3.Error, CollectionStoreError) as exc:
+            sqlite3.Error, CollectionStoreError, httpx.HTTPError) as exc:
         raise HTTPException(503, detail={'code': 'CURRENT_PORTFOLIO_UNAVAILABLE',
             'message': 'Your vault and saved verification are preserved. Holdings could not be checked.'},
-            headers={'Cache-Control': 'no-store', 'Retry-After': '30'}) from exc
+            headers={'Cache-Control': cache, 'Retry-After': '30'}) from exc
 
 
 @router.get('/{launcher}/deed-swaps/{deed}/preview')

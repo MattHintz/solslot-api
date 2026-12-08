@@ -296,11 +296,12 @@ class ChiaProvider:
             ),
         )
 
-    async def get_coin_records_by_puzzle_hash_primary(self, puzzle_hash: str, *, include_spent: bool = False):
+    async def get_coin_records_by_puzzle_hash_primary(self, puzzle_hash: str, *, include_spent: bool = False, require_complete: bool = False):
         """Authoritative funding selection; an advisory fallback cannot supply it."""
         return await self._primary_read(
             'generation mint funding catalog',
-            lambda client: client.get_coin_records_by_puzzle_hash(puzzle_hash, include_spent=include_spent),
+            lambda client: client.get_coin_records_by_puzzle_hash(puzzle_hash, include_spent=include_spent,
+                **({'require_complete':True} if require_complete else {})),
         )
 
     async def get_coin_records_by_parent_ids(

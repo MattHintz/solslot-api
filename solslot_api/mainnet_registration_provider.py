@@ -33,6 +33,7 @@ OPERATIONS = frozenset({
     "get_blockchain_state_primary",
     "get_coin_record_by_name_primary",
     "get_coin_records_by_puzzle_hash",
+    "get_coin_records_by_puzzle_hash_primary",
     "get_coin_records_by_parent_ids_primary",
     "get_puzzle_and_solution_primary",
     "get_mempool_items_by_coin_name",
