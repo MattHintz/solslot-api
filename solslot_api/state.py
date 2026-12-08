@@ -87,9 +87,9 @@ class VaultRegistry:
         self._store = store
 
     @classmethod
-    def open(cls, path: str | Path) -> "VaultRegistry":
+    def open(cls, path: str | Path, *, generation_id=None, network='testnet11') -> "VaultRegistry":
         """Open or create a registry at ``path``."""
-        return cls(VaultStore(path))
+        return cls(VaultStore(path, generation_id=generation_id, network=network))
 
     def record(self, rec: VaultRecord) -> None:
         self._store.upsert(rec.to_stored())
@@ -136,7 +136,10 @@ def get_registry() -> VaultRegistry:
     global _registry
     if _registry is None:
         from .config import get_settings
-        _registry = VaultRegistry.open(get_settings().vault_registry_path)
+        settings = get_settings()
+        generation = getattr(settings, 'deployment_generation_id', None)
+        _registry = VaultRegistry.open(settings.vault_registry_path, generation_id=generation,
+            network=settings.network if generation else 'testnet11')
     return _registry
 
 

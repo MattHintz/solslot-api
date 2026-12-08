@@ -26,7 +26,7 @@ class ReviewedCustomerSigner:
         self._faucet.require_spend_purpose(None)
         consent, signature, authorized_at = self._store.authorized_material(self._identity)
         owner, auth = consent.verified_owner(signature, authorized_at)
-        if (purpose is not None or self.network != 'testnet11'
+        if (purpose is not None or self.network != self._bindings.network
                 or consent.bindings != self._bindings
                 or consent.message()['generationId'] != self._store.generation_id
                 or coin != self._funding or coin.name() != consent.funding_coin_id
@@ -40,7 +40,7 @@ class ReviewedCustomerSigner:
             from .faucet import _hex_to_bytes32
             if consent.funding_coin_id in {_hex_to_bytes32(value) for value in source()}:
                 raise ValueError('customer funding belongs to another retained execution')
-        inner = vault_inner(vault_launcher_id=consent.vault_launcher_id, owner_pubkey=owner,
+        inner = vault_inner(network=self._bindings.network, vault_launcher_id=consent.vault_launcher_id, owner_pubkey=owner,
             auth_type=auth, members_merkle_root=one_leaf_merkle_root(owner),
             pool_launcher_id=self._bindings.pool_launcher,
             zkpassport_bridge_policy_hash=self._bindings.bridge_policy)
@@ -82,7 +82,7 @@ class CustomerFeeFaucet:
 
     def sign_delegated_spend(self, coin, conditions, *, purpose=None):
         self._policy.validate(self._policy.generation_id, int(self._clock()))
-        if (purpose is not None or self.network != 'testnet11'
+        if (purpose is not None or self.network != self._policy.network
                 or '0x'+coin.name().hex() not in self._policy.allowed_fee_ids
                 or coin.puzzle_hash != self.address_puzzle_hash
                 or coin.amount > self._policy.maximum_fee_parent_mojos):

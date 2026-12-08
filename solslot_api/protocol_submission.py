@@ -55,6 +55,7 @@ class ProtocolFeePolicy:
     estimate_buffer_bps: int = 10_000
     native_admission_enabled: bool = False
     cost_fee_tiers_enabled: bool = False
+    native_admission_network: str = 'testnet11'
 
 
 @dataclass(frozen=True)
@@ -524,10 +525,15 @@ class ProtocolBundleSubmitter:
                   self.policy.minimum_mojos)
         if self.policy.native_admission_enabled:
             from .protocol_admission import admission_conditions, mempool_fee_floor, primary_admission_state, require_absolute_admission, require_relative_admission
+            from .generation_coin_evidence import primary_network_matches
+            network = self.faucet.network
+            if network == 'mainnet' and not primary_network_matches(await self.provider.get_network_info_primary(), network):
+                raise ProtocolSubmissionError('The primary node does not match the reviewed Mainnet genesis')
             height, used, capacity, peak_time = primary_admission_state(response)
-            conditions = admission_conditions(bundle, height, self.faucet.network)
+            conditions = admission_conditions(bundle, height, network, reviewed_network=self.policy.native_admission_network)
             require_absolute_admission(conditions, height=height, peak_time=peak_time)
-            await require_relative_admission(conditions, bundle, provider=self.provider, height=height, peak_time=peak_time)
+            await require_relative_admission(conditions, bundle, provider=self.provider, height=height,
+                                             peak_time=peak_time, network=network)
             cost = int(conditions.cost)
             if self.policy.cost_fee_tiers_enabled:
                 try:

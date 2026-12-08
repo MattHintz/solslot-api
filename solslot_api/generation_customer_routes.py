@@ -25,10 +25,11 @@ class SignatureRequest(CurrentGeneration):
 
 def _runtime(request,settings):
     runtime=getattr(request.app.state,'generation_customers',None)
-    if (not isinstance(runtime,GenerationCustomerRuntime) or settings.network!='testnet11'
-            or runtime.store.generation_id!=settings.deployment_generation_id):
+    if (not isinstance(runtime, GenerationCustomerRuntime) or settings.network not in ('testnet11', 'mainnet')
+            or runtime.store.generation_id != settings.deployment_generation_id
+            or getattr(runtime.store, 'network', 'testnet11') != settings.network):
         raise HTTPException(503,detail={'code':'CURRENT_CUSTOMER_REGISTRATION_UNAVAILABLE',
-            'message':'Current Testnet vault registration is not available yet. You can keep browsing.'})
+            'message':'Vault registration is temporarily unavailable. You can keep browsing.'})
     return runtime
 def _origin(request,settings):
     # Browser mutations need an exact origin even when a proxy changes the
@@ -76,7 +77,7 @@ async def lookup(request:Request,response:Response,owner:str,authType:Literal['e
     try:
         runtime=_runtime(request,settings);canonical=normalized_owner(owner,authType)
         result=runtime.store.confirmed_owner(canonical,authType)
-        return {'generationId':runtime.store.generation_id,'network':'testnet11','vault':result}
+        return {'generationId':runtime.store.generation_id,'network':settings.network,'vault':result}
     except (ValueError,OSError,TimeoutError,RuntimeError,sqlite3.Error) as exc:raise _failure(exc) from exc
 
 @router.post('/reviews')
@@ -86,7 +87,8 @@ async def review(body:ReviewRequest,request:Request,response:Response,
     try:
         result=await _runtime(request,settings).prepare_review(body.owner,body.auth_type,body.generation_id,browser)
     except (ValueError,OSError,TimeoutError,RuntimeError,sqlite3.Error) as exc:raise _failure(exc) from exc
-    response.set_cookie(_cookie_name(settings),token,max_age=86400,path='/protocol-api/next/customer',
+    customer_path = '/protocol-api/mainnet/customer' if settings.network == 'mainnet' else '/protocol-api/next/customer'
+    response.set_cookie(_cookie_name(settings),token,max_age=86400,path=customer_path,
         secure=True,httponly=True,samesite='strict')
     response.headers['Cache-Control']='no-store'
     return result
@@ -142,11 +144,28 @@ async def connect(identity:Identity,body:CurrentGeneration,request:Request,respo
 
 session_router=APIRouter(prefix='/customer/session',tags=['current-customer-session'])
 
+def _registration_session_settings(settings:Annotated[Settings,Depends(get_settings)]):
+    if settings.network != 'mainnet':
+        raise HTTPException(404)
+
+registration_sessions = APIRouter(
+    prefix='/session', dependencies=[Depends(_registration_session_settings)]
+)
+
+@registration_sessions.get('/profile')
+async def registration_session_profile(request:Request,response:Response,settings:Annotated[Settings,Depends(get_settings)]):
+    runtime = _runtime(request, settings)
+    response.headers['Cache-Control'] = 'private, no-store'
+    return {'schema':'solslot.mainnet-buyer-session.v1', 'network':settings.network,
+            'generationId':runtime.store.generation_id, 'evmChainId':settings.eip712_chain_id,
+            'walletTypes':['chia_bls','evm']}
+
 class SessionSignature(CurrentGeneration):
     ownerAuth:OwnerAuth
 
 
 @session_router.get('/{launcher}')
+@registration_sessions.get('/{launcher}')
 async def current_session(launcher:Identity,request:Request,response:Response,
         settings:Annotated[Settings,Depends(get_settings)]):
     from .credential_auth import verify_vault_session
@@ -163,10 +182,11 @@ async def current_session(launcher:Identity,request:Request,response:Response,
 
 
 @session_router.post('/{launcher}/challenge')
+@registration_sessions.post('/{launcher}/challenge')
 async def current_session_challenge(launcher:Identity,body:CurrentGeneration,request:Request,
         response:Response,settings:Annotated[Settings,Depends(get_settings)]):
     from .credential_auth import issue_owner_challenge,OwnerChallengeRequest,vault_session_payload
-    _origin(request,settings);response.headers['Cache-Control']='no-store'
+    _origin(request,settings);response.headers['Cache-Control']='private, no-store'
     runtime=_runtime(request,settings)
     if body.generation_id!=runtime.store.generation_id:
         raise HTTPException(409,detail={'code':'CUSTOMER_GENERATION_CHANGED'})
@@ -179,10 +199,11 @@ async def current_session_challenge(launcher:Identity,body:CurrentGeneration,req
 
 
 @session_router.post('/{launcher}/connect')
+@registration_sessions.post('/{launcher}/connect')
 async def current_session_connect(launcher:Identity,body:SessionSignature,request:Request,
         response:Response,settings:Annotated[Settings,Depends(get_settings)]):
     from .credential_auth import verify_owner_auth,vault_session_payload
-    _origin(request,settings);response.headers['Cache-Control']='no-store'
+    _origin(request,settings);response.headers['Cache-Control']='private, no-store'
     runtime=_runtime(request,settings)
     if body.generation_id!=runtime.store.generation_id:
         raise HTTPException(409,detail={'code':'CUSTOMER_GENERATION_CHANGED'})
@@ -203,6 +224,7 @@ async def current_session_connect(launcher:Identity,body:SessionSignature,reques
 
 
 @session_router.post('/disconnect')
+@registration_sessions.post('/disconnect')
 async def disconnect_current_session(body:CurrentGeneration,request:Request,response:Response,
         settings:Annotated[Settings,Depends(get_settings)]):
     _origin(request,settings)
@@ -210,5 +232,5 @@ async def disconnect_current_session(body:CurrentGeneration,request:Request,resp
         raise HTTPException(409,detail={'code':'CUSTOMER_GENERATION_CHANGED'})
     response.delete_cookie(VAULT_SESSION_COOKIE,path=settings.vault_session_cookie_path,
         secure=True,httponly=True,samesite='strict')
-    response.headers['Cache-Control']='no-store'
+    response.headers['Cache-Control']='private, no-store'
     return {'generationId':settings.deployment_generation_id,'disconnected':True}

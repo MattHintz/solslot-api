@@ -7,6 +7,7 @@ from chia.consensus.default_constants import DEFAULT_CONSTANTS
 from chia_rs import MEMPOOL_MODE, get_flags_for_height_and_constants, validate_clvm_and_signature
 
 from .faucet import AGG_SIG_ME_DATA
+from .generation_coin_evidence import primary_network_matches
 from .protocol_submission import ProtocolSubmissionError
 
 
@@ -32,9 +33,9 @@ def primary_admission_state(response):
     return height, used, capacity, peak_time
 
 
-def admission_conditions(bundle, height, network):
-    if network != 'testnet11':
-        raise ProtocolSubmissionError('Native admission repair is restricted to Testnet11')
+def admission_conditions(bundle, height, network, *, reviewed_network='testnet11'):
+    if network != reviewed_network or network not in ('testnet11', 'mainnet'):
+        raise ProtocolSubmissionError('Native admission requires the network named by its funding policy')
     constants = DEFAULT_CONSTANTS.replace(AGG_SIG_ME_ADDITIONAL_DATA=AGG_SIG_ME_DATA[network])
     flags = MEMPOOL_MODE | get_flags_for_height_and_constants(height, constants)
     try:
@@ -71,7 +72,7 @@ def require_absolute_admission(conditions, *, height, peak_time):
         )
 
 
-async def require_relative_admission(conditions, bundle, *, provider, height, peak_time):
+async def require_relative_admission(conditions, bundle, *, provider, height, peak_time, network='testnet11'):
     """Check relative delays against exact primary-node coin birth evidence.
 
     This runs before fee selection as well as before broadcast. Consensus still
@@ -90,8 +91,8 @@ async def require_relative_admission(conditions, bundle, *, provider, height, pe
     records = []
     try:
         async with asyncio.timeout(15):
-            if (await provider.get_network_info_primary()).get('network_name') != 'testnet11':
-                raise ValueError('relative admission requires the primary Testnet11 node')
+            if not primary_network_matches(await provider.get_network_info_primary(), network):
+                raise ValueError('relative admission requires the reviewed primary node')
             for spend in timed:
                 identity = bytes32(spend.coin_id)
                 if identity not in inputs or identity in ephemeral:

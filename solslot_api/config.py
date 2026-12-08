@@ -1033,6 +1033,7 @@ class Settings(BaseSettings):
     # operation windows never override the hard environment flags above.
     launch_control_enabled: bool = False
     mainnet_confirmed_admin_only: bool = False
+    mainnet_customer_registration_only: bool = False
     mainnet_founder_enrollment_only: bool = False
     mainnet_founder_allocation_path: str | None = None
     mainnet_founder_allocation_hash: str | None = Field(default=None, pattern=r"^0x[0-9a-f]{64}$")
@@ -1568,6 +1569,7 @@ class Settings(BaseSettings):
     generation_sols_orders_db_path: str='./state/generation-sols-orders.sqlite3'
     generation_execution_enabled: bool = False
     generation_customer_enabled: bool = False
+    generation_customer_creation_owner: str | None = None
     generation_customer_db_path: str = './state/generation-customers.sqlite3'
     generation_customer_public_origin: str = 'https://solslot.com'
     generation_customer_policy_path: str = ''
@@ -1751,6 +1753,11 @@ class Settings(BaseSettings):
         if self.mainnet_confirmed_admin_only:
             from .mainnet_confirmed_admin import validate_profile
             validate_profile(self)
+        if self.mainnet_customer_registration_only and (
+                self.network != 'mainnet' or self.mainnet_founder_enrollment_only
+                or self.mainnet_confirmed_admin_only or not self.deployment_generation_id
+                or not self.generation_customer_enabled):
+            raise ValueError('Mainnet registration requires the dedicated customer profile')
         if self.deployment_generation_id is None:
             if self.generation_customer_enabled:
                 raise ValueError('customer registration requires a separate Testnet generation')
@@ -1764,7 +1771,9 @@ class Settings(BaseSettings):
         from .generation_storage import generation_path
         from .generation_context import generation_bytes
         generation_bytes(self.deployment_generation_id)
-        if self.network!='testnet11' and not (self.mainnet_founder_enrollment_only or self.mainnet_confirmed_admin_only):
+        if self.network != 'testnet11' and not (
+                self.mainnet_founder_enrollment_only or self.mainnet_confirmed_admin_only
+                or self.mainnet_customer_registration_only):
             raise ValueError('replacement generations require Chia Testnet11')
         # Explicit owned outputs only. Do not rewrite source evidence, keys,
         # private documents, recovery locations or the read-only old archive.

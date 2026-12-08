@@ -3,6 +3,20 @@ from chia.types.blockchain_format.coin import Coin
 from .vault_chain_evidence import ConfirmedVaultCoin
 
 
+def primary_network_matches(info, network: str) -> bool:
+    """Bind a node response to the network of the reviewed generation."""
+    if not isinstance(info, dict) or info.get('network_name') != network:
+        return False
+    if network == 'testnet11':
+        return True
+    if network != 'mainnet':
+        return False
+    from solslot_puzzles.eip712_helpers import MAINNET_GENESIS_CHALLENGE
+    challenge = info.get('genesis_challenge')
+    return (info.get('network_prefix') == 'xch' and isinstance(challenge, str)
+            and challenge.removeprefix('0x').lower() == MAINNET_GENESIS_CHALLENGE.hex())
+
+
 def read_confirmed_coin(raw,expected,*,allow_zero=False):
     try:
         if not isinstance(raw,dict) or not isinstance(raw.get('coin'),dict):

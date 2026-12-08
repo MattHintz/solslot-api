@@ -124,6 +124,12 @@ class GenerationChainAnchor:
     economic_components: tuple[EconomicComponent,...] = ()
     administrator: GenesisAdminAuthorityV3 | None = None
 
+    @property
+    def network(self) -> str:
+        if self.administrator is None:
+            return 'testnet11'
+        return self.administrator.identity_vaults[0].network
+
     def __post_init__(self):
         bindings = self.issuance.bindings()
         if self.administrator is not None:
@@ -349,7 +355,7 @@ async def _records_unchanged(records,provider):
 async def resolve_generation_chain(anchor: GenerationChainAnchor, *, provider) -> GenerationChainEvidence:
     async with asyncio.timeout(30):
         from .native_admin_identity import check_primary_network
-        network = anchor.administrator.identity_vaults[0].network if anchor.administrator is not None else 'testnet11'
+        network = anchor.network
         await check_primary_network(provider,network)
         def registry_project(state,spend):
             t=reconstruct_registry_successor(spend,state)

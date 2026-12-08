@@ -94,7 +94,7 @@ def build_and_sign_launch(
     def custody_inner(launcher_id):
         if generation_vault:
             from solslot_puzzles.generation_vault import vault_inner
-            return vault_inner(vault_launcher_id=launcher_id,owner_pubkey=owner_pubkey,auth_type=auth_type,
+            return vault_inner(network=faucet.network,vault_launcher_id=launcher_id,owner_pubkey=owner_pubkey,auth_type=auth_type,
                 members_merkle_root=members_root,pool_launcher_id=pool_launcher_id,
                 zkpassport_bridge_policy_hash=zkpassport_bridge_policy_hash)
         return puzzle_for_vault_inner(launcher_id,owner_pubkey,auth_type,members_root,pool_launcher_id,

@@ -21,6 +21,7 @@ from solslot_puzzles.generation_vault import vault_inner
 from solslot_puzzles.vault_driver import (
     AUTH_TYPE_BLS, AUTH_TYPE_SECP256K1, one_leaf_merkle_root, vault_discovery_hint,
 )
+from .generation_coin_evidence import primary_network_matches
 from .generation_customer_context import current_customer_launch_bindings
 from .generation_customer_launch import assemble_customer_launch
 from .generation_customer_store import canonical, read_consent
@@ -81,7 +82,7 @@ def validate_customer_bundle(bundle, review):
             or launch_spend.coin!=launcher
             or Program.from_bytes(bytes(parent_spend.puzzle_reveal)).get_tree_hash()!=parent.puzzle_hash):
         raise ValueError('customer operation changes the reserved funding or launcher')
-    inner=vault_inner(vault_launcher_id=launcher.name(),owner_pubkey=owner,auth_type=auth,
+    inner=vault_inner(network=consent.bindings.network,vault_launcher_id=launcher.name(),owner_pubkey=owner,auth_type=auth,
         members_merkle_root=one_leaf_merkle_root(owner),pool_launcher_id=consent.bindings.pool_launcher,
         zkpassport_bridge_policy_hash=consent.bindings.bridge_policy)
     conditions,expected_launch=launch_conditions_and_coinsol(parent,inner,[],uint64(1))
@@ -129,8 +130,8 @@ async def prepare_customer_operation(identity,fee_cap,*,store,journal,settings,i
     if type(maximum_parent_amount) is not int or not 1<=maximum_parent_amount<=1_000_000_000_000:
         raise ValueError('customer funding requires a separately bounded parent limit')
     async with asyncio.timeout(20):
-        if (await provider.get_network_info_primary()).get('network_name')!='testnet11':
-            raise ValueError('customer creation requires the primary Testnet11 node')
+        if not primary_network_matches(await provider.get_network_info_primary(), consent.bindings.network):
+            raise ValueError('customer creation needs the correct primary network')
         before=await provider.get_coin_record_by_name_primary(consent.message()['fundingCoinId'])
         from .generation_recipient_execution import _funding_coin
         funding=_funding_coin(before,consent.message()['fundingCoinId'])
@@ -177,8 +178,8 @@ async def verify_customer_creation(identity,*,store,journal,settings,index,provi
     bundle=journal.protocol_bundle(saved['operationId'])
     _,_,output=validate_customer_bundle(bundle,saved['review'])
     async with asyncio.timeout(20):
-        if (await provider.get_network_info_primary()).get('network_name')!='testnet11':
-            raise ValueError('customer custody requires primary Testnet11 evidence')
+        if not primary_network_matches(await provider.get_network_info_primary(), consent.bindings.network):
+            raise ValueError('customer custody needs evidence from the correct primary network')
         launcher=read_vault_coin(await provider.get_coin_record_by_name_primary(consent.message()['vaultLauncherId']),consent.vault_launcher_id)
         child=read_vault_coin(await provider.get_coin_record_by_name_primary('0x'+output.name().hex()),output.name())
         if (launcher.coin!=bundle.coin_spends[1].coin or not launcher.spent_height
