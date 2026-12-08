@@ -97,7 +97,7 @@ async def _unspent(provider, puzzle_hash, *, network):
     return records
 
 
-async def _sols_balance(provider, config, launcher, observed, *, network):
+async def _sols_balance(provider, config, launcher, observed, *, network='testnet11'):
     puzzle = puzzle_for_vault_sols_cat(config=config, vault_launcher_id=launcher)
     records = await _unspent(provider, puzzle.get_tree_hash(), network=network)
     total, rejected = 0, 0
