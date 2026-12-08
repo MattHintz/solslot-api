@@ -46,7 +46,8 @@ def test_legacy_preserves_unconfigured_editions_and_explicit_schedule_requires_s
     with pytest.raises(ValueError,match='does not support'):
         mint_valuation(old,SimpleNamespace(sols_swap_valuation=object()),now=100,before_vote=False)
     assert scheduled_governance(SimpleNamespace(kernel_revision=3))
-    for invalid in (True,4):
+    assert scheduled_governance(SimpleNamespace(kernel_revision=4))
+    for invalid in (True,5):
         with pytest.raises(ValueError,match='unsupported'):
             scheduled_governance(SimpleNamespace(kernel_revision=invalid))
     new=SimpleNamespace(governance=SimpleNamespace(state=SimpleNamespace(kernel_revision=2)))

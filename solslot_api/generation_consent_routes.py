@@ -50,6 +50,12 @@ def list_consents(request:Request,settings:Annotated[Settings,Depends(get_settin
 
 @router.post('/prepare')
 async def prepare_review(body:ConsentRequest,request:Request,settings:Annotated[Settings,Depends(get_settings)]):
+    if settings.network=='mainnet' and settings.generation_valuation_request_digest:
+        raise HTTPException(403,detail={'code':'USE_PINNED_VALUATION_REVIEW'})
+    return await _prepare_saved(body,request,settings)
+
+
+async def _prepare_saved(body,request,settings):
     store,index,provider=_services(request,settings,write=True)
     source={'settings':settings}
     if settings.network=='mainnet' and body.proposal_kind=='MINT_TEST_ONLY':
@@ -66,7 +72,8 @@ async def prepare_review(body:ConsentRequest,request:Request,settings:Annotated[
 @router.post('/collection-valuation/prepare')
 async def prepare_collection_valuation(body:ConsentRequest,request:Request,
         claims:Annotated[AdminClaims,Depends(require_admin_jwt)],settings:Annotated[Settings,Depends(get_settings)]):
-    if (settings.network!='testnet11' or body.generation_id!=settings.deployment_generation_id
+    exact_network = settings.network=='testnet11' or (settings.network=='mainnet' and settings.mainnet_confirmed_admin_only)
+    if (not exact_network or body.kind!='PUBLICATION_APPROVAL' or body.generation_id!=settings.deployment_generation_id
             or body.digest!=settings.generation_valuation_request_digest or body.statutes is None
             or body.statutes.record_kind!='COLLECTION' or body.proposal_kind!='STATUTES'):
         raise HTTPException(403,detail={'code':'VALUATION_REVIEW_NOT_ENABLED'})
@@ -80,7 +87,7 @@ async def prepare_collection_valuation(body:ConsentRequest,request:Request,
     if now >= record.valid_until or (future_record and
             (record.status != 1 or not scheduled_governance(governance))):
         raise HTTPException(409,detail={'code':'VALUATION_OUTSIDE_REVIEW_WINDOW'})
-    return await prepare_review(body,request,settings)
+    return await _prepare_saved(body,request,settings)
 
 
 class ConsentSignature(Model):
@@ -94,6 +101,9 @@ async def sign_review(body:ConsentSignature,request:Request,
     store,index,provider=_services(request,settings,write=True)
     try:
         document=store.document(identity)
+        if (settings.network=='mainnet' and settings.generation_valuation_request_digest and
+                document['review'].get('requestDigest')!=settings.generation_valuation_request_digest):
+            raise HTTPException(403,detail={'code':'VALUATION_REVIEW_NOT_ENABLED'})
         challenge=next((c for c in document['challenges'] if c['slot']==claims.authority_slot),None)
         if (claims.generation_id!=store.generation_id or challenge is None
                 or claims.auth_type!=challenge.get('signerType','evm')
