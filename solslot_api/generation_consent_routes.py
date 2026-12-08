@@ -72,7 +72,9 @@ async def _prepare_saved(body,request,settings):
 @router.post('/collection-valuation/prepare')
 async def prepare_collection_valuation(body:ConsentRequest,request:Request,
         claims:Annotated[AdminClaims,Depends(require_admin_jwt)],settings:Annotated[Settings,Depends(get_settings)]):
-    exact_network = settings.network=='testnet11' or (settings.network=='mainnet' and settings.mainnet_confirmed_admin_only)
+    exact_network = settings.network == 'testnet11' or (
+        settings.network == 'mainnet' and getattr(settings, 'mainnet_confirmed_admin_only', False) is True
+    )
     if (not exact_network or body.kind!='PUBLICATION_APPROVAL' or body.generation_id!=settings.deployment_generation_id
             or body.digest!=settings.generation_valuation_request_digest or body.statutes is None
             or body.statutes.record_kind!='COLLECTION' or body.proposal_kind!='STATUTES'):
