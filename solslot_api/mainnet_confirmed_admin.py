@@ -35,7 +35,7 @@ def allowed(method,path):
             '/admin/generation/consents/collection-valuation/prepare'} or bool(
             re.fullmatch(r'/admin/generation/consents/0x[0-9a-f]{64}/sign',path))
     return method=='GET' and (path in {'/admin/auth/session','/admin/generation/consents'} or bool(
-        re.fullmatch(r'/admin/generation/consents/0x[0-9a-f]{64}',path)))
+        re.fullmatch(r'/admin/generation/consents/0x[0-9a-f]{64}(?:/opening-status)?',path)))
 
 
 class ConfirmedRoutes:
