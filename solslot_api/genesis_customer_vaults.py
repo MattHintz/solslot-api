@@ -109,6 +109,7 @@ class GenesisCustomerVaults:
                             raise ValueError('genesis custody changed during verification')
                     self.observations[vault.launcher] = (int(runtime.clock()), evidence)
                 self.check_registry(runtime.registry, vault, register=register)
+                return self.observations[vault.launcher][1]
             except (*NODE_ERRORS, RuntimeError) as exc:
                 self.observations.pop(vault.launcher, None)
                 raise PublicRegistrationError('CUSTOMER_REGISTRATION_TEMPORARILY_UNAVAILABLE',

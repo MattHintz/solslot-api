@@ -34,14 +34,15 @@ class CurrentIdentityScope:
             'registrationId':self.registration_id}
 
     def require_record(self,record):
-        if (record.get('vaultLauncherId')!=self.launcher or record.get('network')!='testnet11'
+        if (record.get('vaultLauncherId')!=self.launcher or record.get('network')!=self.profile.network
                 or record.get('identityDeployment')!=self.enrollment_binding
                 or record.get('enrollmentPermit') is not None
                 or record.get('permitIssuerSignature') is not None
                 or record.get('permitIssuanceStatus') is not None
                 or (record.get('receipt') or {}).get('genesisArtifactHash') is not None
                 or (record.get('receipt') is not None and (
-                    record['receipt'].get('generationId')!=self.profile.generation_id
+                    (self.profile.network=='mainnet' and record['receipt'].get('network')!='mainnet')
+                    or record['receipt'].get('generationId')!=self.profile.generation_id
                     or record['receipt'].get('identityProfileHash')!=self.profile.commitment))
                 or record.get('bridgePolicyHash')!=self.profile.bridge_policy_hash):
             raise ValueError('CURRENT_ID_ENROLLMENT_GENERATION_CHANGED')
@@ -53,7 +54,7 @@ def current_identity_scope(settings=None,launcher=None):
     if value is None:return None
     now=int(value.clock())
     if (not 0<=now-value.checked_at<=60 or
-            (settings is not None and (settings.network!='testnet11' or
+            (settings is not None and (settings.network!=value.profile.network or
                 settings.deployment_generation_id!=value.profile.generation_id)) or
             (launcher is not None and launcher!=value.launcher)):
         raise ValueError('CURRENT_ID_REQUEST_CONTEXT_CHANGED')
@@ -85,7 +86,8 @@ def current_identity_settings(settings, profile, *, runtime=None):
 @contextmanager
 def current_identity_request(settings,profile,launcher,customers,*,runtime,clock=time.time,require_fresh=True):
     if (not isinstance(profile,CurrentCustomerIdentityProfile) or _scope.get() is not None
-            or settings.alpha_writes_enabled is not False):
+            or settings.network!=profile.network or settings.alpha_writes_enabled is not False
+            or (profile.network=='mainnet' and not getattr(settings,'mainnet_customer_identity_only',False))):
         raise ValueError('CURRENT_ID_REQUEST_CONTEXT_UNAVAILABLE')
     from .generation_customer_context import current_customer_launch_bindings
     profile.require_native(current_customer_launch_bindings(settings,customers.index,now=int(clock())))

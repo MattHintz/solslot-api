@@ -61,13 +61,17 @@ def load_customer_policy(path, expected_hash, generation, *, now, allow_expired_
     return policy.validate(generation,validation_time),data['fundingPuzzleHash']
 
 
-def protected_customer_faucet(path):
+def protected_customer_faucet(path, *, network='testnet11'):
+    if network not in ('testnet11','mainnet'):
+        raise ValueError('unsupported protected signer network')
     descriptor=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
     try:
         metadata=os.fstat(descriptor)
         if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid not in (0,os.geteuid())
                 or stat.S_IMODE(metadata.st_mode)&0o027 or metadata.st_size not in (64,65,66,67)):
             raise ValueError('customer signer needs a protected runtime key file')
+        if network=='mainnet' and (stat.S_IMODE(metadata.st_mode)&0o077 or metadata.st_nlink!=1):
+            raise ValueError('Mainnet funding requires its protected identity credential')
         with os.fdopen(descriptor,'r',closefd=False) as source:
             secret=source.read(68).strip()
         if re.fullmatch(r'(?:0x)?[0-9a-fA-F]{64}',secret) is None:
@@ -75,7 +79,7 @@ def protected_customer_faucet(path):
         # The retained funding account stores a serialized master BLS key,
         # not entropy to feed through key_gen again. The reviewed public
         # puzzle below independently checks the exact derived account.
-        return Faucet.from_master_private_key_hex(secret,'testnet11')
+        return Faucet.from_master_private_key_hex(secret,network)
     finally:
         os.close(descriptor)
 

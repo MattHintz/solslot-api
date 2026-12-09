@@ -1034,6 +1034,7 @@ class Settings(BaseSettings):
     launch_control_enabled: bool = False
     mainnet_confirmed_admin_only: bool = False
     mainnet_customer_registration_only: bool = False
+    mainnet_customer_identity_only: bool = False
     mainnet_founder_enrollment_only: bool = False
     mainnet_founder_allocation_path: str | None = None
     mainnet_founder_allocation_hash: str | None = Field(default=None, pattern=r"^0x[0-9a-f]{64}$")
@@ -1753,6 +1754,12 @@ class Settings(BaseSettings):
         if self.mainnet_confirmed_admin_only:
             from .mainnet_confirmed_admin import validate_profile
             validate_profile(self)
+        if self.mainnet_customer_identity_only and (
+                self.network!='mainnet' or not self.deployment_generation_id or not self.generation_customer_enabled
+                or self.mainnet_customer_registration_only or self.mainnet_founder_enrollment_only or self.mainnet_confirmed_admin_only
+                or self.alpha_writes_enabled or self.generation_customer_purchase_enabled or self.generation_execution_enabled
+                or self.generation_launch_enabled or self.minting_enabled or self.protocol_fee_funding_enabled):
+            raise ValueError('Mainnet customer ID requires its own isolated identity process')
         if self.mainnet_customer_registration_only and (
                 self.network != 'mainnet' or self.mainnet_founder_enrollment_only
                 or self.mainnet_confirmed_admin_only or not self.deployment_generation_id
@@ -1773,7 +1780,7 @@ class Settings(BaseSettings):
         generation_bytes(self.deployment_generation_id)
         if self.network != 'testnet11' and not (
                 self.mainnet_founder_enrollment_only or self.mainnet_confirmed_admin_only
-                or self.mainnet_customer_registration_only):
+                or self.mainnet_customer_registration_only or self.mainnet_customer_identity_only):
             raise ValueError('replacement generations require Chia Testnet11')
         # Explicit owned outputs only. Do not rewrite source evidence, keys,
         # private documents, recovery locations or the read-only old archive.
