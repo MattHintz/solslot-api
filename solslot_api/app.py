@@ -288,6 +288,8 @@ async def lifespan(app: FastAPI):
     validate_runtime_environment_namespace()
     validate_secret_env_file_permissions()
     settings = get_settings()
+    if settings.mainnet_customer_identity_only:
+        raise RuntimeError('Run the isolated Mainnet customer identity ASGI service')
     if settings.checkout_lifecycle_worker_enabled:
         from .checkout_lifecycle import worker_activation
         worker_activation(load_signed_public_artifact(settings), settings.runtime_environment + '-alpha')

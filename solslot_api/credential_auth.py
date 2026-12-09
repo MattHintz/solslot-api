@@ -158,10 +158,9 @@ def vault_session_fingerprint(session_id: str) -> str | None:
 def verify_vault_session(
     settings: Settings,
     request: Request,
-    vault_launcher_id: str,
+    vault_launcher_id: str | None,
     *, allow_recovery: bool = False,
 ) -> VerifiedVaultSession:
-    vault = normalize_hex32(vault_launcher_id, "vaultLauncherId")
     token = request.cookies.get(VAULT_SESSION_COOKIE)
     authorization = request.headers.get("authorization", "")
     if not token and authorization.startswith("Bearer "):
@@ -189,6 +188,13 @@ def verify_vault_session(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="The vault-owner session is invalid.",
         ) from exc
+    supplied = claims.get("vaultLauncherId") if vault_launcher_id is None else vault_launcher_id
+    if not isinstance(supplied,str):
+        raise HTTPException(403,detail='The vault-owner session does not identify a vault.')
+    try:
+        vault = normalize_hex32(supplied, "vaultLauncherId")
+    except ValueError as exc:
+        raise HTTPException(403,detail='The vault-owner session does not identify a vault.') from exc
     if (
         claims.get("vaultLauncherId") != vault
         or claims.get("network") != settings.network

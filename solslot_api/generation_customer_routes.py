@@ -192,11 +192,35 @@ async def current_session(launcher:Identity,request:Request,response:Response,
     response.headers['Cache-Control']='no-store'
     runtime=_runtime(request,settings)
     owner=verify_vault_session(settings,request,launcher)
+    return await _current_owner_session(runtime,launcher,owner,settings)
+
+
+@registration_sessions.get('')
+async def resume_current_session(request:Request,response:Response,settings:Annotated[Settings,Depends(get_settings)]):
+    from .credential_auth import verify_vault_session
+    headers={'Cache-Control':'private, no-store','Vary':'Cookie'}
+    if not request.cookies.get(VAULT_SESSION_COOKIE):
+        raise HTTPException(401,detail='A signed-in vault owner is required.',headers=headers)
+    response.headers.update(headers)
+    try:
+        owner=verify_vault_session(settings,request,None)
+        return await _current_owner_session(_runtime(request,settings),owner.vault_launcher_id,owner,settings)
+    except HTTPException as exc:
+        exc.headers={**(exc.headers or {}),**headers}
+        raise
+
+
+async def _current_owner_session(runtime,launcher,owner,settings):
     try:
         genesis=runtime.genesis_launcher(launcher) if settings.network=='mainnet' else None
         if genesis:
             await runtime.genesis_vaults.observe(runtime,genesis)
-        snapshot=runtime.current_vault_snapshot(launcher)
+        try:
+            snapshot=runtime.current_vault_snapshot(launcher)
+        except ValueError as exc:
+            if settings.network!='mainnet' or str(exc)!='CURRENT_CUSTOMER_CUSTODY_OBSERVATION_UNAVAILABLE':
+                raise
+            snapshot=await runtime.login_snapshot(launcher)
         if (snapshot['authType']!=owner.auth_type or
                 snapshot['owner'].lower()!=owner.owner_key.lower()):
             raise ValueError('CURRENT_CUSTOMER_SESSION_OWNER_CHANGED')

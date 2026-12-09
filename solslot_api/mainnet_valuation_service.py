@@ -22,7 +22,7 @@ class ChainReader(RegistrationCoinset):
         '/get_network_info', '/get_aggsig_additional_data', '/get_blockchain_state',
         '/get_block_record_by_height', '/get_block_record', '/get_puzzle_and_solution',
         '/get_coin_record_by_name', '/get_coin_records_by_parent_ids',
-        '/get_coin_records_by_puzzle_hash',
+        '/get_coin_records_by_puzzle_hash', '/get_fee_estimate', '/get_mempool_items_by_coin_name',
     })
 
     async def _post(self, path, body):
@@ -63,5 +63,7 @@ def create_app() -> FastAPI:
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=['solslot.com', '127.0.0.1', 'localhost'])
     app.include_router(authentication)
     app.include_router(consents)
+    from .mainnet_valuation_holder_routes import router as holder_reviews
+    app.include_router(holder_reviews)
     app.include_router(opening_status)
     return app

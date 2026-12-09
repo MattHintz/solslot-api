@@ -54,6 +54,11 @@ def cached_holder_selection(index,preparation,now):
     if (p.generation_id!=status['generationId']
             or bytes32.from_hexstr(p.manifest_hash)!=index.anchor.issuance.preparation_manifest_hash):
         raise ValueError('recipient catalog differs from the frozen issuance')
+    return holder_selection(chain, p, status['generationId'], 'testnet11', status['lastCheckedAt'],
+        {k:status['snapshot']['chainEvidence'][k]['coinId'] for k in ('registry','governance','holdings')})
+
+
+def holder_selection(chain,p,generation,network,checked_at,inputs):
     tree,_=chain.holdings.state;gov=chain.governance.state
     snapshot=chain.snapshots[gov.active.proposal_id][0] if gov.active else tree
     names={row.custody.launcher_id:row.name for row in p.administrators}
@@ -65,8 +70,8 @@ def cached_holder_selection(index,preparation,now):
         if holding.kind==HoldingKind.LOCKED_HOLDER and holding.lock_id not in gov.closed.keys:continue
         rows.append({'coinId':h(identity),'vaultLauncherId':h(custody.launcher_id),'name':names[h(custody.launcher_id)],
             'ownerPuzzleHash':h(holding.owner_hash),'amount':holding.amount})
-    return {'generationId':status['generationId'],'network':'testnet11','checkedAt':status['lastCheckedAt'],
-        'expectedInputs':{k:status['snapshot']['chainEvidence'][k]['coinId'] for k in ('registry','governance','holdings')},
+    return {'generationId':generation,'network':network,'checkedAt':checked_at,
+        'expectedInputs':inputs,
         'proposalId':h(gov.active.proposal_id) if gov.active else None,
         'snapshotRoot':h(snapshot.root.hash),'eligibleSupply':snapshot.root.eligible,
         'votingClosesAt':gov.active.voting_closes_at if gov.active else None,

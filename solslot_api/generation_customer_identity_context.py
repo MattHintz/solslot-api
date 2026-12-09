@@ -87,6 +87,8 @@ class CurrentCustomerIdentityProfile(PreparationModel):
 
     def require_native(self,bindings):
         bindings.validate()
+        if self.network != bindings.network:
+            raise ValueError("identity profile belongs to another custody network")
         fields={'generation_id':bindings.generation,'preparation_manifest':bindings.preparation_manifest,
             'pool_launcher_id':bindings.pool_launcher,'vault_module_hash':bindings.vault_module,
             'bridge_policy_hash':bindings.bridge_policy}
@@ -117,23 +119,31 @@ class CurrentCustomerIdentityProfile(PreparationModel):
             'legacyVaultsAdmitted':False,'legacyReceiptsAdmitted':False}
 
 
+class MainnetCustomerIdentityProfile(CurrentCustomerIdentityProfile):
+    network: Literal['mainnet']
+
+
 def load_current_identity_profile(settings,index,*,now):
     """Pure configuration/native-index read. No EVM call, key, store or spend."""
     if not getattr(settings,'generation_customer_identity_enabled',False):return None
-    if (settings.network!='testnet11' or not getattr(settings,'generation_customer_enabled',False)
+    if (settings.network not in ('testnet11','mainnet') or not getattr(settings,'generation_customer_enabled',False)
             or getattr(settings,'alpha_writes_enabled',False)):
-        raise ValueError('current identity requires the separate Testnet generation boundary')
+        raise ValueError('current identity requires the selected current generation boundary')
     profile=read_current_identity_profile(settings.generation_customer_identity_profile_path,
-        settings.generation_customer_identity_profile_hash)
+        settings.generation_customer_identity_profile_hash, network=settings.network)
     from .generation_customer_context import current_customer_launch_bindings
     return profile.require_native(current_customer_launch_bindings(settings,index,now=now))
 
 
-def read_current_identity_profile(path, expected_hash):
+def read_current_identity_profile(path, expected_hash, *, network='testnet11'):
     from .generation_index import _bounded_file
     raw = _bounded_file(path, 65536)
     if '0x' + sha256(raw).hexdigest() != expected_hash:
         raise ValueError('current identity profile differs from its frozen release')
+    if network == 'mainnet':
+        return MainnetCustomerIdentityProfile.model_validate_json(raw)
+    if network != 'testnet11':
+        raise ValueError('unsupported identity profile network')
     return CurrentCustomerIdentityProfile.model_validate_json(raw)
 
 
@@ -142,7 +152,7 @@ def validated_previous_identity_profile(settings, current):
     expected=getattr(settings,'generation_customer_identity_previous_profile_hash','')
     if not path and not expected:return None
     if not path or not expected:raise ValueError('CURRENT_ID_PREVIOUS_PROFILE_UNAVAILABLE')
-    previous=read_current_identity_profile(path,expected)
+    previous=read_current_identity_profile(path,expected,network=current.network)
     stable=('network','generation_id','preparation_manifest','pool_launcher_id','vault_module_hash',
         'bridge_policy_hash','validator_public_keys','validator_threshold','bridge_coins',
         'evm_chain_id','trusted_direct_relayer')

@@ -85,6 +85,70 @@ class CurrentCustomerIdentityRuntime:
         self.relay_observations={}
         self.health={'status':'RECONCILING','lastCheckedAt':None,'pendingCount':0}
         self.compatibility={'status':'NOT_CHECKED','checkedAt':None}
+        self._capacity_lock=asyncio.Lock()
+        self._capacity=None
+
+    async def check_mainnet_issuers(self, profile):
+        from .validator_quorum import _private_validator_client, ValidatorHealthResponse
+        from urllib.parse import urlsplit
+        urls=self.settings.zkpassport_validator_urls
+        if (len(urls)!=3 or len(set(urls))!=3 or any(urlsplit(url).scheme!='https' for url in urls)):
+            raise ValueError('CURRENT_ID_VALIDATOR_QUORUM_UNAVAILABLE')
+        async with _private_validator_client(self.settings) as client:
+            async def matches(slot,url):
+                response=await client.get(url.rstrip('/')+'/health')
+                response.raise_for_status()
+                health=ValidatorHealthResponse.model_validate(response.json())
+                return (health.status=='healthy' and health.signerIndex==slot and health.network==profile.network
+                    and health.validatorPubkey.lower()==profile.validator_public_keys[slot]
+                    and health.ledgerReady and health.evmChainId==profile.evm_chain_id
+                    and health.bridgePolicyHash.lower()==profile.bridge_policy_hash
+                    and health.currentIdentityConfigured and health.currentIdentityGeneration==profile.generation_id
+                    and health.currentIdentityProfileHash==profile.commitment)
+            results=await asyncio.gather(*(matches(slot,url) for slot,url in enumerate(urls)),return_exceptions=True)
+        if sum(value is True for value in results)<profile.validator_threshold:
+            raise ValueError('CURRENT_ID_VALIDATOR_QUORUM_UNAVAILABLE')
+
+    async def has_enrollment_capacity(self, profile):
+        """Probe only the finite reviewed bridge and subsidy inputs; never reserve or sign here."""
+        if self.authority is None or self.fee_submitter is None or self.funding_store is None:
+            return False
+        from .generation_coin_evidence import read_confirmed_coin
+        async with self._capacity_lock:
+            now=int(self.clock())
+            policy=self.authority
+            key=(profile.commitment,policy.fee_coin_ids,policy.funding_puzzle_hash)
+            if self._capacity is None or self._capacity[0]!=key or not 0<=now-self._capacity[1]<15:
+                gate=asyncio.Semaphore(4)
+                async def checked(identity):
+                    async with gate:
+                        record=await self.customers.provider.get_coin_record_by_name_primary(identity)
+                    if record is None:return None
+                    evidence=read_confirmed_coin(record,bytes32.from_hexstr(identity))
+                    return (evidence.coin,record) if not evidence.spent_height else None
+                bridge_ids={row.coin_id for row in profile.bridge_coins}
+                ids=sorted(bridge_ids|set(policy.fee_coin_ids))
+                try:
+                    async with asyncio.timeout(8):
+                        results=await asyncio.gather(*(checked(identity) for identity in ids),return_exceptions=True)
+                    bridges=set();fees=[]
+                    for identity,result in zip(ids,results,strict=True):
+                        if not isinstance(result,tuple):continue
+                        coin,record=result
+                        if (identity in bridge_ids and coin.amount==1 and
+                                coin.puzzle_hash==bytes32.from_hexstr(profile.bridge_policy_hash)):
+                            bridges.add(identity)
+                        if (identity in policy.fee_coin_ids and
+                                coin.puzzle_hash==bytes32.from_hexstr(policy.funding_puzzle_hash)):
+                            fees.append(record)
+                    self._capacity=(key,now,bridges,fees)
+                except TimeoutError:
+                    self._capacity=(key,now,set(),[])
+            _,_,bridges,fees=self._capacity
+            # Other processes or a just-completed request can take the last
+            # reviewed input between node polls. Always reread the reservations.
+            return bool(bridges-self.ledger.enrollment_bridge_coin_ids() and
+                self.fee_submitter.faucet.select_coin(fees,min_amount=1,max_amount=policy.maximum_fee_parent_mojos))
 
     def compatibility_ready(self, profile):
         value=getattr(self,'compatibility',{})
@@ -106,13 +170,15 @@ class CurrentCustomerIdentityRuntime:
             if self.compatibility_ready(profile):return
             if value.get('status')=='UNAVAILABLE':raise ValueError(value['code'])
         try:
-            self.compatibility=await run_in_threadpool(read_current_identity_compatibility,
+            observed=await run_in_threadpool(read_current_identity_compatibility,
                 self.settings,profile,int(self.clock()))
+            if profile.network=='mainnet':
+                await self.check_mainnet_issuers(profile)
+            self.compatibility=observed
             if not self.compatibility_ready(profile):raise ValueError('CURRENT_ID_COMPATIBILITY_UNAVAILABLE')
         except Exception as exc:
-            code=('CURRENT_ID_EVM_PROOF_VERSION_UNSUPPORTED'
-                if isinstance(exc,ValueError) and str(exc)=='CURRENT_ID_EVM_PROOF_VERSION_UNSUPPORTED'
-                else 'CURRENT_ID_COMPATIBILITY_UNAVAILABLE')
+            code=str(exc) if isinstance(exc,ValueError) and str(exc) in (
+                'CURRENT_ID_EVM_PROOF_VERSION_UNSUPPORTED','CURRENT_ID_VALIDATOR_QUORUM_UNAVAILABLE') else 'CURRENT_ID_COMPATIBILITY_UNAVAILABLE'
             self.compatibility={'status':'UNAVAILABLE','checkedAt':int(self.clock()),
                 'profileHash':profile.commitment,'code':code}
             raise ValueError(code) from exc
@@ -157,6 +223,7 @@ class CurrentCustomerIdentityRuntime:
         receipt = (record or {}).get('receipt')
         if (not isinstance(binding, dict) or not isinstance(receipt, dict)
                 or owner.owner_key.lower() != snapshot['owner'].lower() or owner.auth_type != snapshot['authType']
+                or (current.network=='mainnet' and (record.get('network')!='mainnet' or receipt.get('network')!='mainnet'))
                 or snapshot['generationId'] != current.generation_id
                 or not isinstance(binding.get('identityProfileHash'), str)
                 or not re.fullmatch(r'0x[0-9a-f]{64}', binding['identityProfileHash'])
@@ -196,14 +263,23 @@ class CurrentCustomerIdentityRuntime:
                     else 'AWAITING_STAMP_RECONCILIATION')
         return {**record, 'stampRecoveryState': recovery}
 
+    async def observed_origin(self, launcher):
+        if self.settings.network=='mainnet':
+            founder=self.customers.genesis_launcher(launcher)
+            if founder is not None:
+                native=await self.customers.genesis_vaults.observe(self.customers,founder,register=False,fresh=True)
+                return native,founder.initial
+        identity,_=self.customers.store.registered_vault(launcher)
+        native=await self.customers.observe_current_vault(identity)
+        operation=saved_customer_operation(self.customers.store,self.customers.journal,identity)
+        if operation is None:raise ValueError('CURRENT_ID_REGISTERED_CREATION_MISSING')
+        _,_,initial=validate_customer_bundle(self.customers.journal.protocol_bundle(operation['operationId']),operation['review'])
+        return native,initial
+
     async def request_reads(self, launcher, *, include_event=True, all_bridges=False, transaction_hash=None):
         existing=self.ledger.get_enrollment(launcher)
         profile=select_record_identity_profile(self.settings,self.profile(),existing)
-        registered,_=self.customers.store.registered_vault(launcher)
-        native=await self.customers.observe_current_vault(registered)
-        operation=saved_customer_operation(self.customers.store,self.customers.journal,registered)
-        if operation is None:raise ValueError('CURRENT_ID_REGISTERED_CREATION_MISSING')
-        _,_,initial=validate_customer_bundle(self.customers.journal.protocol_bundle(operation['operationId']),operation['review'])
+        native,initial=await self.observed_origin(launcher)
         initial_id='0x'+initial.name().hex()
         with current_identity_request(self.settings,profile,launcher,self.customers,runtime=object(),
                 clock=self.clock,require_fresh=False) as scope:
@@ -249,12 +325,14 @@ class CurrentCustomerIdentityRuntime:
             if existing is not None:
                 scope.require_record(existing)
                 return _public_record(existing)
+            if reads.profile.network=='mainnet' and not await self.has_enrollment_capacity(reads.profile):
+                raise ValueError('CURRENT_ID_ENROLLMENT_CAPACITY_UNAVAILABLE')
             used=self.ledger.enrollment_bridge_coin_ids()
             candidates=_bridge_coin_candidates(scope.settings,bridge_policy_hash=reads.profile.bridge_policy_hash)
             for coin in candidates:
                 if coin.coin_id in used:continue
                 now=int(self.clock())
-                record=EnrollmentRecord(vaultLauncherId=launcher,network='testnet11',policyVersion=2,status='reserved',
+                record=EnrollmentRecord(vaultLauncherId=launcher,network=reads.profile.network,policyVersion=2,status='reserved',
                     bridgePolicyHash=reads.profile.bridge_policy_hash,bridgeParentId=coin.parent_id,
                     bridgeAmount=1,bridgeCoinId=coin.coin_id,createdAt=now,updatedAt=now,identityDeployment=scope.enrollment_binding)
                 try:
@@ -287,13 +365,12 @@ class CurrentCustomerIdentityRuntime:
 
     async def sync_evm(self,launcher):
         from .zkpassport_enrollments import _fetch_verified_evm_attestation,VaultCredentialReceipt,EnrollmentRecord,AttestationProof
+        saved=self.ledger.get_relay_transaction(launcher)
+        if saved is None:return
+        await self.observed_origin(launcher)
         record=self.cached(launcher)
         if record is None or record['status']!='reserved':return
         profile=select_record_identity_profile(self.settings,self.profile(),record)
-        saved=self.ledger.get_relay_transaction(launcher)
-        if saved is None:return
-        identity,_=self.customers.store.registered_vault(launcher)
-        await self.customers.observe_current_vault(identity)
         event=await run_in_threadpool(_fetch_verified_evm_attestation,current_identity_settings(self.settings,profile),
             transaction_hash=saved['tx_hash'],expected_vault_launcher_id=launcher,current_profile=profile)
         snapshot=self.customers.current_vault_snapshot(launcher)
@@ -306,7 +383,7 @@ class CurrentCustomerIdentityRuntime:
             owner_key=snapshot['owner'],bridge_coin_id=event.bridge_coin_id)
         now=int(self.clock())
         receipt=VaultCredentialReceipt(generationId=profile.generation_id,identityProfileHash=profile.commitment,
-            vaultLauncherId=launcher,network='testnet11',policyVersion=2,
+            vaultLauncherId=launcher,network=profile.network,policyVersion=2,
             identityAttestRoot=event.identity_attest_root,attestationLeafHash=event.attestation_leaf_hash,
             attestationProof=AttestationProof(bitpath=0,siblings=[]),scopedNullifier=event.scoped_nullifier,
             nullifierType=event.nullifier_type,serviceScopeHash=event.service_scope_hash,
@@ -363,7 +440,10 @@ class CurrentCustomerIdentityRuntime:
 
     async def run(self):
         while True:
-            try:await self.run_once()
+            try:
+                from .mainnet_registration_provider import registration_chain_scope
+                async with registration_chain_scope(self.customers.provider):
+                    await self.run_once()
             except Exception:self.health={'status':'UNAVAILABLE','lastCheckedAt':int(self.clock()),'pendingCount':1}
             await asyncio.sleep(5 if self.health['pendingCount'] else 30)
 

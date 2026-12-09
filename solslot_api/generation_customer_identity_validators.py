@@ -27,11 +27,11 @@ from .validator_quorum import CurrentIdentityClaim, ValidatorSignatureResponse
 
 
 def selected_current_identity_profile(settings):
-    if (not settings.generation_customer_identity_enabled or settings.network != 'testnet11'
+    if (not settings.generation_customer_identity_enabled or settings.network not in ('testnet11', 'mainnet')
             or not settings.deployment_generation_id):
         raise ValueError('CURRENT_ID_SIGNER_DISABLED')
     profile = read_current_identity_profile(settings.generation_customer_identity_profile_path,
-        settings.generation_customer_identity_profile_hash)
+        settings.generation_customer_identity_profile_hash, network=settings.network)
     addresses = {c.role: c.address for c in profile.contracts}
     if (profile.network != settings.network or profile.generation_id != settings.deployment_generation_id
             or list(profile.validator_public_keys) != settings.roster_pubkeys
@@ -53,7 +53,7 @@ def verified_identity_owner(claim, *, expected_network):
             raise ValueError('authorization hash differs')
         if claim.owner_auth_type == AUTH_TYPE_SECP256K1:
             typed = eip712_typed_data_for_vault_spend(b'z', bytes32.from_hexstr(claim.identity_attest_root),
-                bytes32.from_hexstr(claim.current_vault_coin_id))
+                bytes32.from_hexstr(claim.current_vault_coin_id), network=expected_network)
             recovered = recover_evm_signer(typed, claim.owner_authorization)
             if recovered.address.lower() != claim.owner_key.lower():
                 raise ValueError('owner differs')
@@ -79,11 +79,11 @@ async def verify_current_identity_vault(claim, *, bindings, profile, provider):
                 and row.parent_id == claim.bridge_parent_id for row in profile.bridge_coins)):
         raise ValueError('CURRENT_ID_CLAIM_PROFILE_CHANGED')
     profile.require_native(bindings)
-    if (await provider.get_network_info_primary()).get('network_name') != profile.network:
-        raise ValueError('CURRENT_ID_PRIMARY_NETWORK_CHANGED')
+    from .native_admin_identity import check_primary_network
+    await check_primary_network(provider, profile.network)
     owner = verified_identity_owner(claim, expected_network=profile.network)
     launcher = bytes32.from_hexstr(claim.vault_launcher_id)
-    expected_inner = vault_inner(vault_launcher_id=launcher, owner_pubkey=owner,
+    expected_inner = vault_inner(network=profile.network, vault_launcher_id=launcher, owner_pubkey=owner,
         auth_type=claim.owner_auth_type, members_merkle_root=one_leaf_merkle_root(owner),
         pool_launcher_id=bindings.pool_launcher, zkpassport_bridge_policy_hash=bindings.bridge_policy)
     async def read(coin_id):
@@ -111,10 +111,11 @@ async def verify_current_identity_vault(claim, *, bindings, profile, provider):
 
 
 def _verify_event(settings, profile, claim):
-    from .config import Settings
+    from types import SimpleNamespace
     from .zkpassport_enrollments import _fetch_verified_evm_attestation
-    selected = Settings(runtime_environment='test', network='testnet11',
-        deployment_generation_id=profile.generation_id, alpha_writes_enabled=False,
+    # An independent signer reads the EVM receipt with its own validated RPC and profile.
+    selected = SimpleNamespace(network=profile.network, deployment_generation_id=profile.generation_id,
+        alpha_writes_enabled=False,
         zkpassport_evm_rpc_url=settings.evm_rpc_url, zkpassport_evm_chain_id=profile.evm_chain_id,
         zkpassport_evm_min_confirmations=settings.evm_min_confirmations,
         zkpassport_policy_version=2,
@@ -156,9 +157,9 @@ async def verify_current_identity_claim(settings, claim, claim_hash, *, provider
     from .generation_chain_evidence import resolve_generation_chain, current_evidence_unchanged
     from .generation_customer_context import customer_bindings_from_evidence
     bound = generation_settings(settings)
-    anchor = load_generation_read_anchor(bound)
+    anchor = load_generation_read_anchor(bound, include_mainnet=profile.network == 'mainnet')
     evidence = await resolve_generation_chain(anchor, provider=provider)
-    bindings = customer_bindings_from_evidence(read_generation_preparation(bound), anchor, evidence)
+    bindings = customer_bindings_from_evidence(read_generation_preparation(bound, include_mainnet=profile.network == 'mainnet'), anchor, evidence)
     records = await verify_current_identity_vault(claim, bindings=bindings, profile=profile, provider=provider)
     await run_in_threadpool(_verify_event, settings, profile, claim)
     for record in records:

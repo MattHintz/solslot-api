@@ -1,0 +1,193 @@
+"""Review and optionally save the exact zero-fee valuation operation on the private desk host."""
+import argparse
+import asyncio
+import json
+import os
+import re
+import tempfile
+import time
+from pathlib import Path
+
+from chia_rs.sized_bytes import bytes32
+from solslot_puzzles.generation_transactions import anchor_vote, finalize_vote
+
+from .generation_chain_evidence import current_evidence_unchanged, resolve_generation_chain
+from .generation_consents import ConsentRequest
+from .generation_execution import _confirmed_coin
+from .generation_holder_ballots import build_holder_operation
+from .generation_storage import generation_path
+from .mainnet_registration_provider import synced_peak
+from .mainnet_valuation_status import opening_state
+from .native_admin_identity import check_primary_network
+from .protocol_admission import (
+    admission_conditions, mempool_fee_floor, primary_admission_state, require_absolute_admission,
+    require_relative_admission,
+)
+
+ACTIONS = {'open': 'OPEN_PROPOSAL', 'cast': 'CAST_VOTE', 'anchor': 'ANCHOR_VOTE', 'finalize': 'FINALIZE_VOTE'}
+
+
+def package_id(value):
+    if not re.fullmatch(r'0x[0-9a-f]{64}', value):
+        raise argparse.ArgumentTypeError('expected a full lowercase package identifier')
+    return value
+
+
+async def build_valuation_operation(publication, action, ballot, *, anchor, provider, consents, holders,
+                                    pinned_digest, clock=time.time):
+    if action not in ACTIONS or bool(ballot) != (action in ('open', 'cast')):
+        raise ValueError('Open and cast require the exact holder package; maintenance uses the confirmed proposal')
+    consent = consents.document(publication)
+    body = ConsentRequest.model_validate(consent['request'])
+    review = consent['review']
+    if (consents.network != 'mainnet' or anchor.network != 'mainnet' or review['network'] != 'mainnet'
+            or body.digest != pinned_digest or review['requestDigest'] != pinned_digest
+            or bytes32.from_hexstr(consents.generation_id) != anchor.issuance.generation
+            or body.generation_id != consents.generation_id or body.kind != 'PUBLICATION_APPROVAL'
+            or body.proposal_kind != 'STATUTES' or not body.statutes or body.statutes.record_kind != 'COLLECTION'
+            or body.fee_cap_mojos != 0):
+        raise ValueError('The selected Mainnet collection review does not match the configured zero-fee publication')
+    chain = await resolve_generation_chain(anchor, provider=provider)
+    stage, _ = opening_state(chain, review, int(clock()))
+    if chain.network != 'mainnet' or chain.governance.state.sgt.generation != anchor.issuance.generation:
+        raise ValueError('Confirmed chain does not match the selected generation')
+    expected_stage = {'open': None, 'cast': 'VOTING', 'anchor': 'CONFIRMING_OPENING', 'finalize': 'AWAITING_FINALIZATION'}
+    if stage != expected_stage[action]:
+        raise ValueError('The exact proposal has not reached this operation or already completed it')
+    if ballot:
+        if holders is None or holders.network != 'mainnet' or holders.generation_id != consents.generation_id:
+            raise ValueError('The matching private holder journal is required')
+        saved = holders.document(ballot)
+        request = saved['request']
+        if (request['kind'] != ACTIONS[action] or request['proposalId'] != review['proposalId']
+                or saved['review']['proposal'] != review['proposal'] or request['feeCapMojos'] != 0
+                or request.get('consentPackageId') != (publication if action == 'open' else None)):
+            raise ValueError('The holder did not authorize this exact zero-fee proposal operation')
+        operation = await build_holder_operation(ballot, anchor=anchor, provider=provider, store=holders,
+                                                 consents=consents, clock=clock)
+    else:
+        governance = chain.governance.state
+        tip = chain.governance.verified_tip(chain.registry.state.governance_id, governance.inner())
+        if action == 'anchor':
+            coin, birth = await _confirmed_coin(provider, governance.active.clock_id)
+            operation, _ = anchor_vote(governance, tip, coin, birth)
+        else:
+            operation, _ = finalize_vote(governance, tip)
+    if operation.kind != ACTIONS[action] or operation.generation != anchor.issuance.generation:
+        raise ValueError('Assembled operation differs from the selected review')
+    if not await current_evidence_unchanged(chain, provider=provider):
+        raise ValueError('The confirmed governance inputs changed')
+    return operation.bundle(), review['proposalId']
+
+
+async def check_zero_fee(bundle, provider, target_seconds):
+    """Send only the native cost and individual coin IDs to the read provider."""
+    if sum(c.amount for c in bundle.removals()) != sum(c.amount for c in bundle.additions()):
+        raise ValueError('The assembled transaction spends a fee outside the approved zero-mojo ceiling')
+    await check_primary_network(provider, 'mainnet')
+    peak = synced_peak(await provider.get_blockchain_state_primary())
+    height = peak['height']
+    conditions = admission_conditions(bundle, height, 'mainnet', reviewed_network='mainnet')
+    cost = int(conditions.cost)
+    result = await provider.get_fee_estimate(cost=cost, target_times=[target_seconds], require_primary=True)
+    quoted_height, used, capacity, timestamp = primary_admission_state(result)
+    if result.get('target_times') != [target_seconds] or not height <= quoted_height <= height + 4:
+        raise ValueError('The current Mainnet cost quote is for another height or target')
+    if quoted_height != height:
+        conditions = admission_conditions(bundle, quoted_height, 'mainnet', reviewed_network='mainnet')
+        if int(conditions.cost) != cost:
+            raise ValueError('The native cost changed during preflight')
+    estimates = result.get('estimates')
+    if not isinstance(estimates, list) or len(estimates) != 1 or type(estimates[0]) is not int or estimates[0] < 0:
+        raise ValueError('The primary node did not return a valid fee estimate')
+    minimum = max(estimates[0], mempool_fee_floor(cost, used, capacity))
+    if minimum:
+        raise ValueError(f'Current fee preflight requires {minimum} mojos for {cost} cost. The approved cap is zero.')
+    require_absolute_admission(conditions, height=quoted_height, peak_time=timestamp)
+    await require_relative_admission(conditions, bundle, provider=provider, height=quoted_height,
+                                     peak_time=timestamp, network='mainnet')
+    if not await provider._primary_inputs_clear(bundle.to_json_dict()):
+        raise ValueError('A confirmed input is spent, pending, or unavailable')
+    await check_primary_network(provider, 'mainnet')
+    final_peak = synced_peak(await provider.get_blockchain_state_primary())
+    if final_peak['height'] != quoted_height:
+        raise ValueError('The quoted Mainnet peak changed during preflight; check the saved package again')
+    if quoted_height == height:
+        stable_hash = final_peak['header_hash']
+    else:
+        original = await provider.primary.get_block_record_by_height(height)
+        stable_hash = original['block_record']['header_hash'] if original.get('success') is True else None
+    if stable_hash != peak['header_hash']:
+        raise ValueError('Mainnet reorganized during preflight; reconcile the saved package again')
+    return {'spendBundleId': '0x' + bundle.name().hex(), 'cost': cost, 'feeMojos': 0,
+            'quoteHeight': quoted_height, 'quotePeakTimestamp': timestamp, 'targetSeconds': target_seconds}
+
+
+def write_private_bundle(destination, bundle):
+    """Create once. A retry can use the same exact bytes without overwriting another review."""
+    destination = Path(destination)
+    payload = (json.dumps(bundle.to_json_dict(), sort_keys=True, separators=(',', ':')) + '\n').encode()
+    output = tempfile.NamedTemporaryFile(dir=destination.parent, prefix='.valuation-', delete=False)
+    temporary = Path(output.name)
+    try:
+        with output:
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+        os.link(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+async def run(options):
+    from .config import get_settings
+    from .mainnet_valuation_service import create_app
+    settings = get_settings()
+    if not settings.mainnet_valuation_holder_reviews_enabled:
+        raise ValueError('The private Mainnet holder desk must be explicitly enabled')
+    required = [settings.generation_consents_db_path]
+    if options.ballot:
+        required.append(settings.generation_ballots_db_path)
+    for value in required:
+        path = Path(generation_path(value, settings.deployment_generation_id))
+        if not path.is_file() or path.is_symlink():
+            raise ValueError('The retained Mainnet journal is unavailable')
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        state = app.state
+        holders = state.generation_ballots if options.ballot else None
+        async with asyncio.timeout(180):
+            bundle, proposal = await build_valuation_operation(
+                options.publication, options.action, options.ballot, anchor=state.generation_index.anchor,
+                provider=state.coinset, consents=state.generation_consents, holders=holders,
+                pinned_digest=settings.generation_valuation_request_digest)
+            receipt = await check_zero_fee(bundle, state.coinset, settings.protocol_medium_fee_target_seconds)
+        with state.generation_admission.request_context():
+            if options.ballot and holders.status(options.ballot, int(time.time()))['stage'] != 'READY':
+                raise ValueError('Holder signature window ended during preflight')
+            if options.action == 'open' and state.generation_consents.status(options.publication, int(time.time()))['stage'] != 'READY':
+                raise ValueError('Publication authorization expired during preflight')
+            if options.output:
+                write_private_bundle(options.output, bundle)
+        return {**receipt, 'network': 'mainnet', 'generationId': settings.deployment_generation_id,
+                'proposalId': proposal, 'publicationId': options.publication, 'holderPackageId': options.ballot,
+                'action': ACTIONS[options.action], 'written': bool(options.output), 'submitted': False}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=tuple(ACTIONS))
+    parser.add_argument('--publication', required=True, type=package_id)
+    parser.add_argument('--ballot', type=package_id, help='saved, fully authorized OPEN or CAST holder package')
+    parser.add_argument('--output', type=Path, help='create a private Chia SpendBundle JSON at a new file path')
+    args = parser.parse_args()
+    if bool(args.ballot) != (args.action in ('open', 'cast')):
+        parser.error('supply --ballot for open and cast only')
+    try:
+        print(json.dumps(asyncio.run(run(args)), indent=2))
+    except (ValueError, OSError, RuntimeError) as exc:
+        parser.exit(1, f'{exc}\n')
+
+
+if __name__ == '__main__':
+    main()
