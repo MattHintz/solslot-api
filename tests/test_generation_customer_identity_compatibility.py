@@ -79,7 +79,7 @@ async def test_relay_error_remains_readable_to_existing_clients(monkeypatch):
     import solslot_api.enrollment_permit_runtime as permit
     monkeypatch.setattr(routes,'mutation',lambda *args:None)
     from unittest.mock import AsyncMock
-    monkeypatch.setattr(routes,'owner',AsyncMock(return_value=None))
+    monkeypatch.setattr(routes,'observed_owner',AsyncMock(return_value=None))
     monkeypatch.setattr(permit,'decode_enrollment',lambda _:SimpleNamespace(vault='0x'+'81'*32))
     async def rejected(*args,**kwargs):raise HTTPException(400,detail='Simulation reverted: UnsupportedProofVersion(0xprivate)')
     monkeypatch.setattr(routes,'runtime',lambda *args:SimpleNamespace(request_reads=rejected))

@@ -36,22 +36,24 @@ def runtime(request,settings):
     return value
 
 
-async def owner(request,settings,launcher):
+def owner(request,settings,launcher):
     verified=verify_vault_session(settings,request,launcher)
-    customers=customers_runtime(request,settings)
-    try:
-        snapshot=customers.current_vault_snapshot(launcher)
-    except ValueError as exc:
-        if settings.network!='mainnet' or str(exc)!='CURRENT_CUSTOMER_CUSTODY_OBSERVATION_UNAVAILABLE':
-            raise
-        # A signed-in owner may reconnect to a freshly started ID worker. Ordinary
-        # progress polling reuses the current native observation.
-        await runtime(request,settings).observed_origin(launcher)
-        snapshot=customers.current_vault_snapshot(launcher)
+    snapshot=customers_runtime(request,settings).current_vault_snapshot(launcher)
     if (verified.scope!='vault' or verified.owner_key.lower()!=snapshot['owner'].lower()
             or verified.auth_type!=snapshot['authType']):
         raise HTTPException(403,detail={'code':'CURRENT_ID_OWNER_CHANGED'})
     return verified
+
+
+async def observed_owner(request,settings,launcher):
+    try:
+        return owner(request,settings,launcher)
+    except ValueError as exc:
+        if settings.network!='mainnet' or str(exc)!='CURRENT_CUSTOMER_CUSTODY_OBSERVATION_UNAVAILABLE':
+            raise
+    # Only the identity worker restores missing custody observations on reconnect.
+    await runtime(request,settings).observed_origin(launcher)
+    return owner(request,settings,launcher)
 
 
 async def require_issuer(service,settings):
@@ -166,7 +168,7 @@ async def session(launcher:Identity,request:Request,response:Response,settings:C
     response.headers['Cache-Control']='private, no-store'
     try:
         runtime(request,settings)
-        verified=await owner(request,settings,launcher)
+        verified=await observed_owner(request,settings,launcher)
         return VaultSessionResponse(vaultLauncherId=launcher,authType=verified.auth_type,network=settings.network,
             expiresAt=verified.expires_at,scope='vault',generationId=settings.deployment_generation_id,
             sessionFingerprint=vault_session_fingerprint(verified.session_id))
@@ -177,7 +179,7 @@ async def session(launcher:Identity,request:Request,response:Response,settings:C
 async def enrollment(launcher:Identity,request:Request,response:Response,settings:Configured):
     response.headers['Cache-Control']='no-store'
     try:
-        service=runtime(request,settings);verified=await owner(request,settings,launcher);record=service.read_saved_progress(launcher,verified)
+        service=runtime(request,settings);verified=await observed_owner(request,settings,launcher);record=service.read_saved_progress(launcher,verified)
         if record is None:raise HTTPException(404,detail={'code':'CURRENT_ID_NOT_STARTED'})
         if saved_stamp_recovery_available(service,settings,launcher,record,verified):
             return {**record,'stampRecoveryAvailable':True}
@@ -189,7 +191,7 @@ async def enrollment(launcher:Identity,request:Request,response:Response,setting
 async def reserve(launcher:Identity,body:CurrentGeneration,request:Request,response:Response,settings:Configured):
     mutation(request,settings,body);response.headers['Cache-Control']='no-store'
     try:
-        service=runtime(request,settings);verified=await owner(request,settings,launcher)
+        service=runtime(request,settings);verified=await observed_owner(request,settings,launcher)
         await require_issuer(service,settings)
         if service.authority is None:raise ValueError('CURRENT_ID_NOT_AUTHORIZED')
         service.authority.require_live(service.profile(),int(service.clock()))
@@ -201,7 +203,7 @@ async def reserve(launcher:Identity,body:CurrentGeneration,request:Request,respo
 async def proof(launcher:Identity,body:ProofBody,request:Request,response:Response,settings:Configured):
     mutation(request,settings,body);response.headers['Cache-Control']='no-store'
     try:
-        service=runtime(request,settings);await owner(request,settings,launcher)
+        service=runtime(request,settings);await observed_owner(request,settings,launcher)
         existing=service.cached(launcher)
         if existing is not None and existing.get('receipt') is not None:
             receipt=existing['receipt']
@@ -224,7 +226,7 @@ async def proof(launcher:Identity,body:ProofBody,request:Request,response:Respon
 async def relay_challenge(launcher:Identity,body:ChallengeBody,request:Request,response:Response,settings:Configured):
     mutation(request,settings,body);response.headers['Cache-Control']='no-store'
     try:
-        service=runtime(request,settings);await owner(request,settings,launcher)
+        service=runtime(request,settings);await observed_owner(request,settings,launcher)
         await require_issuer(service,settings)
         reads,_=await service.request_reads(launcher,include_event=False)
         from .zkpassport_enrollments import create_bls_relay_challenge
@@ -237,7 +239,7 @@ async def relay_challenge(launcher:Identity,body:ChallengeBody,request:Request,r
 async def stamp_prepare(launcher:Identity,body:CurrentGeneration,request:Request,response:Response,settings:Configured):
     mutation(request,settings,body);response.headers['Cache-Control']='no-store'
     try:
-        service=runtime(request,settings);await owner(request,settings,launcher)
+        service=runtime(request,settings);await observed_owner(request,settings,launcher)
         await require_issuer(service,settings)
         reads,_=await service.request_reads(launcher)
         from .zkpassport_enrollments import prepare_chia_stamp
@@ -251,7 +253,7 @@ async def stamp_prepare(launcher:Identity,body:CurrentGeneration,request:Request
 async def stamp_submit(launcher:Identity,body:StampBody,request:Request,response:Response,settings:Configured):
     mutation(request,settings,body);response.headers['Cache-Control']='no-store'
     try:
-        service=runtime(request,settings);await owner(request,settings,launcher)
+        service=runtime(request,settings);await observed_owner(request,settings,launcher)
         reads,native=await service.request_reads(launcher)
         if native.identity_verified:
             record=await service.sync(launcher)
@@ -273,7 +275,7 @@ async def stamp_submit(launcher:Identity,body:StampBody,request:Request,response
 async def stamp_sync(launcher:Identity,body:CurrentGeneration,request:Request,response:Response,settings:Configured):
     mutation(request,settings,body);response.headers['Cache-Control']='no-store'
     try:
-        service=runtime(request,settings);await owner(request,settings,launcher)
+        service=runtime(request,settings);await observed_owner(request,settings,launcher)
         await service.sync(launcher)
         return {'enrollment':service.cached(launcher)}
     except Exception as exc:raise failure(exc) from exc
@@ -287,7 +289,7 @@ async def stamp_recover(launcher:Identity,body:CurrentGeneration,request:Request
         raise HTTPException(503,detail={'code':'CURRENT_ID_RECOVERY_UNAVAILABLE',
             'message':'Your saved check is preserved while recovery is prepared.'})
     try:
-        service=runtime(request,settings);await owner(request,settings,launcher)
+        service=runtime(request,settings);await observed_owner(request,settings,launcher)
         reads,native=await service.request_reads(launcher)
         if native.identity_verified:
             record=await service.sync(launcher)
@@ -307,7 +309,7 @@ async def submit_relay(body,request,response,settings,*,bls):
         from .enrollment_permit_runtime import decode_enrollment
         if len(body.data)>2_000_000:raise ValueError('CURRENT_ID_PROOF_TOO_LARGE')
         launcher=decode_enrollment(bytes.fromhex(body.data.removeprefix('0x'))).vault
-        service=runtime(request,settings);await owner(request,settings,launcher)
+        service=runtime(request,settings);await observed_owner(request,settings,launcher)
         await require_issuer(service,settings)
         reads,_=await service.request_reads(launcher,include_event=False)
         from .zkpassport_relay import relay,relay_bls
@@ -339,7 +341,7 @@ async def relay_bls(body:BlsRelayBody,request:Request,response:Response,settings
 async def recovery(launcher:Identity,request:Request,response:Response,settings:Configured):
     response.headers['Cache-Control']='no-store'
     try:
-        service=runtime(request,settings);await owner(request,settings,launcher)
+        service=runtime(request,settings);await observed_owner(request,settings,launcher)
         return service.relay_status(launcher)
     except Exception as exc:raise failure(exc) from exc
 
@@ -348,7 +350,7 @@ async def recovery(launcher:Identity,request:Request,response:Response,settings:
 async def resume(launcher:Identity,body:CurrentGeneration,request:Request,response:Response,settings:Configured):
     mutation(request,settings,body);response.headers['Cache-Control']='no-store'
     try:
-        service=runtime(request,settings);await owner(request,settings,launcher)
+        service=runtime(request,settings);await observed_owner(request,settings,launcher)
         await require_issuer(service,settings)
         reads,_=await service.request_reads(launcher,include_event=False)
         from .zkpassport_relay import resume_relay

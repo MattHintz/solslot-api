@@ -87,6 +87,7 @@ def test_real_owner_auth_rejects_missing_vault_session(harness,monkeypatch):
     from solslot_api import generation_customer_identity_routes as identity
     client,store,calls,seen,settings,demand=harness
     monkeypatch.setattr(routes,'owner',identity.owner)
+    assert client.get('/customer/pricing/'+VAULT).status_code==401
     result=client.post('/customer/pricing/'+VAULT+'/refresh',json={'generationId':GEN},headers={'origin':ORIGIN})
     assert result.status_code==401 and store.price_refresh_job_status() is None and calls==[]
 
