@@ -33,7 +33,7 @@ def selected_current_identity_profile(settings):
     profile = read_current_identity_profile(settings.generation_customer_identity_profile_path,
         settings.generation_customer_identity_profile_hash)
     addresses = {c.role: c.address for c in profile.contracts}
-    if (profile.generation_id != settings.deployment_generation_id
+    if (profile.network != settings.network or profile.generation_id != settings.deployment_generation_id
             or list(profile.validator_public_keys) != settings.roster_pubkeys
             or profile.bridge_policy_hash != settings.bridge_policy_hash
             or profile.evm_chain_id != settings.evm_chain_id
@@ -44,7 +44,9 @@ def selected_current_identity_profile(settings):
     return profile
 
 
-def verified_identity_owner(claim):
+def verified_identity_owner(claim, *, expected_network):
+    if expected_network not in AGG_SIG_ME_DATA or claim.network != expected_network:
+        raise ValueError('CURRENT_ID_OWNER_AUTHORIZATION_REJECTED')
     try:
         authorization = bytes.fromhex(claim.owner_authorization.removeprefix('0x'))
         if '0x' + hashlib.sha256(authorization).hexdigest() != claim.owner_authorization_hash:
@@ -60,7 +62,7 @@ def verified_identity_owner(claim):
             public = G1Element.from_bytes(bytes.fromhex(claim.owner_key.removeprefix('0x')))
             message = bytes(Program.to([b'z', bytes32.from_hexstr(claim.identity_attest_root),
                 bytes32.from_hexstr(claim.current_vault_coin_id)]).get_tree_hash())
-            message += bytes.fromhex(claim.current_vault_coin_id[2:]) + AGG_SIG_ME_DATA['testnet11']
+            message += bytes.fromhex(claim.current_vault_coin_id[2:]) + AGG_SIG_ME_DATA[expected_network]
             signature = G2Element.from_bytes(authorization)
             if public == G1Element() or not AugSchemeMPL.verify(public, message, signature):
                 raise ValueError('invalid owner signature')
@@ -72,14 +74,14 @@ def verified_identity_owner(claim):
 
 async def verify_current_identity_vault(claim, *, bindings, profile, provider):
     if (claim.generation_id != profile.generation_id or claim.identity_profile_hash != profile.commitment
-            or claim.network != 'testnet11' or claim.bridge_policy_hash != profile.bridge_policy_hash
+            or claim.network != profile.network or claim.bridge_policy_hash != profile.bridge_policy_hash
             or claim.bridge_amount != 1 or not any(row.coin_id == claim.bridge_coin_id
                 and row.parent_id == claim.bridge_parent_id for row in profile.bridge_coins)):
         raise ValueError('CURRENT_ID_CLAIM_PROFILE_CHANGED')
     profile.require_native(bindings)
-    if (await provider.get_network_info_primary()).get('network_name') != 'testnet11':
+    if (await provider.get_network_info_primary()).get('network_name') != profile.network:
         raise ValueError('CURRENT_ID_PRIMARY_NETWORK_CHANGED')
-    owner = verified_identity_owner(claim)
+    owner = verified_identity_owner(claim, expected_network=profile.network)
     launcher = bytes32.from_hexstr(claim.vault_launcher_id)
     expected_inner = vault_inner(vault_launcher_id=launcher, owner_pubkey=owner,
         auth_type=claim.owner_auth_type, members_merkle_root=one_leaf_merkle_root(owner),
@@ -137,7 +139,7 @@ async def verify_current_identity_claim(settings, claim, claim_hash, *, provider
         raise ValueError('CURRENT_ID_CLAIM_CHANGED')
     profile = selected_current_identity_profile(settings)
     if (claim.identity_profile_hash != profile.commitment or claim.generation_id != profile.generation_id
-            or claim.policy_version != 2 or claim.network != 'testnet11'
+            or claim.policy_version != 2 or claim.network != profile.network
             or claim.emitter_address != next(c.address for c in profile.contracts if c.role == 'attestationEmitter')
             or any(getattr(claim, f) == '0x' + '00' * 32 for f in
                 ('identity_attest_root', 'scoped_nullifier', 'service_scope_hash', 'service_subscope_hash'))):

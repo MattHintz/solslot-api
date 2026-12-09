@@ -4,11 +4,15 @@ import json
 from types import SimpleNamespace
 import httpx
 import pytest
+from chia.types.blockchain_format.program import Program
 from chia_rs import AugSchemeMPL
+from chia_rs.sized_bytes import bytes32
 from pydantic import ValidationError
+from solslot_api.faucet import AGG_SIG_ME_DATA
+from solslot_puzzles.vault_driver import AUTH_TYPE_BLS
 from solslot_api.generation_customer_identity_context import CurrentCustomerIdentityProfile
 from solslot_api.generation_customer_identity_validators import (
-    selected_current_identity_profile, sign_current_identity, verify_current_identity_claim, _verify_event,
+    selected_current_identity_profile, sign_current_identity, verified_identity_owner, verify_current_identity_claim, _verify_event,
 )
 from solslot_api.validator_quorum import CurrentIdentityClaim, ValidatorClaim, collect_validator_quorum
 from tests.test_generation_customer_identity_context import profile
@@ -40,6 +44,29 @@ def signer(tmp_path):
         evm_verifier_adapter_address=addresses['verifierAdapter'], evm_attestation_emitter_address=addresses['attestationEmitter'],
         claim_clock_skew_seconds=90, proof_max_age_seconds=604800)
     return settings,pins
+
+
+@pytest.mark.parametrize(('expected_network', 'other_network'), [
+    ('testnet11', 'mainnet'),
+    ('mainnet', 'testnet11'),
+])
+def test_owner_bls_stamp_uses_the_verified_network(expected_network, other_network):
+    owner = AugSchemeMPL.key_gen(b'isolated private ID unit test key')
+    root = bytes32(b'r' * 32)
+    coin_id = bytes32(b'c' * 32)
+    stamp = bytes(Program.to([b'z', root, coin_id]).get_tree_hash()) + bytes(coin_id)
+    signature = bytes(AugSchemeMPL.sign(owner, stamp + AGG_SIG_ME_DATA[expected_network]))
+    claim = SimpleNamespace(network=expected_network, owner_auth_type=AUTH_TYPE_BLS,
+        owner_key='0x' + bytes(owner.get_g1()).hex(), current_vault_coin_id='0x' + coin_id.hex(),
+        identity_attest_root='0x' + root.hex(), owner_authorization='0x' + signature.hex(),
+        owner_authorization_hash='0x' + sha256(signature).hexdigest())
+    assert verified_identity_owner(claim, expected_network=expected_network) == bytes(owner.get_g1())
+
+    with pytest.raises(ValueError, match='CURRENT_ID_OWNER_AUTHORIZATION_REJECTED'):
+        verified_identity_owner(claim, expected_network=other_network)
+    claim.network = other_network
+    with pytest.raises(ValueError, match='CURRENT_ID_OWNER_AUTHORIZATION_REJECTED'):
+        verified_identity_owner(claim, expected_network=other_network)
 
 
 def test_legacy_wire_hash_stays_unchanged_and_cannot_parse_current_claim():
