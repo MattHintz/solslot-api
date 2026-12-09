@@ -44,7 +44,10 @@ def _failure(exc):
 @router.get('')
 def list_consents(request:Request,settings:Annotated[Settings,Depends(get_settings)]):
     store,_,_=_services(request,settings)
-    try:return {'generationId':store.generation_id,'network':settings.network,'reviews':store.recent(int(time.time()))}
+    digest = settings.generation_valuation_request_digest if settings.network == 'mainnet' else None
+    try:
+        reviews = store.recent(int(time.time()), request_digest=digest)
+        return {'generationId':store.generation_id,'network':settings.network,'reviews':reviews}
     except (ValueError,OSError,sqlite3.Error) as exc:raise _failure(exc) from exc
 
 
@@ -132,5 +135,10 @@ async def prepare_pause(request:Request,identity:Annotated[str,Path(pattern=r'^0
 def review_status(request:Request,identity:Annotated[str,Path(pattern=r'^0x[0-9a-f]{64}$')],
         settings:Annotated[Settings,Depends(get_settings)]):
     store,_,_=_services(request,settings)
-    try:return store.status(identity,int(time.time()))
+    try:
+        review = store.status(identity,int(time.time()))
+        if (settings.network == 'mainnet' and settings.generation_valuation_request_digest
+                and review['requestDigest'] != settings.generation_valuation_request_digest):
+            raise HTTPException(403,detail={'code':'VALUATION_REVIEW_NOT_ENABLED'})
+        return review
     except (ValueError,OSError,sqlite3.Error) as exc:raise _failure(exc) from exc

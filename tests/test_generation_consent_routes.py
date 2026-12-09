@@ -47,18 +47,24 @@ def request():
         'expectedInputs':{name:'0x'+'45'*32 for name in ('registry','governance','holdings')}}
 
 
-def test_single_reviewed_valuation_requires_current_grant_and_assigned_admin(monkeypatch):
-    from solslot_api.generation_consents import ConsentRequest
+def valuation_request():
     from solslot_puzzles.protocol_statutes_v1 import CollectionStatute, keyed_root
     from chia_rs.sized_bytes import bytes32
 
-    c=context(monkeypatch)
     record=CollectionStatute(bytes32.from_hexstr(PACKAGE),75_000_000_000,75_000_000_000,1,100,200,1)
     intent={'componentId':PACKAGE,'launcherId':PACKAGE,'revision':0,'recordKind':'COLLECTION','key':PACKAGE,
         'record':[PACKAGE,75_000_000_000,75_000_000_000,1,100,200,1],
         'previousRoot':'0x'+keyed_root(()).hex(),'nextRoot':'0x'+keyed_root((record,)).hex(),'currentRecords':[]}
     body={**request(),'kind':'PUBLICATION_APPROVAL','proposalKind':'STATUTES','statutes':intent}
     body.pop('scope')
+    return body
+
+
+def test_single_reviewed_valuation_requires_current_grant_and_assigned_admin(monkeypatch):
+    from solslot_api.generation_consents import ConsentRequest
+
+    c=context(monkeypatch)
+    body=valuation_request()
     url='/admin/generation/consents/collection-valuation/prepare'
     # A local clock and synthetic receipts keep this an unsigned route test.
     clock=SimpleNamespace(time=lambda:100)
@@ -104,6 +110,41 @@ def test_cached_reads_are_authenticated_and_work_with_node_and_builder_absent(mo
         assert client.get('/admin/generation/consents').status_code==503
         c.settings.deployment_generation_id=GENERATION;c.settings.network='mainnet'
         assert client.get('/admin/generation/consents/'+PACKAGE).status_code==503
+
+
+def test_pinned_mainnet_desk_recovers_its_review_after_newer_unrelated_reviews(tmp_path,monkeypatch):
+    from solslot_api.generation_consents import ConsentRequest, GenerationConsentStore
+
+    c = context(monkeypatch)
+    c.settings.network = 'mainnet'
+    store = GenerationConsentStore(str(tmp_path/'consents.db'), GENERATION, network='mainnet')
+    c.app.state.generation_consents = store
+    c.app.state.generation_index = c.app.state.coinset = None
+
+    def save(raw, now):
+        body = ConsentRequest.model_validate(raw)
+        document = {'generationId': GENERATION, 'request': body.document(), 'createdAt': now,
+                    'expiresAt': now + 86400, 'challenges': [{'slot': 0}, {'slot': 1}],
+                    'review': {'network': 'mainnet', 'requestDigest': body.digest}}
+        return store.save(body, document, now), body.digest
+
+    selected, digest = save(valuation_request(), 1)
+    for now in range(2, 23):
+        other, _ = save(request() | {'requestKey': f'prior-desk-{now}'}, now)
+
+    url = '/admin/generation/consents'
+    with TestClient(c.app) as client:
+        c.settings.generation_valuation_request_digest = digest
+        reviews = client.get(url).json()['reviews']
+        assert [review['packageId'] for review in reviews] == [selected]
+        assert client.get(f'{url}/{selected}').json() == reviews[0]
+        assert client.get(f'{url}/{other}').status_code == 403
+        c.settings.generation_valuation_request_digest = '0x'+'ab'*32
+        assert client.get(url).json()['reviews'] == []
+        c.settings.generation_valuation_request_digest = None
+        ordinary = client.get(url).json()['reviews']
+        assert len(ordinary) == 20 and ordinary[0]['packageId'] == other
+        assert client.get(f'{url}/{other}').json() == ordinary[0]
 
 
 def test_explicit_prepare_has_strict_request_fields_and_never_signs_or_dispatches(monkeypatch):
