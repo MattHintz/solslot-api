@@ -223,10 +223,15 @@ class GenerationConsentStore:
             'signatures':[{'slot':r['slot'],'signedAt':r['signed_at']} for r in signatures],
             'challenges':document['challenges'],'pollAfterSeconds':5 if stage=='AWAITING_APPROVALS' else 30}
 
-    def recent(self,now,limit=20):
+    def recent(self,now,limit=20,*,request_digest=None):
         if type(limit) is not int or not 1<=limit<=50:raise ValueError('review batch is out of bounds')
         with self._db() as db:
-            ids=[r[0] for r in db.execute('SELECT package_id FROM generation_consents ORDER BY created_at DESC,package_id LIMIT ?', (limit,))]
+            if request_digest is None:
+                rows = db.execute('SELECT package_id FROM generation_consents ORDER BY created_at DESC,package_id LIMIT ?', (limit,))
+            else:
+                rows = db.execute('SELECT package_id FROM generation_consents WHERE request_digest = ? '
+                                  'ORDER BY created_at DESC,package_id LIMIT ?', (request_digest, limit))
+            ids = [row[0] for row in rows]
         return [self.status(identity,now) for identity in ids]
 
 
