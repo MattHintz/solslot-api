@@ -349,6 +349,16 @@ class GenerationCustomerRuntime:
             return self.current_vault_snapshot(launcher)
         if not self.public_funding:
             return self.current_vault_snapshot(launcher)
+        return await self.observed_registered_snapshot(launcher)
+
+    async def observed_registered_snapshot(self, launcher):
+        """Recover a known retail vault's native observation without funding or signing."""
+        try:
+            return self.current_vault_snapshot(launcher)
+        except ValueError as exc:
+            if str(exc) != 'CURRENT_CUSTOMER_CUSTODY_OBSERVATION_UNAVAILABLE':
+                raise
+        # A concurrent request may have refreshed this same vault while we waited.
         async with self.login_observation_guard:
             try:
                 return self.current_vault_snapshot(launcher)
