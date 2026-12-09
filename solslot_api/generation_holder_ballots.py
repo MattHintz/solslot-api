@@ -379,6 +379,19 @@ async def assemble_holder_ballot(identity,*,anchor,provider,store,consents,journ
     digest=h(sha256(canonical(review).encode()).digest())
     saved=journal.reviewed_request(review['requestKey'],digest)
     if saved:return saved
+    operation=await build_holder_operation(identity,anchor=anchor,provider=provider,store=store,consents=consents,index=index,clock=clock)
+    operation_id=journal.prepare(operation,review['requestKey'],request.fee_cap_mojos,int(clock()),
+        request_digest=digest,request_document=review)
+    return journal.status(operation_id)
+
+
+async def build_holder_operation(identity,*,anchor,provider,store,consents,index=None,clock=time.time):
+    """Rebuild the exact signed holder operation from a saved review and fresh native evidence."""
+    doc=store.document(identity);request=HolderBallotRequest.model_validate(doc['request'])
+    if (doc['review']['network']!=anchor.network or store.network!=anchor.network
+            or anchor.issuance.generation!=bytes32.from_hexstr(store.generation_id)
+            or request.generation_id!=store.generation_id):
+        raise ValueError('holder operation belongs to another generation or network')
     if store.status(identity,int(clock()))['stage']!='READY':raise ValueError('all selected holder signatures must be recorded before expiry')
     # Reuse only the process's verified native proof, with fresh primary checks.
     # The same final input checks still apply before the write-once journal save.
@@ -408,6 +421,6 @@ async def assemble_holder_ballot(identity,*,anchor,provider,store,consents,journ
         operation=built.operation.with_aggregated_signature(aggregate)
         if not await current_evidence_unchanged(chain,provider=provider):raise ValueError('chain changed during ballot assembly')
         await ballot_inputs_unchanged(doc,provider)
-        operation_id=journal.prepare(operation,review['requestKey'],request.fee_cap_mojos,int(clock()),
-            request_digest=digest,request_document=review)
-        return journal.status(operation_id)
+        if store.status(identity,int(clock()))['stage']!='READY':
+            raise ValueError('holder signing window ended during assembly')
+        return operation
