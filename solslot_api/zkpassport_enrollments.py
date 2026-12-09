@@ -465,7 +465,7 @@ def _fetch_verified_evm_attestation(
     if current_profile is not None:
         from .generation_customer_identity_context import CurrentCustomerIdentityProfile
         if (not isinstance(current_profile, CurrentCustomerIdentityProfile)
-                or settings.network != 'testnet11'
+                or settings.network != current_profile.network
                 or settings.deployment_generation_id != current_profile.generation_id
                 or settings.zkpassport_evm_chain_id != current_profile.evm_chain_id
                 or settings.zkpassport_emitter_address != next(c.address for c in current_profile.contracts if c.role == 'attestationEmitter')
@@ -1043,7 +1043,7 @@ def _custody_full(settings,launcher,owner,auth,members,pool,**kwargs):
     if getattr(settings,'deployment_generation_id',None):
         from solslot_puzzles.generation_vault import vault_inner
         from solslot_puzzles.vault_driver import puzzle_for_singleton
-        return puzzle_for_singleton(launcher,vault_inner(vault_launcher_id=launcher,owner_pubkey=owner,
+        return puzzle_for_singleton(launcher,vault_inner(network=getattr(settings,'network','testnet11'), vault_launcher_id=launcher,owner_pubkey=owner,
             auth_type=auth,members_merkle_root=members,pool_launcher_id=pool,**kwargs))
     from solslot_puzzles.vault_driver import puzzle_for_vault_full
     return puzzle_for_vault_full(launcher,owner,auth,members,pool,**kwargs)
@@ -1052,7 +1052,7 @@ def _custody_full(settings,launcher,owner,auth,members,pool,**kwargs):
 def _custody_identity_bundle(settings,**kwargs):
     if getattr(settings,'deployment_generation_id',None):
         from solslot_puzzles.generation_vault_identity import build_generation_identity_bundle
-        return build_generation_identity_bundle(**kwargs)
+        return build_generation_identity_bundle(network=getattr(settings,'network','testnet11'), **kwargs)
     from solslot_puzzles.zkpassport_bridge_driver import build_bridge_and_vault_update_identity_bundle
     return build_bridge_and_vault_update_identity_bundle(**kwargs)
 
@@ -1087,7 +1087,7 @@ def _expected_stamped_vault_puzzle_hash(
             zkpassport_bridge_policy_hash=bytes32.fromhex(
                 bridge_policy_hash.removeprefix("0x")
             ),
-            generation_vault=bool(getattr(settings,'deployment_generation_id',None)),
+            generation_vault=bool(getattr(settings,'deployment_generation_id',None)), network=getattr(settings,'network','testnet11'),
         )
     except ValueError as exc:
         raise HTTPException(
@@ -1986,7 +1986,7 @@ def prepare_chia_stamp(
         typed_data = eip712_typed_data_for_vault_spend(
             b"z",
             bytes32.fromhex(record.receipt.identityAttestRoot.removeprefix("0x")),
-            vault_coin.name(),
+            vault_coin.name(), network=settings.network,
         )
     else:
         event = _fetch_verified_evm_attestation(
@@ -2206,7 +2206,7 @@ async def submit_evm_chia_stamp(
     typed_data = eip712_typed_data_for_vault_spend(
         b"z",
         identity_root,
-        vault_coin.name(),
+        vault_coin.name(), network=settings.network,
     )
     try:
         recovery = recover_evm_signer(typed_data, req.signature)

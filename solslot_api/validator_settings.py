@@ -77,7 +77,7 @@ class ValidatorSettings(BaseSettings):
     generation_primary_client_key_path:str|None=None
     generation_primary_readonly_gateway:bool=False
 
-    network: Literal["testnet11"] = "testnet11"
+    network: Literal["testnet11", "mainnet"] = "testnet11"
     coinset_base_url: str = "https://testnet11.api.coinset.org"
     evm_rpc_url: str
     evm_chain_id: int = 11155111
@@ -145,6 +145,14 @@ class ValidatorSettings(BaseSettings):
 
     @model_validator(mode="after")
     def _permit_deployment(self) -> "ValidatorSettings":
+        if self.network == 'mainnet':
+            if (not self.generation_customer_identity_enabled or self.enrollment_activation is not None
+                    or self.generation_primary_readonly_gateway or self.coinset_base_url == 'https://testnet11.api.coinset.org'
+                    or not all((self.generation_primary_ca_cert_path, self.generation_primary_client_cert_path,
+                                self.generation_primary_client_key_path))
+                    or any(getattr(self,k) for k in type(self).model_fields if k.endswith('_enabled')
+                        and k not in {'generation_customer_identity_enabled', 'generation_customer_identity_recovery_enabled'})):
+                raise ValueError('Mainnet validator requires the isolated current identity signer and Mainnet native reader')
         if self.vault_card_settlement_enabled and (self.network!='testnet11' or self.stripe_mode!='test'
                 or self.stripe_settlement_enabled or not self.generation_customer_identity_enabled
                 or not all((self.vault_card_release_file,self.vault_card_release_sha256,self.stripe_restricted_key_file,self.stripe_account_id))):

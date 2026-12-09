@@ -36,9 +36,12 @@ def hx(value):
     return '0x' + bytes(value).hex()
 
 
-def stamp_timestamp(bundle, vault_coin_id):
+def stamp_timestamp(bundle, vault_coin_id, *, network='testnet11'):
     from solslot_puzzles.vault_driver import VAULT_INNER_MOD
-    from solslot_puzzles import load_puzzle
+    from solslot_puzzles.generation_vault import vault_module
+    supported_modules = (vault_module(network),)
+    if network == 'testnet11':
+        supported_modules += (VAULT_INNER_MOD,)
     from chia.wallet.puzzles.singleton_top_layer_v1_1 import SINGLETON_MOD
     matches = [s for s in bundle.coin_spends if hx(s.coin.name()) == vault_coin_id]
     if len(bundle.coin_spends) != 2 or len(matches) != 1:
@@ -48,7 +51,7 @@ def stamp_timestamp(bundle, vault_coin_id):
     outer, args = puzzle.uncurry(); args = list(args.as_iter())
     if (puzzle.get_tree_hash() != spend.coin.puzzle_hash or spend.coin.amount != 1
             or outer != SINGLETON_MOD or len(args) != 2
-            or args[1].uncurry()[0] not in (VAULT_INNER_MOD,load_puzzle('vault_singleton_inner_generation_v1.clsp'))):
+            or args[1].uncurry()[0] not in supported_modules):
         raise ValueError('Identity stamp does not use the pinned vault puzzle')
     top = list(Program.from_bytes(bytes(spend.solution)).as_iter())
     inner = list(top[2].as_iter()) if len(top) == 3 else []
@@ -61,8 +64,8 @@ def stamp_timestamp(bundle, vault_coin_id):
     return timestamp
 
 
-def continue_stamp(bundle, vault_coin_id, timestamp):
-    original_time = stamp_timestamp(bundle, vault_coin_id)
+def continue_stamp(bundle, vault_coin_id, timestamp, *, network='testnet11'):
+    original_time = stamp_timestamp(bundle, vault_coin_id, network=network)
     if type(timestamp) is not int or not original_time <= timestamp < 2**63:
         raise ValueError('Identity stamp clock cannot move backwards')
     spends = []
@@ -83,19 +86,21 @@ def continue_stamp(bundle, vault_coin_id, timestamp):
     if result.additions() != bundle.additions() or result.removals() != bundle.removals():
         raise ValueError('Identity continuation changed authorized effects')
     from .sols_swaps import _verify_aggregate_signature
-    _verify_aggregate_signature(WalletSpendBundle.from_json_dict(result.to_json_dict()), 'testnet11')
+    _verify_aggregate_signature(WalletSpendBundle.from_json_dict(result.to_json_dict()), network)
     return result
 
 
 class StampFundingStore:
     """Separate journal; rolling back code never requires rewriting credentials."""
-    def __init__(self, path, *, generation_id=None):
+    def __init__(self, path, *, generation_id=None, network='testnet11'):
+        self.network = network
+        self.generation_id = generation_id
         self.path = str(path)
         self.lock = threading.RLock()
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.db = connect_generation_sqlite(self.path, generation_id=generation_id,
-            isolation_level=None, check_same_thread=False)
+        self.db = connect_generation_sqlite(self.path, generation_id=generation_id, generation_network=network,
+            identity_role='stamp-fee' if network == 'mainnet' else None, isolation_level=None, check_same_thread=False)
         if self.path != ":memory:":os.chmod(self.path,0o600)
         self.db.row_factory = sqlite3.Row
         self.db.execute('PRAGMA synchronous=FULL')
@@ -186,14 +191,24 @@ async def _observe(submitter, document, expected_coin):
 
 async def submit_funded_stamp(*, submitter, store, ledger, key, original, expected_coin):
     if (not isinstance(submitter, ProtocolBundleSubmitter) or not submitter.policy.enabled
-            or submitter.faucet.network != 'testnet11'):
+            or submitter.faucet.network not in ('testnet11', 'mainnet')):
         raise ProtocolSubmissionError('Identity stamp fee sponsorship is unavailable')
+    network = submitter.faucet.network
+    if network == 'mainnet':
+        from .generation_customer_identity_scope import current_identity_scope
+        scope = current_identity_scope(launcher=key)
+        if (scope is None or scope.profile.network != network or scope.runtime.fee_submitter is not submitter
+                or scope.runtime.funding_store is not store or store.network != network
+                or store.generation_id != scope.profile.generation_id or ledger.network != network
+                or submitter.policy.native_admission_network != network or not submitter.policy.native_admission_enabled):
+            raise ProtocolSubmissionError('Mainnet stamp requires the selected owner, issuer and funded authority')
+        scope.runtime.require_stamp(scope)
     bind_store(submitter, store)
     saved = ledger.get_stamp_attempt(key)
     if not saved or saved['bundle_hex'] != bytes(original).hex():
         raise ValueError('Identity sponsorship requires the original durable signed stamp')
     claim = json.loads(saved['claim_json']); vault_id = claim['current_vault_coin_id']
-    original_time = stamp_timestamp(original, vault_id)
+    original_time = stamp_timestamp(original, vault_id, network=network)
     if original_time != claim['current_timestamp']:
         raise ValueError('Saved stamp clock does not match the frozen claim')
     async with submitter.funding_guard:
@@ -212,13 +227,13 @@ async def submit_funded_stamp(*, submitter, store, ledger, key, original, expect
         if not prior or int(time.time()) >= document['expiresAt'] - 20:
             # The node's transaction-block clock must also prove expiry. No
             # pending original or funded attempt can be silently superseded.
-            async with PrimaryReadSnapshot(submitter.provider, 'testnet11') as snapshot:
+            async with PrimaryReadSnapshot(submitter.provider, network) as snapshot:
                 if prior and snapshot.transaction_time < document['expiresAt']:
                     raise ProtocolSubmissionError('Saved stamp is still live on the chain clock; retry shortly')
                 if not prior and saved['dispatch_count'] and snapshot.transaction_time < original_time + 120:
                     raise ProtocolSubmissionError('Original stamp is still live; its receipt must be reconciled first')
             now = max(int(time.time()), original_time)
-            protocol = continue_stamp(original, vault_id, now)
+            protocol = continue_stamp(original, vault_id, now, network=network)
             fee = sum(int(c.amount) for c in protocol.removals()) - sum(int(c.amount) for c in protocol.additions())
             if fee != 1:
                 raise ValueError('Identity stamp must have its exact one-mojo bridge receipt burn')

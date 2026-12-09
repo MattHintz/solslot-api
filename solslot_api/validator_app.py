@@ -218,9 +218,13 @@ def create_validator_app(
             load_stripe_restricted_key(signer_settings)
         if getattr(signer_settings,"vault_card_settlement_enabled",False):
             load_stripe_restricted_key(signer_settings,current_card=True)
-        active_ledger = configured_ledger or ValidatorLedger(
-            signer_settings.ledger_db_path
-        )
+        if signer_settings.network == 'mainnet':
+            from .generation_storage import generation_path
+            ledger_path = generation_path(signer_settings.ledger_db_path, signer_settings.deployment_generation_id)
+            active_ledger = configured_ledger or ValidatorLedger(ledger_path,
+                generation_id=signer_settings.deployment_generation_id, network='mainnet')
+        else:
+            active_ledger = configured_ledger or ValidatorLedger(signer_settings.ledger_db_path)
         if not active_ledger.healthcheck():
             raise RuntimeError("validator signature ledger failed SQLite quick_check")
         application.state.validator_ledger = active_ledger
@@ -258,14 +262,14 @@ def create_validator_app(
                 or getattr(signer_settings,'vault_card_reservations_enabled',False) or getattr(signer_settings,'vault_card_settlement_enabled',False)):
             from .generation_sols_batch_validators import generation_settings
             from .generation_index import load_generation_read_anchor
-            load_generation_read_anchor(generation_settings(signer_settings))
+            load_generation_read_anchor(generation_settings(signer_settings), include_mainnet=signer_settings.network == 'mainnet')
             if not signer_settings.generation_primary_url:
                 raise RuntimeError('generation delivery requires an independent primary node')
             if signer_settings.generation_primary_readonly_gateway:
                 from .generation_primary_reader import private_primary_reader
                 generation_provider = private_primary_reader(signer_settings)
             else:
-                generation_provider=create_chia_provider(ChiaProviderConfig(network='testnet11',
+                generation_provider=create_chia_provider(ChiaProviderConfig(network=signer_settings.network,
                 primary_url=signer_settings.generation_primary_url,fallback_url=signer_settings.coinset_base_url,primary_required=True,
                 primary_ca_cert_path=signer_settings.generation_primary_ca_cert_path,
                 primary_client_cert_path=signer_settings.generation_primary_client_cert_path,

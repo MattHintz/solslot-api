@@ -58,6 +58,7 @@ class CredentialLedger:
 
     def __init__(self, path: str | Path, timeout: float = 10.0, *, generation_id: str | None = None, network: str = "testnet11", allow_mainnet: bool = False) -> None:
         self.path = str(path) if path == ":memory:" else str(Path(path))
+        self.network = network
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = connect_generation_sqlite(
@@ -315,7 +316,7 @@ class CredentialLedger:
         pairs = ("vaultLauncherId", "network", "policyVersion", "bridgeCoinId", "bridgeParentId",
                  "bridgeAmount", "bridgePolicyHash")
         if (any(receipt.get(field) is None or receipt[field] != record.get(field) for field in pairs)
-                or record.get("network") != "testnet11" or type(record.get("policyVersion")) is not int
+                or record.get("network") != self.network or type(record.get("policyVersion")) is not int
                 or record["policyVersion"] != 2 or type(record.get("bridgeAmount")) is not int
                 or record["bridgeAmount"] != 1 or record.get("status") not in
                     {"evm_confirmed", "stamp_pending", "receipt_syncing"}
@@ -1210,7 +1211,7 @@ def _mainnet_identity_ledger(settings, network, generation):
             or getattr(settings, 'alpha_writes_enabled', True)):
         raise ValueError('Mainnet ID ledger requires reviewed current-generation custody')
     profile = read_current_identity_profile(settings.generation_customer_identity_profile_path,
-        settings.generation_customer_identity_profile_hash)
+        settings.generation_customer_identity_profile_hash, network=network)
     if profile.network != network or profile.generation_id != generation:
         raise ValueError('Mainnet ID ledger differs from its pinned network or generation')
     return True

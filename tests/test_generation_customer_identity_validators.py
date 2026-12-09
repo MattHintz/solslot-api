@@ -128,9 +128,16 @@ async def test_current_quorum_uses_separate_route_and_rejects_foreign_response()
 
 @pytest.mark.parametrize('auth',[1,3])
 @pytest.mark.parametrize('mutation',[None,'sender','root','block'])
-def test_independently_fetched_event_matches_the_correct_native_owner_kind(tmp_path,monkeypatch,auth,mutation):
+@pytest.mark.parametrize('network', ['testnet11', 'mainnet'])
+def test_independently_fetched_event_matches_the_correct_native_owner_kind(tmp_path,monkeypatch,auth,mutation,network):
     settings,pins=signer(tmp_path);settings.evm_rpc_url='https://example.invalid';settings.evm_min_confirmations=12
-    claim=current_claim(pins,owner_auth_type=auth)
+    if network == 'mainnet':
+        from solslot_api.generation_customer_identity_context import MainnetCustomerIdentityProfile
+        from solslot_puzzles.generation_vault import vault_module
+        pins = MainnetCustomerIdentityProfile.model_validate({**pins.model_dump(by_alias=True),
+            'network':network, 'vaultModuleHash':'0x'+vault_module(network).get_tree_hash().hex()})
+    settings.network=network
+    claim=current_claim(pins,owner_auth_type=auth,network=network)
     data=claim.model_dump()
     data.update(transaction_hash=claim.evm_transaction_hash,block_number=claim.evm_block_number,
         sender=claim.owner_key if auth==3 else pins.trusted_direct_relayer)
@@ -139,7 +146,7 @@ def test_independently_fetched_event_matches_the_correct_native_owner_kind(tmp_p
     if mutation=='block':data['block_number']+=1
     import solslot_api.zkpassport_enrollments as identity
     def observed(selected,*,current_profile,transaction_hash,expected_vault_launcher_id):
-        assert selected.deployment_generation_id==pins.generation_id and current_profile==pins
+        assert selected.network==pins.network==network and selected.deployment_generation_id==pins.generation_id and current_profile==pins
         assert selected.alpha_writes_enabled is False and transaction_hash==claim.evm_transaction_hash
         return SimpleNamespace(**data)
     monkeypatch.setattr(identity,'_fetch_verified_evm_attestation',observed)
