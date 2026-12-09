@@ -1033,6 +1033,7 @@ class Settings(BaseSettings):
     # operation windows never override the hard environment flags above.
     launch_control_enabled: bool = False
     mainnet_confirmed_admin_only: bool = False
+    mainnet_valuation_holder_reviews_enabled: bool = False
     mainnet_customer_registration_only: bool = False
     mainnet_founder_enrollment_only: bool = False
     mainnet_founder_allocation_path: str | None = None
@@ -1750,6 +1751,8 @@ class Settings(BaseSettings):
         if self.mainnet_founder_enrollment_only:
             from .mainnet_founder_enrollment import validate_founder_profile
             validate_founder_profile(self)
+        if self.mainnet_valuation_holder_reviews_enabled and not (self.mainnet_confirmed_admin_only and self.generation_valuation_request_digest):
+            raise ValueError('Holder reviews require the selected Mainnet valuation publication')
         if self.mainnet_confirmed_admin_only:
             from .mainnet_confirmed_admin import validate_profile
             validate_profile(self)

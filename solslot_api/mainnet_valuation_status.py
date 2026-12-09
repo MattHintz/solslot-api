@@ -99,6 +99,10 @@ async def sponsor_status(store, identity, body, document, chain, provider, clock
 
 async def valuation_opening_status(store, identity, body, document, anchor, provider, *, clock=time.time):
     chain = await resolve_generation_chain(anchor, provider=provider)
+    return await observed_valuation_status(store, identity, body, document, chain, provider, clock=clock)
+
+
+async def observed_valuation_status(store, identity, body, document, chain, provider, *, clock=time.time):
     if chain.network != 'mainnet' or h(chain.governance.state.sgt.generation) != body.generation_id:
         raise ValueError('Reviewed generation differs from confirmed governance')
     review = document['review']
@@ -118,33 +122,38 @@ async def valuation_opening_status(store, identity, body, document, anchor, prov
     }
 
 
-@router.get('/{identity}/opening-status')
-async def opening_status(request: Request, response: Response, identity: Annotated[str, Path(pattern=r'^0x[0-9a-f]{64}$')],
-                         settings: Annotated[Settings, Depends(get_settings)], claims: Annotated[AdminClaims, Depends(require_admin_jwt)]):
-    response.headers['Cache-Control'] = 'private, no-store'
+def pinned_publication(state, identity, settings, claims):
     disabled = HTTPException(403, detail={'code': 'VALUATION_REVIEW_NOT_ENABLED'})
     if (settings.network != 'mainnet' or not settings.mainnet_confirmed_admin_only
             or not settings.generation_valuation_request_digest or claims.generation_id != settings.deployment_generation_id):
         raise disabled
-    state = request.app.state
+    store = getattr(state, 'generation_consents', None)
+    index = getattr(state, 'generation_index', None)
+    provider = getattr(state, 'coinset', None)
+    if store is None or index is None or provider is None:
+        raise ValueError('Missing confirmed valuation services')
+    if store.network != 'mainnet' or store.generation_id != settings.deployment_generation_id:
+        raise ValueError('Invalid storage binding')
+    document = store.document(identity)
+    body = ConsentRequest.model_validate(document['request'])
+    if (body.digest != settings.generation_valuation_request_digest or body.generation_id != store.generation_id
+            or body.kind != 'PUBLICATION_APPROVAL' or body.proposal_kind != 'STATUTES'
+            or body.statutes is None or body.statutes.record_kind != 'COLLECTION'
+            or document['review']['requestDigest'] != body.digest or document['review']['network'] != 'mainnet'):
+        raise disabled
+    return store, index.anchor, provider, document, body
+
+
+@router.get('/{identity}/opening-status')
+async def opening_status(request: Request, response: Response, identity: Annotated[str, Path(pattern=r'^0x[0-9a-f]{64}$')],
+                         settings: Annotated[Settings, Depends(get_settings)], claims: Annotated[AdminClaims, Depends(require_admin_jwt)]):
+    response.headers['Cache-Control'] = 'private, no-store'
     try:
-        store = getattr(state, 'generation_consents', None)
-        index = getattr(state, 'generation_index', None)
-        provider = getattr(state, 'coinset', None)
-        if store is None or index is None or provider is None:
-            raise ValueError('Missing confirmed valuation services')
-        if store.network != 'mainnet' or store.generation_id != settings.deployment_generation_id:
-            raise ValueError('Invalid storage binding')
-        document = store.document(identity)
-        body = ConsentRequest.model_validate(document['request'])
-        if (body.digest != settings.generation_valuation_request_digest or body.generation_id != store.generation_id
-                or body.kind != 'PUBLICATION_APPROVAL' or body.proposal_kind != 'STATUTES'
-                or body.statutes is None or body.statutes.record_kind != 'COLLECTION'
-                or document['review']['requestDigest'] != body.digest or document['review']['network'] != 'mainnet'
-                or claims.authority_slot not in (0, body.coadministrator_slot)):
-            raise disabled
+        store, anchor, provider, document, body = pinned_publication(request.app.state, identity, settings, claims)
+        if claims.authority_slot not in (0, body.coadministrator_slot):
+            raise HTTPException(403, detail={'code': 'VALUATION_REVIEW_NOT_ENABLED'})
         async with asyncio.timeout(65):
-            return await valuation_opening_status(store, identity, body, document, index.anchor, provider)
+            return await valuation_opening_status(store, identity, body, document, anchor, provider)
     except (OSError, ValueError, KeyError, RuntimeError, sqlite3.Error) as exc:
         raise HTTPException(503, detail={'code': 'VALUATION_OPENING_EVIDENCE_UNAVAILABLE'},
                             headers={'Cache-Control': 'private, no-store'}) from exc

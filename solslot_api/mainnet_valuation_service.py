@@ -63,5 +63,7 @@ def create_app() -> FastAPI:
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=['solslot.com', '127.0.0.1', 'localhost'])
     app.include_router(authentication)
     app.include_router(consents)
+    from .mainnet_valuation_holder_routes import router as holder_reviews
+    app.include_router(holder_reviews)
     app.include_router(opening_status)
     return app
