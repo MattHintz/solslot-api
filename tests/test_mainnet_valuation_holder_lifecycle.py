@@ -70,6 +70,8 @@ async def test_mainnet_valuation_http_to_retained_holder_port(core,tmp_path,monk
     for path in ('/chia/push_tx','/customer/purchases','/admin/launch/claim','/admin/generation/consents/0x'+'42'*32+'/prepare-pause'):
         assert not desk.allowed('POST',path)
     app=FastAPI();app.include_router(admin_auth.router);app.include_router(consents)
+    from solslot_api.mainnet_valuation_holder_routes import router as holder_http
+    app.include_router(holder_http)
     app.dependency_overrides[get_settings]=lambda:s
     app.state.settings=s;app.state.coinset=c.provider
     app.add_middleware(GenerationAdmissionMiddleware)
@@ -174,23 +176,51 @@ async def test_mainnet_valuation_http_to_retained_holder_port(core,tmp_path,monk
     args=dict(anchor=built.anchor,custodies=preparation_custody_anchors(c.prep),provider=c.provider,store=ballot_store,consents=pubstore,clock=lambda:now)
     with pytest.raises(ValueError,match='generation'):
         await prepare_holder_ballot(req,**{**args,'custodies':[replace(v,network='testnet11') for v in args['custodies']]})
-    hreview=await prepare_holder_ballot(req,**args)
-    assert hreview['network']=='mainnet' and hreview['selectedWeight']==20000 and hreview['votingSeconds']==259200
-    assert hreview['stage']=='AWAITING_HOLDER_SIGNATURES'
-    for i,row in enumerate(hreview['holders']):
-        r=row['request'];key=row['context']['owner']['publicKey']
-        assert row['context']['network']=='mainnet' and key==c.prep.administrators[i].custody_owner_public_key
-        def sign(gen):
-            asset=bytes32.from_hexstr(r['sgtCoinId']);vault=bytes32.from_hexstr(r['vaultCoinId'])
+    s.mainnet_valuation_holder_reviews_enabled=True
+    s.generation_ballots_db_path=str(tmp_path/'holders.sqlite')
+    prefix='/admin/generation/consents/'+id+'/holder-ballots'
+    async with desk.activate(app,s,c.provider), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),base_url='http://example.test') as api:
+        holdings_response=await api.get(prefix+'/holdings',headers=headers[2])
+        assert holdings_response.status_code==200,holdings_response.text
+        scope=holdings_response.json()
+        assert scope['kind']=='OPEN_PROPOSAL' and scope['consentPackageId']==id and scope['proposalId']==review['proposalId']
+        assert scope['network']=='mainnet' and scope['scope']=='FROZEN_GENESIS_ROSTER' and len(scope['holdings'])==3
+        req=req.model_copy(update={'fee_cap_mojos':scope['feeCapMojos']})
+        payload=req.model_dump(by_alias=True,mode='json')
+        assert (await api.get(prefix+'/holdings')).status_code in (401,403)
+        assert (await api.post(prefix+'/prepare',headers=headers[0],json={**payload,'feeCapMojos':scope['feeCapMojos']+1})).status_code==403
+        assert (await api.post(prefix+'/prepare',headers=headers[0],json={**payload,'consentPackageId':'0x'+'00'*32})).status_code==403
+        created=await api.post(prefix+'/prepare',headers=headers[0],json=payload)
+        assert created.status_code==200,created.text
+        hreview=created.json()
+        permalink=prefix+'/'+hreview['packageId']
+        assert (await api.get(permalink,headers=headers[2])).json()['stage']=='AWAITING_HOLDER_SIGNATURES'
+        assert (await api.post(permalink+'/check-inputs',headers=headers[1])).json()['unchanged'] is True
+        assert hreview['network']=='mainnet' and hreview['selectedWeight']==20000 and hreview['votingSeconds']==259200
+        assert hreview['stage']=='AWAITING_HOLDER_SIGNATURES'
+        for i,row in enumerate(hreview['holders']):
+            r=row['request'];key=row['context']['owner']['publicKey']
+            assert row['context']['network']=='mainnet' and key==c.prep.administrators[i].custody_owner_public_key
+            def sign(gen):
+                asset=bytes32.from_hexstr(r['sgtCoinId']);vault=bytes32.from_hexstr(r['vaultCoinId'])
+                if i==0:
+                    return keys.PrivateKey(evm[i].key).sign_msg_hash(signing_digest(gov.sgt.generation,vault,asset,bytes32.from_hexstr(row['transitionDigest']),r['expiresAt'],network=gen)).to_bytes()
+                return bytes(AugSchemeMPL.sign(c.native_keys[2],bytes32.from_hexstr(row['authorizationHash'])+vault+genesis_challenge_for_network(gen)))
             if i==0:
-                return keys.PrivateKey(evm[i].key).sign_msg_hash(signing_digest(gov.sgt.generation,vault,asset,bytes32.from_hexstr(row['transitionDigest']),r['expiresAt'],network=gen)).to_bytes()
-            return bytes(AugSchemeMPL.sign(c.native_keys[2],bytes32.from_hexstr(row['authorizationHash'])+vault+genesis_challenge_for_network(gen)))
-        if i==0:
-            assert r['typedData']['domain']['chainId']==1
-        else: assert r['vaultCoinSpend']['coin']['amount']==1
-        with pytest.raises(ValueError):
-            await sign_holder_ballot(hreview['packageId'],r['sgtCoinId'],sign('testnet11'),provider=c.provider,store=ballot_store,clock=lambda:now)
-        await sign_holder_ballot(hreview['packageId'],r['sgtCoinId'],sign('mainnet'),provider=c.provider,store=ballot_store,clock=lambda:now)
+                assert r['typedData']['domain']['chainId']==1
+            else: assert r['vaultCoinSpend']['coin']['amount']==1
+            with pytest.raises(ValueError):
+                await sign_holder_ballot(hreview['packageId'],r['sgtCoinId'],sign('testnet11'),provider=c.provider,store=ballot_store,clock=lambda:now)
+            signature={'coinId':r['sgtCoinId'],'signature':'0x'+sign('mainnet').hex()}
+            assert (await api.post(permalink+'/sign',headers=headers[2],json=signature)).status_code==403
+            rejected=await api.post(permalink+'/sign',headers=headers[i],json={**signature,'signature':'0x'+sign('testnet11').hex()})
+            assert rejected.status_code==409
+            accepted=await api.post(permalink+'/sign',headers=headers[i],json=signature)
+            assert accepted.status_code==200,accepted.text
+        resumed=await api.get(permalink,headers=headers[1])
+        assert resumed.json()['stage']=='READY' and len(resumed.json()['signatures'])==2
+        assert resumed.headers['cache-control']=='private, no-store'
     recovered=GenerationBallotStore(str(tmp_path/'holders.sqlite'),c.prep.generation_id,network='mainnet')
     with pytest.raises(ValueError,match='different service'):
         GenerationConsentStore(str(tmp_path/'holders.sqlite'),c.prep.generation_id,network='mainnet')
@@ -224,6 +254,20 @@ async def test_mainnet_valuation_http_to_retained_holder_port(core,tmp_path,monk
     active=await status_at(int(c.sim.timestamp))
     assert (active['stage'],active['openedAt'],active['votingClosesAt'])==('VOTING',birth,birth+259200)
     assert (active['yesWeight'],active['requiredVotes'],active['eligibleSupply'])==(20000,15000,30000)
+    async with desk.activate(app,s,c.provider), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),base_url='http://example.test') as api:
+        cast_selection=await api.get(prefix+'/holdings',headers=headers[2])
+        assert cast_selection.status_code==200,cast_selection.text
+        eligible=cast_selection.json()
+        assert eligible['kind']=='CAST_VOTE' and eligible['consentPackageId'] is None
+        assert eligible['votingClosesAt']==birth+259200 and len(eligible['holdings'])==1
+        selected=eligible['holdings'][0]
+        cast_request={**payload,'kind':'CAST_VOTE','requestKey':'third-holder-after-opening','consentPackageId':None,
+            'expectedInputs':eligible['expectedInputs'],'selected':[{k:selected[k] for k in ('coinId','vaultLauncherId')}]}
+        cast=await api.post(prefix+'/prepare',headers=headers[2],json=cast_request)
+        assert cast.status_code==200,cast.text
+        assert cast.json()['selectedWeight']==10000 and cast.json()['kind']=='CAST_VOTE'
+        assert (await api.post(permalink+'/check-inputs',headers=headers[0])).status_code==409
     close,closed=finalize_vote(anchored,tips[reg.governance_id])
     assert (await c.client.push_tx(close.bundle()))[0]!=MempoolInclusionStatus.SUCCESS
     c.sim.pass_time(uint64(birth+259201-int(c.sim.timestamp)));await c.sim.farm_block()
