@@ -31,11 +31,18 @@ async def _owner_context(launcher: Identity, request: Request, settings: Setting
     owner = verify_vault_session(settings, request, launcher)
     runtime = _runtime(request, settings)
     try:
-        if settings.network=='mainnet' and (genesis:=runtime.genesis_launcher(launcher)):
-            # Read-only verification, never populate or change a founder record here.
+        if settings.network == 'mainnet':
             async with registration_chain_scope(runtime.provider):
-                await runtime.genesis_vaults.observe(runtime,genesis)
-        snapshot = runtime.current_vault_snapshot(launcher)
+                if genesis := runtime.genesis_launcher(launcher):
+                    # A holdings GET may observe a founder but cannot register one.
+                    await runtime.genesis_vaults.observe(runtime,genesis)
+                    snapshot = runtime.current_vault_snapshot(launcher)
+                else:
+                    # Bound both 20-second native checks and waiting for a concurrent refresh.
+                    async with asyncio.timeout(40):
+                        snapshot = await runtime.observed_registered_snapshot(launcher)
+        else:
+            snapshot = runtime.current_vault_snapshot(launcher)
         if (snapshot['owner'].lower() != owner.owner_key.lower()
                 or snapshot['authType'] != owner.auth_type):
             raise HTTPException(403, detail={'code': 'CURRENT_PORTFOLIO_OWNER_CHANGED'})

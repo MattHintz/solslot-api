@@ -155,3 +155,66 @@ def test_actual_isolated_registration_factory_has_just_one_vault_reader(monkeypa
     app = service.create_app()
     actual = {k: set(v) for k, v in app.openapi()['paths'].items() if k.startswith('/customer/vaults/')}
     assert actual == {'/customer/vaults/{launcher}/journey': {'get'}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('core', ['mainnet'], indirect=True)
+async def test_registered_owner_holdings_recovers_cold_and_expired_custody(customer, monkeypatch):
+    from asyncio import gather
+    from unittest.mock import AsyncMock
+    from tests.test_generation_customer_portfolio import connected
+
+    p = customer
+    p.app.routes[-1].app.include_router(holdings_router)
+    registration = await connected(p)
+    identity, launcher = registration['registrationId'], registration['vaultLauncherId']
+    assert p.runtime.genesis_launcher(launcher) is None
+    path = p.customer_path+'/vaults/'+launcher+'/journey'
+
+    async def unspent(puzzle, *, include_spent, require_complete):
+        assert not include_spent and require_complete
+        return [r.to_json_dict() for r in await p.c.client.get_coin_records_by_puzzle_hash(
+            bytes32.from_hexstr(puzzle), include_spent_coins=False)]
+    monkeypatch.setattr(p.node,'get_coin_records_by_puzzle_hash_primary',unspent,raising=False)
+    pushes, selections = p.node.pushes,p.node.selections
+    observe = AsyncMock(wraps=p.runtime.observe_current_vault)
+    monkeypatch.setattr(p.runtime, 'observe_current_vault', observe)
+
+    warm = await p.client.get(path)
+    assert warm.status_code == 200, warm.text
+    # Isolated customer with no issued assets. Even these zero balances require a full native read.
+    assert warm.json()['balances']['solsMojos'] == warm.json()['balances']['sgtMojos'] == '0'
+    assert warm.json()['holdings'] == []
+    observe.assert_not_awaited()
+    _, digest = p.runtime.verified_observations.pop(identity)
+    other = path.replace(launcher, '0x'+'6b'*32)
+    assert (await p.client.get(other)).status_code == 403
+    observe.assert_not_awaited()
+    first, second = await gather(p.client.get(path), p.client.get(path))
+    for result in (first,second):
+        assert result.status_code == 200, result.text
+        assert result.json()['vault'] == warm.json()['vault']
+        assert result.json()['balances'] == warm.json()['balances']
+        assert not result.headers.get('set-cookie')
+    observe.assert_awaited_once_with(identity)
+    # A cold or expired observation is reconstructed from the real confirmed creation and custody.
+    observe.reset_mock()
+    p.runtime.verified_observations[identity] = (int(p.runtime.clock())-61,digest)
+    assert (await p.client.get(path)).status_code == 200
+    observe.assert_awaited_once_with(identity)
+    p.runtime.verified_observations.clear()
+    observe.reset_mock()
+    with monkeypatch.context() as m:
+        m.setattr(p.node,'get_coin_record_by_name_primary',AsyncMock(return_value=None))
+        unavailable = await p.client.get(path)
+        assert unavailable.status_code == 503
+        assert unavailable.json()['detail']['code'] == 'CURRENT_PORTFOLIO_UNAVAILABLE'
+        assert 'balances' not in unavailable.json()
+        assert unavailable.headers['Retry-After'] == '30'
+    assert identity not in p.runtime.verified_observations
+    observe.assert_awaited_once_with(identity)
+    assert (await p.client.post(p.customer_path+'/session/disconnect',json={'generationId':p.settings.deployment_generation_id})).status_code == 200
+    observe.reset_mock()
+    assert (await p.client.get(path)).status_code == 401
+    observe.assert_not_awaited()
+    assert (p.node.pushes,p.node.selections) == (pushes,selections)

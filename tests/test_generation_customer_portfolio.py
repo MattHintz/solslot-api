@@ -11,16 +11,17 @@ from solslot_api.generation_customer_portfolio import read_current_portfolio
 from solslot_api.generation_customer_portfolio_routes import router
 from solslot_api.generation_customer_store import read_consent
 from solslot_api.generation_operations import reconcile_saved_operation
-from tests.test_generation_customer_routes import customer, core, BASE
+from tests.test_generation_customer_routes import customer, core
 from tests.test_generation_customer_launch import sign
 
 
 async def connected(p):
     key = Account.from_key(b'z'*32)
     generation = p.settings.deployment_generation_id
-    saved = (await p.client.post(BASE+'/reviews', json={
+    registration = p.customer_path+'/registration'
+    saved = (await p.client.post(registration+'/reviews', json={
         'generationId': generation, 'owner': key.address, 'authType': 'evm'})).json()
-    path = BASE+'/reviews/'+saved['registrationId']
+    path = registration+'/reviews/'+saved['registrationId']
     approved = await p.client.post(path+'/authorize', json={
         'generationId': generation, 'signature': sign(read_consent(saved['review']), key)})
     assert approved.status_code == 200, approved.text
@@ -38,10 +39,9 @@ async def connected(p):
     assert response.status_code == 200, response.text
     # Exactly the production cookie scope: the retired /sols route cannot
     # borrow it. Public users do not need Cloudflare administrator access.
-    p.client.cookies.clear()
     from solslot_api.credential_auth import VAULT_SESSION_COOKIE
-    cookie = response.cookies.get(VAULT_SESSION_COOKIE)
-    p.client.cookies.set(VAULT_SESSION_COOKIE, cookie, path='/protocol-api/next/customer')
+    cookie, = [item for item in response.cookies.jar if item.name == VAULT_SESSION_COOKIE]
+    assert cookie.path == p.customer_path and cookie.secure and not cookie.domain_specified
     async def primary_puzzle(puzzle, **kwargs):
         return [r.to_json_dict() for r in await p.c.client.get_coin_records_by_puzzle_hash(
             bytes32.from_hexstr(puzzle), include_spent_coins=False)]
