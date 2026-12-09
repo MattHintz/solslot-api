@@ -25,6 +25,9 @@ from solslot_puzzles import load_puzzle
 # Read the module on its importing thread; never retain it in a returned puzzle.
 _VAULT_INNER_HASH = bytes32(VAULT_INNER_MOD.get_tree_hash())
 GENERATION_VAULT_INNER_HASH = bytes32(load_puzzle('vault_singleton_inner_generation_v1.clsp').get_tree_hash())
+_GENERATION_MODULES = {'testnet11': GENERATION_VAULT_INNER_HASH,
+    'mainnet': bytes32(load_puzzle('vault_singleton_inner_generation_mainnet_v1.clsp').get_tree_hash())}
+
 
 
 def puzzle_hash_for_vault_full(
@@ -37,14 +40,17 @@ def puzzle_hash_for_vault_full(
     identity_attest_root: bytes32 = DEFAULT_IDENTITY_ATTEST_ROOT,
     zkpassport_bridge_policy_hash: bytes32 = DEFAULT_ZKPASSPORT_BRIDGE_POLICY_HASH,
     generation_vault: bool = False,
+    network: str = 'testnet11',
 ) -> bytes32:
+    if generation_vault and network not in _GENERATION_MODULES:
+        raise ValueError('unsupported generation custody network')
     owner = validate_owner_pubkey_for_auth_type(owner_pubkey_bytes, auth_type)
     singleton_struct = (SINGLETON_MOD_HASH, (vault_launcher_id, SINGLETON_LAUNCHER_HASH))
     # Program.to receives only fresh Python values and immutable bytes here.
     tree_hash = lambda value: bytes32(Program.to(value).get_tree_hash())
     struct_hash = tree_hash(singleton_struct)
     inner_hash = curry_and_treehash(
-        calculate_hash_of_quoted_mod_hash(GENERATION_VAULT_INNER_HASH if generation_vault else _VAULT_INNER_HASH),
+        calculate_hash_of_quoted_mod_hash(_GENERATION_MODULES[network] if generation_vault else _VAULT_INNER_HASH),
         struct_hash,
         tree_hash(owner),
         tree_hash(auth_type),
