@@ -10,6 +10,7 @@ from .chia_provider import ChiaProvider, ChiaProviderConfig, ChiaProviderError
 from .config import get_settings
 from .generation_admission import GenerationAdmissionMiddleware
 from .generation_consent_routes import router as consents
+from .mainnet_valuation_status import router as opening_status
 from .mainnet_confirmed_admin import ConfirmedRoutes, activate, validate_profile
 from .mainnet_registration_provider import COINSET_URL, RegistrationCoinset, verify_node
 
@@ -62,4 +63,5 @@ def create_app() -> FastAPI:
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=['solslot.com', '127.0.0.1', 'localhost'])
     app.include_router(authentication)
     app.include_router(consents)
+    app.include_router(opening_status)
     return app

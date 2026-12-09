@@ -28,7 +28,7 @@ def admit_retained_bytes(connection, retained: int, additional: int, limit: int)
 
 def connect_generation_sqlite(database, *args, generation_id=None, generation_network='testnet11',
                               founder_enrollment=False, governance_consent=False,
-                              allow_mainnet=False, **kwargs) -> sqlite3.Connection:
+                              allow_mainnet=False, governance_ballot=False, **kwargs) -> sqlite3.Connection:
     """Admit a generation-scoped writable database before any migration.
 
     Legacy paths and read-only evidence connections keep their existing
@@ -45,7 +45,7 @@ def connect_generation_sqlite(database, *args, generation_id=None, generation_ne
                 raise GenerationStorageError('state path belongs to another deployment generation')
             generation_id=generation
         bind_generation(con,generation_id,generation_network,founder_enrollment=founder_enrollment,
-                        governance_consent=governance_consent, allow_mainnet=allow_mainnet)
+                        governance_consent=governance_consent, allow_mainnet=allow_mainnet, governance_ballot=governance_ballot)
         return con
     except Exception:
         con.close()
@@ -66,10 +66,10 @@ def generation_path(path: str, generation_id: str | None) -> str:
 
 def bind_generation(connection: sqlite3.Connection, generation_id: str | None, network: str = 'testnet11',
                     *, founder_enrollment: bool = False, governance_consent: bool = False,
-                    allow_mainnet: bool = False) -> None:
+                    allow_mainnet: bool = False, governance_ballot: bool = False) -> None:
     """Call before any store migration. Recheck admission under a write lock."""
     customer_role = allow_mainnet and network == 'mainnet'
-    mainnet_roles = (founder_enrollment, governance_consent, customer_role)
+    mainnet_roles = (founder_enrollment, governance_consent, customer_role, governance_ballot)
     if sum(mainnet_roles) > 1:
         raise GenerationStorageError("Mainnet journals have separate roles")
     if any(mainnet_roles) and (network != "mainnet" or generation_id is None):
@@ -86,6 +86,8 @@ def bind_generation(connection: sqlite3.Connection, generation_id: str | None, n
             if len(rows) != 1 or tuple(rows[0]) != (generation_id, network):
                 raise GenerationStorageError('database belongs to another deployment generation')
             if ('mainnet_consent_journal_role' in tables) != bool(governance_consent):
+                raise GenerationStorageError('database was created for a different service')
+            if ('mainnet_ballot_journal_role' in tables) != governance_ballot:
                 raise GenerationStorageError('database was created for a different service')
             if ('mainnet_customer_journal_role' in tables) != customer_role:
                 raise GenerationStorageError('database was created for a different service')
@@ -106,6 +108,9 @@ def bind_generation(connection: sqlite3.Connection, generation_id: str | None, n
             if governance_consent:
                 connection.execute('CREATE TABLE mainnet_consent_journal_role (singleton INTEGER PRIMARY KEY CHECK(singleton=1))')
                 connection.execute('INSERT INTO mainnet_consent_journal_role VALUES (1)')
+            if governance_ballot:
+                connection.execute('CREATE TABLE mainnet_ballot_journal_role (singleton INTEGER PRIMARY KEY CHECK(singleton=1))')
+                connection.execute('INSERT INTO mainnet_ballot_journal_role VALUES (1)')
             if customer_role:
                 connection.execute('CREATE TABLE mainnet_customer_journal_role (singleton INTEGER PRIMARY KEY CHECK(singleton=1))')
                 connection.execute('INSERT INTO mainnet_customer_journal_role VALUES (1)')

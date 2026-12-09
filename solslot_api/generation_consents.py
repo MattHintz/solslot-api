@@ -323,6 +323,10 @@ def reviewed_statutes_bill(request, chain, *, now=None):
     return bill
 
 
+class ReviewedInputChanged(ValueError):
+    """A previously reviewed coin now has a different confirmed record."""
+
+
 async def consent_inputs_unchanged(document,provider):
     await native.check_primary_network(provider,document['review'].get('network','testnet11'))
     if document['request'].get('proposalKind')=='MINT_TEST_ONLY':
@@ -334,12 +338,12 @@ async def consent_inputs_unchanged(document,provider):
             observed.update(zip(batch,values,strict=True))
         for record in expected:
             current=read_confirmed_coin(observed[h(record.coin.name())],record.coin.name())
-            if current!=record or current.spent_height:raise ValueError('a reviewed input changed; refresh and prepare a new review')
+            if current!=record or current.spent_height:raise ReviewedInputChanged('a reviewed input changed; refresh and prepare a new review')
     else:
         for raw in document['confirmedInputs']:
             expected=read_confirmed_coin(raw, Coin.from_json_dict(raw['coin']).name())
             observed=read_confirmed_coin(await provider.get_coin_record_by_name_primary(h(expected.coin.name())),expected.coin.name())
-            if observed!=expected or observed.spent_height:raise ValueError('a reviewed input changed; refresh and prepare a new review')
+            if observed!=expected or observed.spent_height:raise ReviewedInputChanged('a reviewed input changed; refresh and prepare a new review')
     intent=document['request'].get('redemption')
     if intent:
         raw=document.get('redemptionParent')
