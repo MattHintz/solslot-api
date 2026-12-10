@@ -288,6 +288,8 @@ async def lifespan(app: FastAPI):
     validate_runtime_environment_namespace()
     validate_secret_env_file_permissions()
     settings = get_settings()
+    if settings.mainnet_customer_gifts_only:
+        raise ValueError('Use the isolated Mainnet customer gift ASGI entry point')
     if settings.mainnet_customer_tokens_only:
         raise ValueError('Use the isolated Mainnet customer token ASGI entry point')
     if settings.mainnet_customer_identity_only:
