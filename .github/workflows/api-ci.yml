@@ -94,9 +94,10 @@ jobs:
           set -euo pipefail
           retained="$(mktemp -d)"
           trap 'rm -rf -- "$retained"' EXIT
-          # The historical Testnet manifest pins this wheel. Keep it out of
-          # the audited environment that runs the current founder/API tests.
-          printf '%s\n' 'filelock==4.2.1 --hash=sha256:7be2662e9e826b9bba28afc0f843a123280d799a2ea44bb5d35ccec67905ae44 --hash=sha256:c4c937ccac2a813cee448e662a56366cfb374c0f8702e75f295c412cc1c5d5a3' > "$retained/requirements.txt"
+          # The coordinated protocol's reviewed generation runtime pins this
+          # wheel. Isolate it from the API runtime's separate constraints.lock.
+          # The tests below still verify the unchanged historical recovery data.
+          printf '%s\n' 'filelock==4.3.3 --hash=sha256:91d2427a74e2a5e78a1c94fc348dc8803b5f3f64dc5d6e6bab10bad29278650f --hash=sha256:a03c1dac54ffe24bd0e8478b37aa19d8f89186a9ccc90e2acac88ad809deb3b3' > "$retained/requirements.txt"
           python -m pip install --target "$retained/packages" --no-deps --only-binary=:all: --require-hashes -r "$retained/requirements.txt"
           PYTHONPATH="$retained/packages" python -m pytest -q \
             solslot-protocol/tests/test_recovery_dependencies.py \
