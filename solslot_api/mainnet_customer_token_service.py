@@ -62,6 +62,8 @@ def validate_profile(settings):
             or not settings.vault_session_cookie_secure
             or len(settings.vault_session_jwt_secret or '') < 32
             or settings.generation_customer_public_origin != 'https://solslot.com'
+            or getattr(settings, 'mainnet_customer_gifts_only', False)
+            or getattr(settings, 'verified_holder_gifts_enabled', False)
             or any((settings.mainnet_customer_registration_only, settings.mainnet_customer_identity_only,
                     settings.mainnet_confirmed_admin_only, settings.mainnet_founder_enrollment_only,
                     settings.alpha_writes_enabled, settings.generation_customer_identity_enabled,
@@ -76,9 +78,11 @@ def admitted_paths(settings):
               settings.vault_registry_path)
     owned = (settings.generation_index_db_path, settings.vault_token_db_path)
     paths = tuple(Path(path) for path in shared + owned)
+    identities = [(path.stat().st_dev, path.stat().st_ino) for path in paths if path.exists()]
     if (any(not path.is_absolute() for path in paths)
             or any(not Path(path).is_file() for path in shared)
-            or len({path.resolve() for path in paths}) != len(paths)):
+            or len({path.resolve() for path in paths}) != len(paths)
+            or len(set(identities)) != len(identities)):
         raise ValueError('TOKEN_EXISTING_REGISTRATION_AND_SEPARATE_JOURNALS_REQUIRED')
 
 
