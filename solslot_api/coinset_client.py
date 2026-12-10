@@ -180,6 +180,13 @@ class CoinsetClient:
         r = await self._post("/get_puzzle_and_solution", body)
         return r.get("coin_solution")
 
+    async def has_pending_spends(self, coin_id: str) -> bool:
+        """Missing RPC fields cannot establish that a selected token input is free."""
+        reply = await self._post("/get_mempool_items_by_coin_name", {"coin_name": _hex0x(coin_id)})
+        if not isinstance(reply, dict) or reply.get("success") is not True or not isinstance(reply.get("mempool_items"), list):
+            raise ValueError("Primary pending spend evidence is unavailable")
+        return bool(reply["mempool_items"])
+
     async def get_mempool_items_by_coin_name(
         self, coin_id: str
     ) -> list[dict[str, Any]]:

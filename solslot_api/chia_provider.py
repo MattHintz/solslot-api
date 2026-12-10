@@ -304,6 +304,22 @@ class ChiaProvider:
                 **({'require_complete':True} if require_complete else {})),
         )
 
+    async def get_recent_coin_records_primary(self, puzzle_hash: str, *, start: int, end: int):
+        """Read a complete, bounded deposit history from the authoritative primary."""
+        if type(start) is not int or type(end) is not int or not 0 <= start < end <= start + 4608:
+            raise ValueError("The recent coin range is invalid.")
+        return await self._primary_read(
+            'recent vault token deposits',
+            lambda client: client.get_coin_records_by_puzzle_hash(
+                puzzle_hash, include_spent=True, start_height=start, end_height=end, require_complete=True),
+        )
+
+    async def get_block_record_primary(self, header_hash: str):
+        return await self._primary_read("token ancestry", lambda client: client.get_block_record(header_hash))
+
+    async def get_pending_spends_primary(self, coin_id: str):
+        return await self._primary_read("token pending input", lambda client: client.has_pending_spends(coin_id))
+
     async def get_coin_records_by_parent_ids(
         self, parent_ids: list[str], *, include_spent: bool = False
     ) -> list[dict[str, Any]]:
