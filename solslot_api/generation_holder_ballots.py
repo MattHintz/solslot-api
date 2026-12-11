@@ -43,6 +43,7 @@ from .generation_holder_evidence import resolve_holder_custody
 from .generation_holding_evidence import verified_sgt_inputs
 from .generation_operations import canonical
 from .generation_registry_evidence import _program
+from . import mainnet_valuation_sponsorship as sponsor
 from .generation_storage import connect_generation_sqlite, generation_path, admit_retained_bytes
 from .generation_mint_reviews import reviewed_mint_edition
 
@@ -62,11 +63,13 @@ class HolderBallotRequest(Model):
     proposal_id:Hash=Field(alias='proposalId')
     consent_package_id:Hash|None=Field(default=None,alias='consentPackageId')
     expected_inputs:ExpectedInputs=Field(alias='expectedInputs')
-    fee_cap_mojos:int=Field(alias='feeCapMojos',strict=True,ge=0,le=1_000_000_000)
+    fee_cap_mojos:int=Field(alias='feeCapMojos',strict=True,ge=0,le=sponsor.MAX_REVIEW_INTEGER)
     selected:tuple[SelectedHolderCoin,...]=Field(min_length=1,max_length=32)
 
     @model_validator(mode='after')
     def selection(self):
+        if self.fee_cap_mojos > sponsor.ORDINARY_LIMIT:
+            sponsor.require_ballot(self)
         if bool(self.consent_package_id)!=(self.kind=='OPEN_PROPOSAL'):
             raise ValueError('opening requires the exact saved administrator consent')
         if (len({v.coin_id for v in self.selected})!=len(self.selected)
@@ -345,6 +348,7 @@ async def prepare_holder_ballot(request,*,anchor,custodies,provider,store,consen
 async def sign_holder_ballot(identity,coin_id,signature,*,provider,store,clock=time.time):
     doc=store.document(identity)
     async with asyncio.timeout(20):await ballot_inputs_unchanged(doc,provider)
+    sponsor.check_signing_window(doc['request'],int(clock()))
     return store.record_signature(identity,coin_id,signature,int(clock()))
 
 

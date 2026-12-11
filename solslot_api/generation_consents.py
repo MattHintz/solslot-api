@@ -22,6 +22,7 @@ from chia.types.coin_spend import CoinSpend
 from chia_rs import AugSchemeMPL, G2Element
 from chia_rs.sized_bytes import bytes32
 from . import native_admin_identity as native
+from . import mainnet_valuation_sponsorship as sponsor
 from pydantic import Field, model_validator
 
 from solslot_puzzles.admin_authority_v3_driver import parse_inner_puzzle
@@ -60,7 +61,7 @@ class ConsentRequest(Model):
     kind:Literal['PUBLICATION_APPROVAL','PAUSE_NEW_OPERATIONS']
     coadministrator_slot:int=Field(alias='coadministratorSlot',strict=True,ge=1,le=2)
     expected_inputs:ExpectedInputs=Field(alias='expectedInputs')
-    fee_cap_mojos:int=Field(alias='feeCapMojos',strict=True,ge=0,le=1_000_000_000)
+    fee_cap_mojos:int=Field(alias='feeCapMojos',strict=True,ge=0,le=sponsor.MAX_REVIEW_INTEGER)
     proposal_kind:Literal['UPGRADE','PARAMETERS','STATUTES','REOPEN','MINT_TEST_ONLY','FUND_REDEMPTION']|None=Field(default=None,alias='proposalKind')
     mint_review_id:Hash|None=Field(default=None,alias='mintReviewId')
     voting_seconds: int | None = Field(default=None, alias='votingSeconds', strict=True,
@@ -73,6 +74,8 @@ class ConsentRequest(Model):
 
     @model_validator(mode='after')
     def exact_fields(self):
+        if self.fee_cap_mojos > sponsor.ORDINARY_LIMIT:
+            sponsor.require_publication(self)
         if (self.proposal_kind is not None)!=(self.kind=='PUBLICATION_APPROVAL'):
             raise ValueError('publication requires an explicit typed proposal')
         if bool(self.upgrade)!=(self.proposal_kind=='UPGRADE'):
@@ -507,6 +510,7 @@ async def sign_consent(identity,slot,signature,*,anchor,provider,store,clock=tim
     if anchor.administrator is None:raise ValueError('frozen administrator anchor is unavailable')
     restore_consent(document,anchor.administrator)
     async with asyncio.timeout(20):await consent_inputs_unchanged(document,provider)
+    sponsor.check_signing_window(document['request'],int(clock()))
     return store.record_signature(identity,slot,signature,int(clock()))
 
 

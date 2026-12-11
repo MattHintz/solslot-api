@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 import time
+from chia_rs import G1Element, SpendBundle
 from pathlib import Path
 
 from chia_rs.sized_bytes import bytes32
@@ -19,6 +20,7 @@ from .generation_storage import generation_path
 from .mainnet_registration_provider import synced_peak
 from .mainnet_valuation_status import opening_state
 from .native_admin_identity import check_primary_network
+from . import mainnet_valuation_sponsorship as sponsorship
 from .protocol_admission import (
     admission_conditions, mempool_fee_floor, primary_admission_state, require_absolute_admission,
     require_relative_admission,
@@ -34,18 +36,25 @@ def package_id(value):
 
 
 async def build_valuation_operation(publication, action, ballot, *, anchor, provider, consents, holders,
-                                    pinned_digest, clock=time.time):
+                                    pinned_digest, clock=time.time, sponsor=None):
     if action not in ACTIONS or bool(ballot) != (action in ('open', 'cast')):
         raise ValueError('Open and cast require the exact holder package; maintenance uses the confirmed proposal')
     consent = consents.document(publication)
     body = ConsentRequest.model_validate(consent['request'])
     review = consent['review']
+    if sponsor is not None:
+        sponsorship.require_publication(body)
+        if (action != 'open' or sponsor != sponsorship.selected_grant() or review['proposalId'] != sponsor['proposalId']
+                or clock() >= sponsor['expiresAt']):
+            raise ValueError('The sponsored opening is outside its admitted scope or time')
+    required_fee = sponsor['feeMojos'] if sponsor is not None else 0
     if (consents.network != 'mainnet' or anchor.network != 'mainnet' or review['network'] != 'mainnet'
             or body.digest != pinned_digest or review['requestDigest'] != pinned_digest
             or bytes32.from_hexstr(consents.generation_id) != anchor.issuance.generation
             or body.generation_id != consents.generation_id or body.kind != 'PUBLICATION_APPROVAL'
             or body.proposal_kind != 'STATUTES' or not body.statutes or body.statutes.record_kind != 'COLLECTION'
-            or body.fee_cap_mojos != 0):
+            or (body.fee_cap_mojos != required_fee and not
+                (action != 'open' and sponsor is None and body.digest == sponsorship.PUBLICATION_DIGEST))):
         raise ValueError('The selected Mainnet collection review does not match the configured zero-fee publication')
     chain = await resolve_generation_chain(anchor, provider=provider)
     stage, _ = opening_state(chain, review, int(clock()))
@@ -60,7 +69,7 @@ async def build_valuation_operation(publication, action, ballot, *, anchor, prov
         saved = holders.document(ballot)
         request = saved['request']
         if (request['kind'] != ACTIONS[action] or request['proposalId'] != review['proposalId']
-                or saved['review']['proposal'] != review['proposal'] or request['feeCapMojos'] != 0
+                or saved['review']['proposal'] != review['proposal'] or request['feeCapMojos'] != required_fee
                 or request.get('consentPackageId') != (publication if action == 'open' else None)):
             raise ValueError('The holder did not authorize this exact zero-fee proposal operation')
         operation = await build_holder_operation(ballot, anchor=anchor, provider=provider, store=holders,
@@ -80,15 +89,20 @@ async def build_valuation_operation(publication, action, ballot, *, anchor, prov
     return operation.bundle(), review['proposalId']
 
 
-async def check_zero_fee(bundle, provider, target_seconds):
+async def check_network_fee(bundle, provider, target_seconds, *, expected_fee, max_cost=None):
     """Send only the native cost and individual coin IDs to the read provider."""
-    if sum(c.amount for c in bundle.removals()) != sum(c.amount for c in bundle.additions()):
-        raise ValueError('The assembled transaction spends a fee outside the approved zero-mojo ceiling')
+    actual_fee = sum(c.amount for c in bundle.removals()) - sum(c.amount for c in bundle.additions())
+    if actual_fee != expected_fee:
+        if expected_fee == 0:
+            raise ValueError('The assembled transaction spends a fee outside the approved zero-mojo ceiling')
+        raise ValueError('The assembled transaction differs from the approved sponsor payment')
     await check_primary_network(provider, 'mainnet')
     peak = synced_peak(await provider.get_blockchain_state_primary())
     height = peak['height']
     conditions = admission_conditions(bundle, height, 'mainnet', reviewed_network='mainnet')
     cost = int(conditions.cost)
+    if max_cost is not None and cost > max_cost:
+        raise ValueError('The signed opening exceeds the priced native cost limit')
     result = await provider.get_fee_estimate(cost=cost, target_times=[target_seconds], require_primary=True)
     quoted_height, used, capacity, timestamp = primary_admission_state(result)
     if result.get('target_times') != [target_seconds] or not height <= quoted_height <= height + 4:
@@ -101,8 +115,10 @@ async def check_zero_fee(bundle, provider, target_seconds):
     if not isinstance(estimates, list) or len(estimates) != 1 or type(estimates[0]) is not int or estimates[0] < 0:
         raise ValueError('The primary node did not return a valid fee estimate')
     minimum = max(estimates[0], mempool_fee_floor(cost, used, capacity))
-    if minimum:
-        raise ValueError(f'Current fee preflight requires {minimum} mojos for {cost} cost. The approved cap is zero.')
+    if minimum > expected_fee:
+        if expected_fee == 0:
+            raise ValueError(f'Current fee preflight requires {minimum} mojos for {cost} cost. The approved cap is zero.')
+        raise ValueError(f'Current fee preflight requires {minimum} mojos, above the approved sponsor payment')
     require_absolute_admission(conditions, height=quoted_height, peak_time=timestamp)
     await require_relative_admission(conditions, bundle, provider=provider, height=quoted_height,
                                      peak_time=timestamp, network='mainnet')
@@ -119,8 +135,12 @@ async def check_zero_fee(bundle, provider, target_seconds):
         stable_hash = original['block_record']['header_hash'] if original.get('success') is True else None
     if stable_hash != peak['header_hash']:
         raise ValueError('Mainnet reorganized during preflight; reconcile the saved package again')
-    return {'spendBundleId': '0x' + bundle.name().hex(), 'cost': cost, 'feeMojos': 0,
+    return {'spendBundleId': '0x' + bundle.name().hex(), 'cost': cost, 'feeMojos': actual_fee,
             'quoteHeight': quoted_height, 'quotePeakTimestamp': timestamp, 'targetSeconds': target_seconds}
+
+
+async def check_zero_fee(bundle, provider, target_seconds):
+    return await check_network_fee(bundle, provider, target_seconds, expected_fee=0)
 
 
 def write_private_bundle(destination, bundle):
@@ -156,12 +176,27 @@ async def run(options):
     async with app.router.lifespan_context(app):
         state = app.state
         holders = state.generation_ballots if options.ballot else None
+        wallet_path = getattr(options, 'sponsor_wallet', None)
+        grant = sponsorship.selected_grant() if wallet_path is not None else None
         async with asyncio.timeout(180):
             bundle, proposal = await build_valuation_operation(
                 options.publication, options.action, options.ballot, anchor=state.generation_index.anchor,
                 provider=state.coinset, consents=state.generation_consents, holders=holders,
-                pinned_digest=settings.generation_valuation_request_digest)
-            receipt = await check_zero_fee(bundle, state.coinset, settings.protocol_medium_fee_target_seconds)
+                pinned_digest=settings.generation_valuation_request_digest, sponsor=grant)
+            if grant is None:
+                receipt = await check_zero_fee(bundle, state.coinset, settings.protocol_medium_fee_target_seconds)
+            else:
+                if wallet_path.is_symlink() or not wallet_path.is_file() or wallet_path.stat().st_size > 100_000:
+                    raise ValueError('Invalid private Sage sponsor response')
+                record = json.loads(wallet_path.read_bytes())
+                wallet = SpendBundle.from_json_dict(record['bundle'])
+                if len(wallet.coin_spends) != 1:
+                    raise ValueError('Exactly one reviewed Sage spend is required')
+                pubkey = G1Element.from_bytes(bytes.fromhex(record['publicKey'].removeprefix('0x')))
+                bundle = sponsorship.add_wallet_authorization(bundle, grant, wallet,
+                    source=wallet.coin_spends[0].coin, public_key=pubkey)
+                receipt = await check_network_fee(bundle, state.coinset, settings.protocol_medium_fee_target_seconds,
+                    expected_fee=grant['feeMojos'], max_cost=grant['maxCost'])
         with state.generation_admission.request_context():
             if options.ballot and holders.status(options.ballot, int(time.time()))['stage'] != 'READY':
                 raise ValueError('Holder signature window ended during preflight')
@@ -180,6 +215,7 @@ def main():
     parser.add_argument('--publication', required=True, type=package_id)
     parser.add_argument('--ballot', type=package_id, help='saved, fully authorized OPEN or CAST holder package')
     parser.add_argument('--output', type=Path, help='create a private Chia SpendBundle JSON at a new file path')
+    parser.add_argument('--sponsor-wallet', type=Path, help='private exact signed fee spend for the sponsored opening')
     args = parser.parse_args()
     if bool(args.ballot) != (args.action in ('open', 'cast')):
         parser.error('supply --ballot for open and cast only')
