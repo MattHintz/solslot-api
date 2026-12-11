@@ -44,9 +44,15 @@ class HolderDesk:
     def proposal(self):
         return self.document['review']['proposalId']
 
+    def fee_for(self, kind):
+        from . import mainnet_valuation_sponsorship as sponsor
+        if kind == 'CAST_VOTE' and self.consent.digest == sponsor.PUBLICATION_DIGEST:
+            return 0
+        return self.consent.fee_cap_mojos
+
     def require_scope(self, ballot):
         if (ballot.proposal_id != self.proposal or ballot.generation_id != self.store.generation_id
-                or ballot.fee_cap_mojos != self.consent.fee_cap_mojos
+                or ballot.fee_cap_mojos != self.fee_for(ballot.kind)
                 or (ballot.kind == 'OPEN_PROPOSAL' and ballot.consent_package_id != self.publication)):
             raise unavailable(403, 'HOLDER_BALLOT_PUBLICATION_MISMATCH')
 
@@ -67,7 +73,7 @@ class HolderDesk:
             status['checkedAt'], {**inputs, 'components': {}})
         return {**selection, 'kind': kind, 'proposalId': self.proposal,
             'consentPackageId': self.publication if kind == 'OPEN_PROPOSAL' else None,
-            'feeCapMojos': self.consent.fee_cap_mojos}
+            'feeCapMojos': self.fee_for(kind)}
 
     async def require_current(self, ballot):
         self.require_scope(ballot)

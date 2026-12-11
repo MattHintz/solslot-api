@@ -57,3 +57,20 @@ async def test_preflight_failures_do_not_return_a_bundle(change,fixture):
         f.node.get_blockchain_state_primary.side_effect=[f.state, f.state, replacement, replacement]
     with pytest.raises((ValueError,ProtocolSubmissionError)):
         await export.check_zero_fee(f.bundle, f.node, 300)
+
+
+@pytest.mark.asyncio
+async def test_paid_opening_enforces_signed_amount_quote_and_cost(fixture):
+    f = fixture
+    f.bundle.removals = lambda: [NS(amount=26)]
+    f.bundle.additions = lambda: [NS(amount=21)]
+    f.fee['estimates'] = [5]
+    receipt = await export.check_network_fee(f.bundle, f.node, 300, expected_fee=5, max_cost=1000)
+    assert receipt['feeMojos'] == 5
+    with pytest.raises(ValueError, match='approved sponsor payment'):
+        await export.check_network_fee(f.bundle, f.node, 300, expected_fee=4, max_cost=1000)
+    with pytest.raises(ValueError, match='priced native cost'):
+        await export.check_network_fee(f.bundle, f.node, 300, expected_fee=5, max_cost=999)
+    f.fee['estimates'] = [6]
+    with pytest.raises(ValueError, match='above the approved sponsor payment'):
+        await export.check_network_fee(f.bundle, f.node, 300, expected_fee=5, max_cost=1000)
