@@ -67,6 +67,7 @@ def timestamp():
 class Store:
     def __init__(self,path,catalog,key,asset_root=None,*,alias_mode='key-file',generation=None):
         self.path=path
+        self.profiles=None
         self.asset_root=Path(asset_root).resolve() if asset_root is not None else None
         if self.asset_root is not None and not self.asset_root.is_dir():
             raise ValueError('The configured static properties directory is missing')
@@ -256,16 +257,17 @@ class Store:
                                    published=bool(page['published']),draft=bool(page['draft']))
             return state
 
-    def viewer(self,slug,vault):
+    def viewer(self,slug,vault,account=None):
         self.revision(slug)
         if not vault:return {'viewer':None}
         actor=self.digest('member',slug,self.aliases.actor('member',vault))
         with self.tx() as c:
             row=c.execute('SELECT stars FROM ratings WHERE slug=? AND actor=?',(slug,actor)).fetchone()
-        return dict(viewer='Vault '+actor[:8].upper(),stars=row[0] if row else 0,
+            label=self.profiles.byline(c,account) if self.profiles and account else ''
+        return dict(**({'displayName':label} if label else {}),viewer='Vault '+actor[:8].upper(),stars=row[0] if row else 0,
                     token=self.digest('action',slug,vault,int(time.time())//1800))
 
-    def change(self,slug,subject,req,admin=False):
+    def change(self,slug,subject,req,admin=False,*,account=None):
         if not isinstance(req,dict):reject()
         action=req.get('action')
         raw_subject=subject
@@ -284,6 +286,13 @@ class Store:
                 if action not in ('publish','hide','restore','reply','editDetails'): reject()
             else:
                 if action not in ('question','feedback','reply','rate','report'):reject()
+                if 'displayName' in req:
+                    if action not in ('question','feedback','reply') or not self.profiles or not account:
+                        reject(409,'Refresh your discussion name.')
+                    label=self.profiles.byline(c,account)
+                    if not label or label!=req['displayName']:reject(409,'Refresh your discussion name.')
+                    author=label+' · '+author
+                    req={k:v for k,v in req.items() if k!='displayName'}
                 now=int(time.time())
                 quota=self.digest('quota',subject)
                 c.execute('DELETE FROM limits WHERE start<=?',(now-60,))
@@ -405,21 +414,38 @@ def create(store,auth,origin='https://solslot.com'):
                 i+=1
         return StreamingResponse(stream(),media_type='text/event-stream',headers={'X-Accel-Buffering':'no'})
 
+    @app.post(MEMBERS+'/account/profile')
+    async def profile(request:Request):
+        if store.profiles is None:reject(503,'Profile unavailable.')
+        data=await read_body(request,origin,4096)
+        if not isinstance(data,dict):reject()
+        account=await auth.account(request)
+        if not account:reject(401,'Sign in to your vault.')
+        return await asyncio.to_thread(store.profiles.access,account,data,
+                                       request.headers.get('x-community-session',''))
+
+    async def member(request):
+        if store.profiles is None:
+            return await auth.vault(request),None
+        account=await auth.account(request)
+        return (account[1] if account else None),account
+
     @app.get(MEMBERS+'/{slug}')
     async def viewer(slug:str,request:Request):
         store.revision(slug)
-        return await asyncio.to_thread(store.viewer,slug,await auth.vault(request))
+        vault,account=await member(request)
+        return await asyncio.to_thread(store.viewer,slug,vault,account)
 
     @app.post(MEMBERS+'/{slug}')
     async def contribute(slug:str,request:Request):
         data=await read_body(request,origin)
         store.revision(slug)
-        vault=await auth.vault(request)
+        vault,account=await member(request)
         if not vault:reject(401,'Connect your vault to post.')
         token=request.headers.get('x-community-session','')
         if not re.fullmatch('[0-9a-f]{64}',token) or not any(hmac.compare_digest(token,store.digest('action',slug,vault,(int(time.time())//1800)-age)) for age in (0,1)):
             reject(403,'Your session changed. Refresh and check your vault.')
-        return await asyncio.to_thread(store.change,slug,vault,data)
+        return await asyncio.to_thread(store.change,slug,vault,data,account=account)
 
     @app.get(DESK+'/projects')
     async def projects(request:Request):
