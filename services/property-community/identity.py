@@ -15,6 +15,8 @@ from fastapi import HTTPException, Request
 CUSTOMER_URL = "https://solslot.com/protocol-api/mainnet/customer/registration/session"
 ADMIN_URL = "https://solslot.com/genesis-admin/mainnet/api/admin/auth/session"
 VALUATION_ADMIN_URL = "https://solslot.com/genesis-admin/mainnet/api/valuation/admin/auth/session"
+LOOPBACK_CUSTOMER_URL = "http://127.0.0.1:18977/customer/registration/session"
+LOOPBACK_ADMIN_URL = "http://127.0.0.1:18967/admin/auth/session"
 VAULT_COOKIE = "solslot_vault_session_v2"
 _JWT = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 _NO_STORE = {"Cache-Control": "private, no-store"}
@@ -61,7 +63,7 @@ def _object(payload: bytes) -> dict:
 async def _read(url: str, credential: dict[str, str]) -> dict:
     # Isolate each request. Never pass client-selected destinations, extra cookies,
     # forwarding headers, or upstream response bodies into the community API.
-    headers = {"Accept": "application/json", "Accept-Encoding": "identity",
+    headers = {"Host": "solslot.com", "Accept": "application/json", "Accept-Encoding": "identity",
                "Cache-Control": "no-store", **credential}
     try:
         async with asyncio.timeout(8), httpx.AsyncClient(
@@ -92,9 +94,17 @@ class Identity:
     customer_url: str
     admin_url: str
     generation: str
+    loopback: bool = False
+
+    @classmethod
+    def same_machine(cls, generation: str) -> Identity:
+        """Only for the co-located registration and confirmed valuation processes."""
+        return cls(LOOPBACK_CUSTOMER_URL, LOOPBACK_ADMIN_URL, generation, loopback=True)
 
     def __post_init__(self) -> None:
-        if (self.customer_url != CUSTOMER_URL or self.admin_url not in (ADMIN_URL, VALUATION_ADMIN_URL)
+        expected = ((LOOPBACK_CUSTOMER_URL, LOOPBACK_ADMIN_URL),) if self.loopback else (
+            (CUSTOMER_URL, ADMIN_URL), (CUSTOMER_URL, VALUATION_ADMIN_URL))
+        if (type(self.loopback) is not bool or (self.customer_url, self.admin_url) not in expected
                 or not _digest(self.generation)):
             raise ValueError("Configure the exact Solslot session endpoints and mainnet generation.")
 

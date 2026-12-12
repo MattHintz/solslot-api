@@ -6,6 +6,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 import community
@@ -129,8 +130,6 @@ def test_factory_connects_actual_identity_adapter_to_private_posting(files, monk
 
 
 def test_desk_uses_configured_authority_and_rechecks_before_each_edit(files, monkeypatch):
-    from fastapi import HTTPException
-
     owner = "0x" + "11" * 20
     claims = dict(scope="admin", generation_id=GENERATION, sub=owner,
                   authority_slot=1, auth_type="evm", exp=int(time.time()) + 60)
@@ -225,3 +224,106 @@ def test_eventsource_revisions_heartbeat_disconnect_and_reconnect(files, monkeyp
     assert writer.state(OTHER)["revision"] == 1
     # A disconnected viewer refreshes from the latest revision, without receiving old post bodies.
     assert asyncio.run(listen(runtime.application(), count=1, last=1)) == ["id: 2\ndata: 2\n\n"]
+
+
+def journal_mode(monkeypatch):
+    monkeypatch.setenv("COMMUNITY_ALIAS_MODE", "journal")
+    monkeypatch.setenv("COMMUNITY_SESSION_MODE", "loopback")
+    monkeypatch.delenv("COMMUNITY_ALIAS_KEY_FILE")
+    monkeypatch.delenv("COMMUNITY_DESK_SESSION_URL")
+
+
+def test_new_journal_opaque_aliases_and_creator_persist_but_action_nonce_rotates(files, monkeypatch):
+    from identity import VAULT_COOKIE, LOOPBACK_ADMIN_URL, LOOPBACK_CUSTOMER_URL
+    import sqlite3
+    journal_mode(monkeypatch)
+    launcher = "0x" + "55" * 32
+    owner = "0x" + "13" * 20
+    public_cookie = "mock.session.example"
+    admin_claims = dict(scope="admin", generation_id=GENERATION, sub=owner,
+                        authority_slot=2, auth_type="evm", exp=int(time.time()) + 120)
+    part = base64.urlsafe_b64encode(json.dumps(admin_claims).encode()).decode().rstrip("=")
+    token = "Bearer mock." + part + ".example"
+
+    async def verify(url, credential):
+        if url == LOOPBACK_ADMIN_URL:
+            assert credential == {"Authorization": token}
+            return {"active": True, "owner": owner, "authority_slot": 2}
+        assert url == LOOPBACK_CUSTOMER_URL
+        assert credential == {"Cookie": VAULT_COOKIE + "=" + public_cookie}
+        now = int(time.time())
+        return dict(schema="solslot.current-customer-session.v1", network="mainnet", generationId=GENERATION,
+                    authType="evm", owner=owner, checkedAt=now, sessionExpiresAt=now + 120,
+                    vault=dict(network="mainnet", generationId=GENERATION, vaultLauncherId=launcher))
+
+    monkeypatch.setattr("identity._read", verify)
+    member = f"{community.MEMBERS}/{HOUSE}"
+    desk = {"Origin": SITE, "Authorization": token}
+    page = dict(action="savePage", slug="townhouse", revision=None, publish=False,
+                profile=dict(name="Townhouse", location="City", type="House", status="Draft",
+                             summary="Current plans", gallery=[], facts=[], risks=[]))
+    with TestClient(runtime.application(), base_url=SITE) as first:
+        first.cookies.set(VAULT_COOKIE, public_cookie)
+        before = first.get(member).json()
+        assert before["viewer"] != first.get(f"{community.MEMBERS}/{OTHER}").json()["viewer"]
+        h = {"Origin": SITE, "X-Community-Session": before["token"]}
+        assert first.post(member, headers=h, json=dict(action="rate", stars=4)).status_code == 200
+        assert first.post(f"{community.DESK}/projects", headers=desk, json=page).status_code == 200
+    with TestClient(runtime.application(), base_url=SITE) as second:
+        second.cookies.set(VAULT_COOKIE, public_cookie)
+        after = second.get(member).json()
+        assert after["viewer"] == before["viewer"] and after["stars"] == 4
+        assert after["token"] != before["token"]
+        assert second.post(member, headers=h, json=dict(action="rate", stars=1)).status_code == 403
+        h["X-Community-Session"] = after["token"]
+        assert second.post(member, headers=h, json=dict(action="rate", stars=5)).json()["rating"]["count"] == 1
+        assert second.get(f"{community.DESK}/townhouse", headers=desk).json()["page"]["draft"]
+        published = second.post(f"{community.DESK}/projects", headers=desk, json=dict(page, revision=1, publish=True))
+        assert published.json()["page"]["published"]
+
+    reopened = community.Store(files.db, files.projects, None, alias_mode="journal", generation=GENERATION)
+    assert "page" not in reopened.state("townhouse", "different-operator")
+    with pytest.raises(HTTPException) as denied:
+        reopened.save_page("different-operator", dict(page, revision=2))
+    assert denied.value.status_code == 403
+    with sqlite3.connect(files.db) as db:
+        contents = "\n".join(db.iterdump())
+        assert all(value not in contents for value in
+                   (token, owner, launcher, public_cookie, before["token"], after["token"], "different-operator"))
+        assert db.execute("SELECT COUNT(*) FROM private_aliases").fetchone()[0] == 3
+
+
+def test_journal_cannot_change_mode_key_or_generation(files, monkeypatch):
+    runtime.application()
+    with pytest.raises(ValueError):
+        community.Store(files.db, files.projects, bytes(32))
+    journal_mode(monkeypatch)
+    with pytest.raises(ValueError):
+        runtime.application()
+    new = files.db.parent / "new.db"
+    monkeypatch.setenv("COMMUNITY_DB", str(new))
+    runtime.application()
+    with pytest.raises(ValueError):
+        community.Store(new, files.projects, bytes(32))
+    monkeypatch.setenv("COMMUNITY_GENERATION", "0x" + "41" * 32)
+    with pytest.raises(ValueError):
+        runtime.application()
+
+
+def test_journal_mode_refuses_unmarked_existing_database(files, monkeypatch):
+    import sqlite3
+    with sqlite3.connect(files.db) as db:
+        db.execute("CREATE TABLE projects(slug TEXT PRIMARY KEY, rev INTEGER, news INTEGER)")
+    journal_mode(monkeypatch)
+    with pytest.raises(ValueError, match="pre-existing"):
+        runtime.application()
+
+
+@pytest.mark.parametrize("setting", ["COMMUNITY_ALIAS_MODE", "COMMUNITY_SESSION_MODE",
+                                     "COMMUNITY_DESK_SESSION_URL", "COMMUNITY_ALIAS_KEY_FILE"])
+def test_explicit_modes_reject_mixed_configuration(files, monkeypatch, setting):
+    journal_mode(monkeypatch)
+    monkeypatch.setenv(setting, "wrong")
+    with pytest.raises(RuntimeError):
+        runtime.application()
+    assert not files.db.exists()

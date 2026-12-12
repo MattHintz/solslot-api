@@ -178,3 +178,38 @@ def test_unavailable_is_not_signed_out_and_redirects_are_never_followed(upstream
     upstream[1].append(result)
     fails(IDENTITY.vault(request(("cookie", COOKIE))), 503)
     assert len(upstream[0]) == 1
+
+
+def test_loopback_uses_only_pinned_gets_with_explicit_host(upstream):
+    calls, responses = upstream
+    adapter = Identity.same_machine(GEN)
+    auth = authorization()
+    both = request(auth, ("cookie", COOKIE + "; unrelated=private"), ("host", "other.invalid"))
+    responses.extend([valid(snapshot()), valid(dict(active=True, owner=EVM, authority_slot=0))])
+    assert asyncio.run(adapter.vault(both)) == VAULT
+    assert asyncio.run(adapter.admin(both)) == EVM
+    buyer, desk = calls
+    assert str(buyer.url) == "http://127.0.0.1:18977/customer/registration/session"
+    assert str(desk.url) == "http://127.0.0.1:18967/admin/auth/session"
+    assert buyer.headers["host"] == desk.headers["host"] == "solslot.com"
+    assert buyer.headers["cookie"] == COOKIE and "authorization" not in buyer.headers
+    assert desk.headers["authorization"] == auth[1] and "cookie" not in desk.headers
+
+
+def test_loopback_rejects_reconfiguration_and_untrusted_responses(upstream):
+    calls, responses = upstream
+    adapter = Identity.same_machine(GEN)
+    for buyer, desk, mode in [
+        (adapter.customer_url, adapter.admin_url, False), (CUSTOMER_URL, adapter.admin_url, True),
+        (adapter.customer_url, ADMIN_URL, True), (adapter.customer_url + "/", adapter.admin_url, True),
+        (adapter.customer_url, adapter.admin_url.replace("127.0.0.1", "localhost"), True),
+    ]:
+        with pytest.raises(ValueError):
+            Identity(buyer, desk, GEN, loopback=mode)
+    responses.extend([httpx.Response(302, headers={"location": ADMIN_URL}),
+                      httpx.Response(200, json=snapshot()), httpx.Response(403), httpx.Response(401)])
+    fails(adapter.admin(request(authorization())), 503)
+    fails(adapter.vault(request(("cookie", COOKIE))), 503)
+    fails(adapter.admin(request(authorization())), 403)
+    assert asyncio.run(adapter.vault(request(("cookie", COOKIE)))) is None
+    assert len(calls) == 4

@@ -15,8 +15,10 @@ from fastapi import FastAPI,Request,HTTPException
 from fastapi.responses import JSONResponse,StreamingResponse,Response
 if __package__:
     from . import pages
+    from .aliases import Aliases
 else:
     import pages
+    from aliases import Aliases
 
 SLUG = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*')
 MEMBERS = '/protocol-api/mainnet/customer/community'
@@ -49,16 +51,15 @@ def timestamp():
     return datetime.now(timezone.utc).isoformat(timespec='seconds')
 
 class Store:
-    def __init__(self,path,catalog,key,asset_root=None):
-        if not isinstance(key,bytes) or len(key)<32: raise ValueError('Missing project alias key')
+    def __init__(self,path,catalog,key,asset_root=None,*,alias_mode='key-file',generation=None):
         self.path=path
-        self.key=key
         self.asset_root=Path(asset_root).resolve() if asset_root is not None else None
         if self.asset_root is not None and not self.asset_root.is_dir():
             raise ValueError('The configured static properties directory is missing')
         self.catalog={row['id']:row['name'] for row in catalog}
         if not catalog or len(catalog)!=len(self.catalog) or any(not SLUG.fullmatch(k) or len(k)>100 or k=='projects' for k in self.catalog):
             raise ValueError('Expected distinct approved property slugs')
+        self.aliases=Aliases(self,key,alias_mode,generation)
         with self.tx() as c:
             c.executescript('''
               PRAGMA journal_mode=WAL;
@@ -102,7 +103,7 @@ class Store:
         finally:c.close()
 
     def digest(self,*args):
-        return hmac.new(self.key,json.dumps(args).encode(),sha256).hexdigest()
+        return self.aliases.digest(*args)
 
     def _creator(self,slug,admin):
         return self.digest('page-creator',slug,admin)
@@ -119,6 +120,7 @@ class Store:
         return page
 
     def projects(self,admin):
+        admin=self.aliases.actor('admin',admin)
         rows=[dict(id=k,name=v,publicUrl='/beta/'+k) for k,v in self.catalog.items()]
         with self.tx() as c:
             for row in c.execute('SELECT slug,creator,name,published_at FROM preview_pages ORDER BY rowid'):
@@ -142,6 +144,8 @@ class Store:
             reject(404,'Property unavailable.')
 
     def save_page(self,admin,data):
+        raw_admin=admin
+        admin=self.aliases.actor('admin',admin)
         slug=pages.validate_envelope(data)
         revision=data['revision']
         with self.tx() as c:
@@ -174,7 +178,7 @@ class Store:
             c.execute('INSERT INTO audit VALUES(?,?,?,?,?,?,?)',
                       (slug,rev,now,self.digest('desk',slug,admin),'savePage',slug,
                        json.dumps({**data,'profile':profile})))
-        return self.state(slug,admin)
+        return self.state(slug,raw_admin)
 
     def published(self,slug):
         with self.tx() as c:
@@ -184,6 +188,7 @@ class Store:
 
     def image(self,slug,digest,admin=None):
         if not re.fullmatch('[0-9a-f]{64}',digest):reject(404)
+        admin=self.aliases.actor('admin',admin)
         with self.tx() as c:
             page=self._page(c,slug,admin)
             if not page or (admin and not self._owns(page,admin)):reject(404)
@@ -199,6 +204,7 @@ class Store:
             return c.execute('SELECT rev FROM projects WHERE slug=?',(slug,)).fetchone()[0]
 
     def state(self,slug,admin=None):
+        admin=self.aliases.actor('admin',admin)
         with self.tx() as c:
             page=self._page(c,slug,admin)
             rev,news=c.execute('SELECT rev,news FROM projects WHERE slug=?',(slug,)).fetchone()
@@ -229,7 +235,7 @@ class Store:
     def viewer(self,slug,vault):
         self.revision(slug)
         if not vault:return {'viewer':None}
-        actor=self.digest('member',slug,vault)
+        actor=self.digest('member',slug,self.aliases.actor('member',vault))
         with self.tx() as c:
             row=c.execute('SELECT stars FROM ratings WHERE slug=? AND actor=?',(slug,actor)).fetchone()
         return dict(viewer='Vault '+actor[:8].upper(),stars=row[0] if row else 0,
@@ -238,6 +244,8 @@ class Store:
     def change(self,slug,subject,req,admin=False):
         if not isinstance(req,dict):reject()
         action=req.get('action')
+        raw_subject=subject
+        subject=self.aliases.actor('admin' if admin else 'member',subject)
         key=self.digest('desk' if admin else 'member',slug,subject)
         author='Solslot team' if admin else 'Vault '+key[:8].upper()
         with self.tx(True) as c:
@@ -305,7 +313,7 @@ class Store:
                 c.execute('UPDATE preview_pages SET public_rev=? WHERE slug=?',(rev,slug))
             if admin:
                 c.execute('INSERT INTO audit VALUES(?,?,?,?,?,?,?)',(slug,rev,timestamp(),key,action,target,json.dumps(req)))
-        return self.state(slug,subject if admin else None)
+        return self.state(slug,raw_subject if admin else None)
 
 async def read_body(request,origin,limit=12288):
     if (request.headers.get('origin')!=origin or request.headers.get('sec-fetch-site','same-origin')!='same-origin'
@@ -371,7 +379,7 @@ def create(store,auth,origin='https://solslot.com'):
     @app.get(MEMBERS+'/{slug}')
     async def viewer(slug:str,request:Request):
         store.revision(slug)
-        return store.viewer(slug,await auth.vault(request))
+        return await asyncio.to_thread(store.viewer,slug,await auth.vault(request))
 
     @app.post(MEMBERS+'/{slug}')
     async def contribute(slug:str,request:Request):
