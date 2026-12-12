@@ -2,6 +2,7 @@
 import json, os
 from pathlib import Path
 from community import create, Store
+from profiles import Profiles
 from identity import Identity, CUSTOMER_URL
 
 def application():
@@ -16,7 +17,10 @@ def application():
         key=Path(os.environ['COMMUNITY_ALIAS_KEY_FILE'])
     else:
         raise RuntimeError('Unknown alias mode.')
-    paths=[path,config]+([key] if key else [])
+    private=Path(os.environ['COMMUNITY_PROFILE_KEY_FILE']) if 'COMMUNITY_PROFILE_KEY_FILE' in os.environ else None
+    paths=[path,config]+[p for p in (key,private) if p is not None]
+    if private and (not private.is_file() or private.stat().st_mode & 0o077 or private.stat().st_size!=32):
+        raise RuntimeError('Use a private 32-byte profile key file.')
     if not all(p.is_absolute() for p in paths) or len({p.resolve() for p in paths})!=len(paths):
         raise RuntimeError('Use distinct absolute paths for the catalog, journal and alias key.')
     generation=os.environ['COMMUNITY_GENERATION']
@@ -33,5 +37,8 @@ def application():
     asset_root=os.environ.get('COMMUNITY_ASSETS_ROOT')
     if asset_root and not Path(asset_root).is_absolute():
         raise RuntimeError('COMMUNITY_ASSETS_ROOT must be an absolute path to assets/properties.')
-    return create(Store(path,catalog,key.read_bytes() if key else None,asset_root or None,
-                        alias_mode=alias_mode,generation=generation),auth)
+    store=Store(path,catalog,key.read_bytes() if key else None,asset_root or None,
+                alias_mode=alias_mode,generation=generation)
+    if private:
+        store.profiles=Profiles(store,private.read_bytes())
+    return create(store,auth)
