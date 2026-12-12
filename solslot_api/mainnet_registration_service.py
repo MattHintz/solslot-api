@@ -14,6 +14,7 @@ from .chia_provider import ChiaProviderConfig
 from .config import Settings, get_settings
 from .faucet import Faucet
 from .generation_customer_factory import configured_generation_customers
+from .generation_customer_portfolio_routes import holdings_router
 from .generation_customer_routes import registration_sessions, router, session_router
 from .generation_index import GenerationIndexReconciler, GenerationIndexStore, load_generation_read_anchor
 from .generation_operations import GenerationOperationJournal, GenerationOperationReconciler
@@ -117,4 +118,5 @@ def create_app() -> FastAPI:
     app.include_router(router)
     app.include_router(registration_sessions, prefix=router.prefix)
     app.include_router(session_router)
+    app.include_router(holdings_router)
     return app

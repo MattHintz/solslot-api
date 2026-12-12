@@ -14,12 +14,14 @@ from solslot_api.generation_genesis_core import MainnetGenerationLaunchArtifact
 @pytest.fixture(autouse=True)
 def genesis_with_enrolled_custody_keys(monkeypatch):
     from tests import test_generation_genesis_launch as fixture
+    from solslot_api import mainnet_reserve_identity as cash
     original = fixture.launch_artifact
     def make(c, *, mainnet=False):
         if not mainnet: return original(c)
         return MainnetGenerationLaunchArtifact.model_validate({
             **original(c).model_dump(mode='json', by_alias=True),
             'network':'mainnet','defaultVotingSeconds':259200,
+            'primaryPaymentProfile':cash.PROFILE,'reserveSettlementAsset':cash.CHIA_CAT,
             'dailyPublicKeys':[admin.custody_owner_public_key for admin in c.prep.administrators]})
     monkeypatch.setattr(fixture, 'launch_artifact', make)
 
@@ -49,6 +51,7 @@ async def test_original_three_reopen_without_retail_creation_or_permissions(cust
         assert (await p.client.post(base+'/reviews',json={**body,**generation})).status_code==409
         assert not p.store.held_funding_ids() and not p.store.confirmed_registrations()
         assert (await p.client.get(session)).status_code==401
+        assert (await p.client.get(base+'/session')).status_code==401
         challenge=await p.client.post(session+'/challenge',json=generation)
         assert challenge.status_code==200,challenge.text
         ch=challenge.json()
@@ -74,6 +77,15 @@ async def test_original_three_reopen_without_retail_creation_or_permissions(cust
         assert state['vault']['currentCoinId']=='0x'+vault.initial.name().hex()
         assert state['vault']['identityVerified'] is False
         assert state['owner'].lower()==owner.lower()
+        resumed=await p.client.get(base+'/session')
+        assert resumed.status_code==200 and resumed.json()['registrationId']==state['registrationId']
+        assert resumed.json()['vault']['currentCoinId']==state['vault']['currentCoinId']
+        assert 'no-store' in resumed.headers['Cache-Control'] and 'Cookie' in resumed.headers['Vary']
+        from solslot_api.generation_customer_identity_runtime import CurrentCustomerIdentityRuntime
+        identity=object.__new__(CurrentCustomerIdentityRuntime)
+        identity.customers=rt;identity.settings=p.settings
+        native,initial=await identity.observed_origin(lid)
+        assert native.coin==vault.initial and initial==vault.initial and not native.identity_verified
         assert (await p.client.post(base+'/session/disconnect',json=generation)).status_code==200
         # Lose the optional projection, then reconstruct from the pinned manifest+chain.
         rt.genesis_vaults=GenesisCustomerVaults(p.c.prep)

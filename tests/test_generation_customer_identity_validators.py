@@ -4,11 +4,15 @@ import json
 from types import SimpleNamespace
 import httpx
 import pytest
+from chia.types.blockchain_format.program import Program
 from chia_rs import AugSchemeMPL
+from chia_rs.sized_bytes import bytes32
 from pydantic import ValidationError
+from solslot_api.faucet import AGG_SIG_ME_DATA
+from solslot_puzzles.vault_driver import AUTH_TYPE_BLS
 from solslot_api.generation_customer_identity_context import CurrentCustomerIdentityProfile
 from solslot_api.generation_customer_identity_validators import (
-    selected_current_identity_profile, sign_current_identity, verify_current_identity_claim, _verify_event,
+    selected_current_identity_profile, sign_current_identity, verified_identity_owner, verify_current_identity_claim, _verify_event,
 )
 from solslot_api.validator_quorum import CurrentIdentityClaim, ValidatorClaim, collect_validator_quorum
 from tests.test_generation_customer_identity_context import profile
@@ -40,6 +44,29 @@ def signer(tmp_path):
         evm_verifier_adapter_address=addresses['verifierAdapter'], evm_attestation_emitter_address=addresses['attestationEmitter'],
         claim_clock_skew_seconds=90, proof_max_age_seconds=604800)
     return settings,pins
+
+
+@pytest.mark.parametrize(('expected_network', 'other_network'), [
+    ('testnet11', 'mainnet'),
+    ('mainnet', 'testnet11'),
+])
+def test_owner_bls_stamp_uses_the_verified_network(expected_network, other_network):
+    owner = AugSchemeMPL.key_gen(b'isolated private ID unit test key')
+    root = bytes32(b'r' * 32)
+    coin_id = bytes32(b'c' * 32)
+    stamp = bytes(Program.to([b'z', root, coin_id]).get_tree_hash()) + bytes(coin_id)
+    signature = bytes(AugSchemeMPL.sign(owner, stamp + AGG_SIG_ME_DATA[expected_network]))
+    claim = SimpleNamespace(network=expected_network, owner_auth_type=AUTH_TYPE_BLS,
+        owner_key='0x' + bytes(owner.get_g1()).hex(), current_vault_coin_id='0x' + coin_id.hex(),
+        identity_attest_root='0x' + root.hex(), owner_authorization='0x' + signature.hex(),
+        owner_authorization_hash='0x' + sha256(signature).hexdigest())
+    assert verified_identity_owner(claim, expected_network=expected_network) == bytes(owner.get_g1())
+
+    with pytest.raises(ValueError, match='CURRENT_ID_OWNER_AUTHORIZATION_REJECTED'):
+        verified_identity_owner(claim, expected_network=other_network)
+    claim.network = other_network
+    with pytest.raises(ValueError, match='CURRENT_ID_OWNER_AUTHORIZATION_REJECTED'):
+        verified_identity_owner(claim, expected_network=other_network)
 
 
 def test_legacy_wire_hash_stays_unchanged_and_cannot_parse_current_claim():
@@ -101,9 +128,16 @@ async def test_current_quorum_uses_separate_route_and_rejects_foreign_response()
 
 @pytest.mark.parametrize('auth',[1,3])
 @pytest.mark.parametrize('mutation',[None,'sender','root','block'])
-def test_independently_fetched_event_matches_the_correct_native_owner_kind(tmp_path,monkeypatch,auth,mutation):
+@pytest.mark.parametrize('network', ['testnet11', 'mainnet'])
+def test_independently_fetched_event_matches_the_correct_native_owner_kind(tmp_path,monkeypatch,auth,mutation,network):
     settings,pins=signer(tmp_path);settings.evm_rpc_url='https://example.invalid';settings.evm_min_confirmations=12
-    claim=current_claim(pins,owner_auth_type=auth)
+    if network == 'mainnet':
+        from solslot_api.generation_customer_identity_context import MainnetCustomerIdentityProfile
+        from solslot_puzzles.generation_vault import vault_module
+        pins = MainnetCustomerIdentityProfile.model_validate({**pins.model_dump(by_alias=True),
+            'network':network, 'vaultModuleHash':'0x'+vault_module(network).get_tree_hash().hex()})
+    settings.network=network
+    claim=current_claim(pins,owner_auth_type=auth,network=network)
     data=claim.model_dump()
     data.update(transaction_hash=claim.evm_transaction_hash,block_number=claim.evm_block_number,
         sender=claim.owner_key if auth==3 else pins.trusted_direct_relayer)
@@ -112,7 +146,7 @@ def test_independently_fetched_event_matches_the_correct_native_owner_kind(tmp_p
     if mutation=='block':data['block_number']+=1
     import solslot_api.zkpassport_enrollments as identity
     def observed(selected,*,current_profile,transaction_hash,expected_vault_launcher_id):
-        assert selected.deployment_generation_id==pins.generation_id and current_profile==pins
+        assert selected.network==pins.network==network and selected.deployment_generation_id==pins.generation_id and current_profile==pins
         assert selected.alpha_writes_enabled is False and transaction_hash==claim.evm_transaction_hash
         return SimpleNamespace(**data)
     monkeypatch.setattr(identity,'_fetch_verified_evm_attestation',observed)

@@ -81,24 +81,27 @@ class HolderBallotRequest(Model):
 
 
 def _signature(row,signature):
-    fields=row['context'];request=row['request'];owner=fields['owner']
+    fields=row['context'];request=row['request'];owner=fields['owner'];network=fields['network']
+    if network not in ('testnet11','mainnet'):raise ValueError('unsupported holding network')
     if not isinstance(signature,bytes):raise ValueError('signature must use exact bytes')
     if owner['authType']==3:
         digest=signing_digest(bytes32.from_hexstr(request['generationId']),bytes32.from_hexstr(request['vaultCoinId']),
-            bytes32.from_hexstr(request['sgtCoinId']),bytes32.from_hexstr(row['transitionDigest']),request['expiresAt'])
+            bytes32.from_hexstr(request['sgtCoinId']),bytes32.from_hexstr(row['transitionDigest']),request['expiresAt'],network=network)
         return normalize_eip712_member_signature(signature=signature,digest=bytes32(digest),
             compressed_pubkey=bytes.fromhex(owner['publicKey'][2:]))
     if owner['authType']!=1 or len(signature)!=96:raise ValueError('unsupported holder authorization')
     pk=G1Element.from_bytes(bytes.fromhex(owner['publicKey'][2:]));sig=G2Element.from_bytes(signature)
-    message=bytes32.from_hexstr(row['authorizationHash'])+bytes32.from_hexstr(request['vaultCoinId'])+AGG_SIG_ME_DATA['testnet11']
+    message=bytes32.from_hexstr(row['authorizationHash'])+bytes32.from_hexstr(request['vaultCoinId'])+AGG_SIG_ME_DATA[network]
     if pk==G1Element() or not AugSchemeMPL.verify(pk,message,sig):
-        raise ValueError('BLS holder signature does not authorize this exact Testnet11 holding')
+        raise ValueError(f'BLS holder signature does not authorize this exact {network.capitalize()} holding')
     return bytes(sig)
 
 
 class GenerationBallotStore:
     MAX_RETAINED_BYTES = 256 * 1024 * 1024
-    def __init__(self,path,generation_id):
+    def __init__(self,path,generation_id,*,network='testnet11'):
+        if network not in ('testnet11','mainnet'):raise ValueError('unsupported ballot network')
+        self.network=network
         generation_bytes(generation_id);self.generation_id=generation_id;self.path=generation_path(path,generation_id)
         Path(self.path).parent.mkdir(parents=True,exist_ok=True,mode=0o700)
         fd=os.open(self.path,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600);os.fchmod(fd,0o600);os.close(fd)
@@ -113,7 +116,8 @@ class GenerationBallotStore:
 
     @contextmanager
     def _db(self,write=False):
-        db=connect_generation_sqlite(self.path,timeout=5,isolation_level=None,generation_id=self.generation_id)
+        db=connect_generation_sqlite(self.path,timeout=5,isolation_level=None,generation_id=self.generation_id,
+            generation_network=self.network,governance_ballot=self.network=='mainnet')
         db.row_factory=sqlite3.Row
         try:
             db.execute('PRAGMA synchronous=FULL')
@@ -134,6 +138,7 @@ class GenerationBallotStore:
 
     def save(self,request,document,now):
         if (request.generation_id!=self.generation_id or document.get('generationId')!=self.generation_id
+                or document.get('review',{}).get('network','testnet11')!=self.network
                 or document.get('request')!=request.model_dump(mode='json',by_alias=True)
                 or type(now) is not int or now<=0 or document.get('createdAt')!=now):
             raise ValueError('ballot review differs from its generation or original request')
@@ -159,7 +164,8 @@ class GenerationBallotStore:
         if row is None:raise ValueError('holder review is unavailable in this generation')
         if h(sha256(row['document'].encode()).digest())!=identity:raise ValueError('saved holder review changed')
         doc=json.loads(row['document']);request=HolderBallotRequest.model_validate(doc['request'])
-        if request.generation_id!=self.generation_id or doc['generationId']!=self.generation_id or request.digest!=row['request_digest']:
+        if (request.generation_id!=self.generation_id or doc['generationId']!=self.generation_id or request.digest!=row['request_digest']
+                or doc.get('review',{}).get('network','testnet11')!=self.network):
             raise ValueError('holder generation or request bindings changed')
         return doc
 
@@ -235,7 +241,8 @@ def _publication_bill(document,chain,*,now=None):
 
 
 async def ballot_inputs_unchanged(document,provider):
-    if (await provider.get_network_info_primary()).get('network_name')!='testnet11':raise ValueError('primary node network changed')
+    from .native_admin_identity import check_primary_network
+    await check_primary_network(provider,document['review']['network'])
     for raw in document['confirmedInputs']:
         expected=read_confirmed_coin(raw,Coin.from_json_dict(raw['coin']).name())
         actual=read_confirmed_coin(await provider.get_coin_record_by_name_primary(h(expected.coin.name())),expected.coin.name())
@@ -244,13 +251,14 @@ async def ballot_inputs_unchanged(document,provider):
 
 async def prepare_holder_ballot(request,*,anchor,custodies,provider,store,consents,clock=time.time):
     request=HolderBallotRequest.model_validate_json(request.model_dump_json(by_alias=True))
-    if request.generation_id!=store.generation_id or bytes32.from_hexstr(request.generation_id)!=anchor.issuance.generation:
+    if (request.generation_id!=store.generation_id or bytes32.from_hexstr(request.generation_id)!=anchor.issuance.generation
+            or store.network!=anchor.network):
         raise ValueError('holder review belongs to another deployment generation')
     saved=store.reviewed_request(request,int(clock()))
     if saved:return saved
     custodies=tuple(custodies)
     frozen={h(c.launcher_id):c for c in custodies}
-    if len(frozen)!=len(custodies) or any(c.generation!=anchor.issuance.generation for c in frozen.values()):
+    if len(frozen)!=len(custodies) or any(c.generation!=anchor.issuance.generation or c.network!=anchor.network for c in frozen.values()):
         raise ValueError('custody catalog has ambiguous or wrong-generation bindings')
     async with asyncio.timeout(60):
         chain=await resolve_generation_chain(anchor,provider=provider)
@@ -259,7 +267,7 @@ async def prepare_holder_ballot(request,*,anchor,custodies,provider,store,consen
             if h(getattr(chain,name).current.coin.name())!=getattr(request.expected_inputs,name):raise ValueError('ballot chain inputs changed')
         now=int(clock());consent=None
         if request.kind=='OPEN_PROPOSAL':
-            if consents is None or consents.generation_id!=store.generation_id or consents.status(request.consent_package_id,now)['stage']!='READY':
+            if consents is None or consents.generation_id!=store.generation_id or consents.network!=store.network or consents.status(request.consent_package_id,now)['stage']!='READY':
                 raise ValueError('both unexpired exact publication approvals are required')
             consent=consents.document(request.consent_package_id)
             if consent['request']['kind']!='PUBLICATION_APPROVAL' or request.fee_cap_mojos>consent['request']['feeCapMojos']:
@@ -295,7 +303,7 @@ async def prepare_holder_ballot(request,*,anchor,custodies,provider,store,consen
             output=replace(item.descriptor,kind=HoldingKind.LOCKED_HOLDER,lock_id=proposal)
             digest=transition_digest(gov.sgt,item.coin,'LOCK',(output,))
             authhash=authorization_hash(gov.sgt.generation,tip.coin.name(),item.coin.name(),digest,expires)
-            context={'generationId':store.generation_id,'network':'testnet11','bindings':{
+            context={'generationId':store.generation_id,'network':anchor.network,'bindings':{
                 'ledgerLauncherId':h(gov.sgt.ledger_launcher_id),'governanceLauncherId':h(gov.sgt.governance_launcher_id),
                 'reserveOwner':h(gov.sgt.reserve_owner),'tailHash':h(gov.sgt.tail_hash),'poolLauncherId':h(custody.pool_id),
                 'bridgePolicyHash':h(custody.bridge_policy_hash)},
@@ -313,13 +321,13 @@ async def prepare_holder_ballot(request,*,anchor,custodies,provider,store,consen
                 'sgtCoinId':h(item.coin.name()),'outputs':[{'kind':2,'owner':h(output.owner),'amount':output.amount,'lockId':h(proposal)}]}
             if auth_type==1:wallet['vaultCoinSpend']=_spend(tip.spend(authorization_solution(
                 gov.sgt.generation,tip.coin,tip.inner,item.coin.name(),digest,expires)))
-            else:wallet['typedData']=signing_data(gov.sgt.generation,tip.coin.name(),item.coin.name(),digest,expires)
+            else:wallet['typedData']=signing_data(gov.sgt.generation,tip.coin.name(),item.coin.name(),digest,expires,network=anchor.network)
             rows.append({'context':context,'request':wallet,'transitionDigest':h(digest),'authorizationHash':h(authhash)})
             tips.append({'vault':_tip_document(tip),'holding':{'coin':item.coin.to_json_dict(),
                 'descriptor':[int(item.descriptor.kind),h(item.descriptor.owner),item.descriptor.amount,h(item.descriptor.lock_id) if item.descriptor.lock_id else None],
                 'parentSpend':item.parent.to_json_dict()}})
             records.extend([history.current,read_confirmed_coin(await provider.get_coin_record_by_name_primary(h(item.coin.name())),item.coin.name())])
-        review={'generationId':store.generation_id,'network':'testnet11','kind':request.kind,'request':request.model_dump(mode='json',by_alias=True),
+        review={'generationId':store.generation_id,'network':anchor.network,'kind':request.kind,'request':request.model_dump(mode='json',by_alias=True),
             'requestDigest':request.digest,'createdAt':now,'expiresAt':expires,'proposalId':h(proposal),'proposal':public_bill(bill),
             'proposalNonce':gov.nonce if request.kind=='OPEN_PROPOSAL' else gov.nonce-1,
             'eligibleSupply':snapshot.root.eligible,'requiredVotes':quorum(snapshot.root.eligible),'selectedWeight':sum(i.coin.amount for i in inputs),
@@ -349,16 +357,19 @@ def _saved_authorizations(document,store,identity):
         item=raw['holding'];kind,owner,amount,lock=item['descriptor']
         holding=SGTInput(Coin.from_json_dict(item['coin']),SGTOutput(HoldingKind(kind),bytes32.from_hexstr(owner),amount,
             bytes32.from_hexstr(lock) if lock else None),CoinSpend.from_json_dict(item['parentSpend']))
+        network=document['review']['network']
+        if row['context']['network']!=network:raise ValueError('saved holding network differs from review')
         signature=_signature(row,signatures[h(holding.coin.name())])
         is_bls=row['context']['owner']['authType']==1
         if is_bls:bls.append(G2Element.from_bytes(signature))
-        result.append(CustodyAuthorization(holding,tip,document['expiresAt'],b'' if is_bls else signature))
+        result.append(CustodyAuthorization(holding,tip,document['expiresAt'],b'' if is_bls else signature,network=network))
     return tuple(result),AugSchemeMPL.aggregate(bls)
 
 
 async def assemble_holder_ballot(identity,*,anchor,provider,store,consents,journal,index=None,clock=time.time):
     doc=store.document(identity);request=HolderBallotRequest.model_validate(doc['request'])
-    if journal.generation_id!=store.generation_id or anchor.issuance.generation!=bytes32.from_hexstr(store.generation_id):
+    if (journal.generation_id!=store.generation_id or anchor.issuance.generation!=bytes32.from_hexstr(store.generation_id)
+            or doc['review']['network']!=anchor.network or journal.network!=anchor.network or store.network!=anchor.network):
         raise ValueError('ballot assembly has another deployment generation')
     review={'generationId':store.generation_id,'requestKey':'ballot:'+identity,'kind':request.kind,
         'packageId':identity,'proposalId':request.proposal_id,'selected':request.model_dump(mode='json',by_alias=True)['selected'],
@@ -368,6 +379,19 @@ async def assemble_holder_ballot(identity,*,anchor,provider,store,consents,journ
     digest=h(sha256(canonical(review).encode()).digest())
     saved=journal.reviewed_request(review['requestKey'],digest)
     if saved:return saved
+    operation=await build_holder_operation(identity,anchor=anchor,provider=provider,store=store,consents=consents,index=index,clock=clock)
+    operation_id=journal.prepare(operation,review['requestKey'],request.fee_cap_mojos,int(clock()),
+        request_digest=digest,request_document=review)
+    return journal.status(operation_id)
+
+
+async def build_holder_operation(identity,*,anchor,provider,store,consents,index=None,clock=time.time):
+    """Rebuild the exact signed holder operation from a saved review and fresh native evidence."""
+    doc=store.document(identity);request=HolderBallotRequest.model_validate(doc['request'])
+    if (doc['review']['network']!=anchor.network or store.network!=anchor.network
+            or anchor.issuance.generation!=bytes32.from_hexstr(store.generation_id)
+            or request.generation_id!=store.generation_id):
+        raise ValueError('holder operation belongs to another generation or network')
     if store.status(identity,int(clock()))['stage']!='READY':raise ValueError('all selected holder signatures must be recorded before expiry')
     # Reuse only the process's verified native proof, with fresh primary checks.
     # The same final input checks still apply before the write-once journal save.
@@ -381,7 +405,7 @@ async def assemble_holder_ballot(identity,*,anchor,provider,store,consents,journ
         holdings=CurrentHoldings(gov.sgt,tree,seq,chain.holdings.verified_tip(gov.sgt.ledger_launcher_id,ledger_inner(gov.sgt,tree,seq)))
         auths,aggregate=_saved_authorizations(doc,store,identity)
         if request.kind=='OPEN_PROPOSAL':
-            if consents is None or consents.generation_id!=store.generation_id or consents.status(request.consent_package_id,int(clock()))['stage']!='READY':
+            if consents is None or consents.generation_id!=store.generation_id or consents.network!=store.network or consents.status(request.consent_package_id,int(clock()))['stage']!='READY':
                 raise ValueError('publication consent expired or changed')
             consentdoc=consents.document(request.consent_package_id);await consent_inputs_unchanged(consentdoc,provider)
             consent=restore_consent(consentdoc,anchor.administrator)
@@ -397,6 +421,6 @@ async def assemble_holder_ballot(identity,*,anchor,provider,store,consents,journ
         operation=built.operation.with_aggregated_signature(aggregate)
         if not await current_evidence_unchanged(chain,provider=provider):raise ValueError('chain changed during ballot assembly')
         await ballot_inputs_unchanged(doc,provider)
-        operation_id=journal.prepare(operation,review['requestKey'],request.fee_cap_mojos,int(clock()),
-            request_digest=digest,request_document=review)
-        return journal.status(operation_id)
+        if store.status(identity,int(clock()))['stage']!='READY':
+            raise ValueError('holder signing window ended during assembly')
+        return operation

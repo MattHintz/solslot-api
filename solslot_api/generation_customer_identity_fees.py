@@ -1,4 +1,4 @@
-"""Finite Testnet identity sponsorship, independent of legacy write authority."""
+"""Finite current-generation identity sponsorship, independent of legacy write authority."""
 from hashlib import sha256
 import json
 from types import SimpleNamespace
@@ -42,10 +42,15 @@ class CurrentIdentityAuthority(PreparationModel):
 
     def require_live(self,profile,now):
         if (type(now)is not int or not self.issued_at<=now<self.expires_at
-                or self.generation_id!=profile.generation_id or self.identity_profile_hash!=profile.commitment
+                or self.network!=profile.network or self.generation_id!=profile.generation_id
+                or self.identity_profile_hash!=profile.commitment
                 or self.relayer_address!=profile.trusted_direct_relayer):
             raise ValueError('CURRENT_ID_AUTHORITY_EXPIRED_OR_CHANGED')
         return self
+
+
+class MainnetIdentityAuthority(CurrentIdentityAuthority):
+    network: Literal['mainnet']
 
 
 def load_current_identity_authority(settings,profile,*,now,allow_expired_read_context=False):
@@ -53,7 +58,10 @@ def load_current_identity_authority(settings,profile,*,now,allow_expired_read_co
     raw=_bounded_file(settings.generation_customer_identity_authority_path,16384)
     if '0x'+sha256(raw).hexdigest()!=settings.generation_customer_identity_authority_hash:
         raise ValueError('CURRENT_ID_AUTHORITY_SOURCE_CHANGED')
-    policy=CurrentIdentityAuthority.model_validate_json(raw)
+    if getattr(settings, 'network', profile.network) != profile.network:
+        raise ValueError('CURRENT_ID_AUTHORITY_NETWORK_CHANGED')
+    model = MainnetIdentityAuthority if profile.network == 'mainnet' else CurrentIdentityAuthority
+    policy=model.model_validate_json(raw)
     if allow_expired_read_context:now=max(policy.issued_at,min(now,policy.expires_at-1))
     return policy.require_live(profile,now)
 
@@ -74,7 +82,7 @@ class CurrentIdentityFeeFaucet:
 
     def sign_delegated_spend(self,coin,conditions,*,purpose=None):
         self.authority.require_live(self.profile,int(self.clock()))
-        if (purpose is not None or self.network!='testnet11'
+        if (purpose is not None or self.network!=self.profile.network
                 or self.address_hex!=self.authority.funding_puzzle_hash
                 or '0x'+coin.name().hex() not in self.authority.fee_coin_ids
                 or coin.puzzle_hash!=self.address_puzzle_hash or coin.amount>self.authority.maximum_fee_parent_mojos):

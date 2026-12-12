@@ -78,6 +78,7 @@ class CoinsetClient:
         include_spent: bool = False,
         start_height: Optional[int] = None,
         end_height: Optional[int] = None,
+        require_complete: bool = False,
     ) -> list[dict[str, Any]]:
         """Fetch coin records for a puzzle hash from coinset.org.
 
@@ -108,6 +109,8 @@ class CoinsetClient:
         if end_height is not None:
             body["end_height"] = end_height
         r = await self._post("/get_coin_records_by_puzzle_hash", body)
+        if require_complete and (not isinstance(r,dict) or r.get("success") is not True or not isinstance(r.get("coin_records"),list)):
+            raise ValueError("A complete coin record response is required for holdings")
         records = r.get("coin_records") or []
         # POP-CANON-010 defensive log: warn (don't fail) when the response is
         # large enough to suggest the caller should be using a height cursor.
@@ -176,6 +179,13 @@ class CoinsetClient:
         body = {"coin_id": _hex0x(coin_id), "height": height}
         r = await self._post("/get_puzzle_and_solution", body)
         return r.get("coin_solution")
+
+    async def has_pending_spends(self, coin_id: str) -> bool:
+        """Missing RPC fields cannot establish that a selected token input is free."""
+        reply = await self._post("/get_mempool_items_by_coin_name", {"coin_name": _hex0x(coin_id)})
+        if not isinstance(reply, dict) or reply.get("success") is not True or not isinstance(reply.get("mempool_items"), list):
+            raise ValueError("Primary pending spend evidence is unavailable")
+        return bool(reply["mempool_items"])
 
     async def get_mempool_items_by_coin_name(
         self, coin_id: str

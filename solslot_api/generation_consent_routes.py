@@ -44,12 +44,21 @@ def _failure(exc):
 @router.get('')
 def list_consents(request:Request,settings:Annotated[Settings,Depends(get_settings)]):
     store,_,_=_services(request,settings)
-    try:return {'generationId':store.generation_id,'network':settings.network,'reviews':store.recent(int(time.time()))}
+    digest = settings.generation_valuation_request_digest if settings.network == 'mainnet' else None
+    try:
+        reviews = store.recent(int(time.time()), request_digest=digest)
+        return {'generationId':store.generation_id,'network':settings.network,'reviews':reviews}
     except (ValueError,OSError,sqlite3.Error) as exc:raise _failure(exc) from exc
 
 
 @router.post('/prepare')
 async def prepare_review(body:ConsentRequest,request:Request,settings:Annotated[Settings,Depends(get_settings)]):
+    if settings.network=='mainnet' and settings.generation_valuation_request_digest:
+        raise HTTPException(403,detail={'code':'USE_PINNED_VALUATION_REVIEW'})
+    return await _prepare_saved(body,request,settings)
+
+
+async def _prepare_saved(body,request,settings):
     store,index,provider=_services(request,settings,write=True)
     source={'settings':settings}
     if settings.network=='mainnet' and body.proposal_kind=='MINT_TEST_ONLY':
@@ -66,7 +75,10 @@ async def prepare_review(body:ConsentRequest,request:Request,settings:Annotated[
 @router.post('/collection-valuation/prepare')
 async def prepare_collection_valuation(body:ConsentRequest,request:Request,
         claims:Annotated[AdminClaims,Depends(require_admin_jwt)],settings:Annotated[Settings,Depends(get_settings)]):
-    if (settings.network!='testnet11' or body.generation_id!=settings.deployment_generation_id
+    exact_network = settings.network == 'testnet11' or (
+        settings.network == 'mainnet' and getattr(settings, 'mainnet_confirmed_admin_only', False) is True
+    )
+    if (not exact_network or body.kind!='PUBLICATION_APPROVAL' or body.generation_id!=settings.deployment_generation_id
             or body.digest!=settings.generation_valuation_request_digest or body.statutes is None
             or body.statutes.record_kind!='COLLECTION' or body.proposal_kind!='STATUTES'):
         raise HTTPException(403,detail={'code':'VALUATION_REVIEW_NOT_ENABLED'})
@@ -80,7 +92,7 @@ async def prepare_collection_valuation(body:ConsentRequest,request:Request,
     if now >= record.valid_until or (future_record and
             (record.status != 1 or not scheduled_governance(governance))):
         raise HTTPException(409,detail={'code':'VALUATION_OUTSIDE_REVIEW_WINDOW'})
-    return await prepare_review(body,request,settings)
+    return await _prepare_saved(body,request,settings)
 
 
 class ConsentSignature(Model):
@@ -94,6 +106,9 @@ async def sign_review(body:ConsentSignature,request:Request,
     store,index,provider=_services(request,settings,write=True)
     try:
         document=store.document(identity)
+        if (settings.network=='mainnet' and settings.generation_valuation_request_digest and
+                document['review'].get('requestDigest')!=settings.generation_valuation_request_digest):
+            raise HTTPException(403,detail={'code':'VALUATION_REVIEW_NOT_ENABLED'})
         challenge=next((c for c in document['challenges'] if c['slot']==claims.authority_slot),None)
         if (claims.generation_id!=store.generation_id or challenge is None
                 or claims.auth_type!=challenge.get('signerType','evm')
@@ -120,5 +135,10 @@ async def prepare_pause(request:Request,identity:Annotated[str,Path(pattern=r'^0
 def review_status(request:Request,identity:Annotated[str,Path(pattern=r'^0x[0-9a-f]{64}$')],
         settings:Annotated[Settings,Depends(get_settings)]):
     store,_,_=_services(request,settings)
-    try:return store.status(identity,int(time.time()))
+    try:
+        review = store.status(identity,int(time.time()))
+        if (settings.network == 'mainnet' and settings.generation_valuation_request_digest
+                and review['requestDigest'] != settings.generation_valuation_request_digest):
+            raise HTTPException(403,detail={'code':'VALUATION_REVIEW_NOT_ENABLED'})
+        return review
     except (ValueError,OSError,sqlite3.Error) as exc:raise _failure(exc) from exc

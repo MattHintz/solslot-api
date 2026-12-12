@@ -223,10 +223,15 @@ class GenerationConsentStore:
             'signatures':[{'slot':r['slot'],'signedAt':r['signed_at']} for r in signatures],
             'challenges':document['challenges'],'pollAfterSeconds':5 if stage=='AWAITING_APPROVALS' else 30}
 
-    def recent(self,now,limit=20):
+    def recent(self,now,limit=20,*,request_digest=None):
         if type(limit) is not int or not 1<=limit<=50:raise ValueError('review batch is out of bounds')
         with self._db() as db:
-            ids=[r[0] for r in db.execute('SELECT package_id FROM generation_consents ORDER BY created_at DESC,package_id LIMIT ?', (limit,))]
+            if request_digest is None:
+                rows = db.execute('SELECT package_id FROM generation_consents ORDER BY created_at DESC,package_id LIMIT ?', (limit,))
+            else:
+                rows = db.execute('SELECT package_id FROM generation_consents WHERE request_digest = ? '
+                                  'ORDER BY created_at DESC,package_id LIMIT ?', (request_digest, limit))
+            ids = [row[0] for row in rows]
         return [self.status(identity,now) for identity in ids]
 
 
@@ -318,6 +323,10 @@ def reviewed_statutes_bill(request, chain, *, now=None):
     return bill
 
 
+class ReviewedInputChanged(ValueError):
+    """A previously reviewed coin now has a different confirmed record."""
+
+
 async def consent_inputs_unchanged(document,provider):
     await native.check_primary_network(provider,document['review'].get('network','testnet11'))
     if document['request'].get('proposalKind')=='MINT_TEST_ONLY':
@@ -329,12 +338,12 @@ async def consent_inputs_unchanged(document,provider):
             observed.update(zip(batch,values,strict=True))
         for record in expected:
             current=read_confirmed_coin(observed[h(record.coin.name())],record.coin.name())
-            if current!=record or current.spent_height:raise ValueError('a reviewed input changed; refresh and prepare a new review')
+            if current!=record or current.spent_height:raise ReviewedInputChanged('a reviewed input changed; refresh and prepare a new review')
     else:
         for raw in document['confirmedInputs']:
             expected=read_confirmed_coin(raw, Coin.from_json_dict(raw['coin']).name())
             observed=read_confirmed_coin(await provider.get_coin_record_by_name_primary(h(expected.coin.name())),expected.coin.name())
-            if observed!=expected or observed.spent_height:raise ValueError('a reviewed input changed; refresh and prepare a new review')
+            if observed!=expected or observed.spent_height:raise ReviewedInputChanged('a reviewed input changed; refresh and prepare a new review')
     intent=document['request'].get('redemption')
     if intent:
         raw=document.get('redemptionParent')
@@ -460,8 +469,10 @@ async def prepare_consent(request,*,anchor,provider,store,clock=time.time,settin
                 'requiredVotes':quorum(chain.holdings.state[0].root.eligible) if bill is not None else None,
                 'holdingsRoot':h(chain.holdings.state[0].root.hash),'pauseEpoch':registry.pause_epoch,
                 'scope':request.scope,'expectedInputs':request.expected_inputs.model_dump(mode='json',by_alias=True)}
-            if bill is not None and gov.kernel_revision == 2:
-                review['votingSeconds'] = gov.proposal_duration(request.voting_seconds)
+            if bill is not None:
+                duration = gov.proposal_duration(request.voting_seconds)
+                if duration is not None:
+                    review['votingSeconds'] = duration
             if mint_source:review['mintSource']=mint_source
             records=(*chain.current_records,*admins.current_records,*mint_records,*redemption_records[:1])
             def raw_record(record):

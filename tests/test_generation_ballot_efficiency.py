@@ -41,10 +41,11 @@ async def test_assembly_timeout_is_bounded_before_gateway_without_saving(monkeyp
     req={'generationId':gen,'requestKey':'timeout','kind':'OPEN_PROPOSAL','proposalId':'0x'+'12'*32,
         'consentPackageId':'0x'+'13'*32,'expectedInputs':{k:'0x'+'14'*32 for k in ('registry','governance','holdings')},
         'feeCapMojos':1000,'selected':[{'coinId':'0x'+'15'*32,'vaultLauncherId':'0x'+'16'*32}]}
-    doc={'request':req,'review':{'selectedWeight':10000,'snapshotRoot':'0x'+'17'*32,'eligibleSupply':30000,'requiredVotes':15000,'votingClosesAt':None}}
-    store=SimpleNamespace(generation_id=gen,document=Mock(return_value=doc),status=Mock(return_value={'stage':'READY'}))
-    journal=SimpleNamespace(generation_id=gen,reviewed_request=Mock(return_value=None),prepare=Mock())
-    anchor=SimpleNamespace(issuance=SimpleNamespace(generation=bytes32.from_hexstr(gen)))
+    network='testnet11'
+    doc={'request':req,'review':{'network':network,'selectedWeight':10000,'snapshotRoot':'0x'+'17'*32,'eligibleSupply':30000,'requiredVotes':15000,'votingClosesAt':None}}
+    store=SimpleNamespace(network=network,generation_id=gen,document=Mock(return_value=doc),status=Mock(return_value={'stage':'READY'}))
+    journal=SimpleNamespace(network=network,generation_id=gen,reviewed_request=Mock(return_value=None),prepare=Mock())
+    anchor=SimpleNamespace(network=network,issuance=SimpleNamespace(generation=bytes32.from_hexstr(gen)))
     async def blocked(*a,**k):await asyncio.Future()
     monkeypatch.setattr('solslot_api.generation_holder_ballots.ballot_inputs_unchanged',blocked)
     original=asyncio.timeout;limits=[]
