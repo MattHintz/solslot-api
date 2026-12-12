@@ -69,8 +69,16 @@ class HolderDesk:
         if kind is None:
             raise unavailable(409, 'HOLDER_BALLOT_STAGE_CHANGED')
         inputs = {key: h(getattr(chain, key).current.coin.name()) for key in ('registry', 'governance', 'holdings')}
+        # Group requests are for opening only. During an open vote the backup desk
+        # can prepare only the signed-in owner's own holding, before any display limit.
+        own = None
+        if kind == 'CAST_VOTE':
+            founder = self.preparation.administrators[self.claims.authority_slot]
+            if founder.custody_owner_public_key != self.claims.compressed_pubkey:
+                raise unavailable(403, 'HOLDER_VAULT_OWNER_CHANGED')
+            own = founder.custody.launcher_id
         selection = holder_selection(chain, self.preparation, self.store.generation_id, 'mainnet',
-            status['checkedAt'], {**inputs, 'components': {}})
+            status['checkedAt'], {**inputs, 'components': {}}, only_launcher=own)
         return {**selection, 'kind': kind, 'proposalId': self.proposal,
             'consentPackageId': self.publication if kind == 'OPEN_PROPOSAL' else None,
             'feeCapMojos': self.fee_for(kind)}
