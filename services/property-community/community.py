@@ -35,6 +35,20 @@ def string(s,limit):
 def check(value,keys):
     if type(value) is not dict or set(value)!=set(keys.split()): reject()
 
+def listing_details(value,template=None):
+    # Reviewed labels also identify the matching photos and fact slots on the public page.
+    check(value,'status summary facts scope')
+    result=dict(status=string(value['status'],80),summary=string(value['summary'],1200))
+    for group,label,field,limit in (('facts','label','value',140),('scope','title','detail',600)):
+        rows=value[group]
+        if type(rows) is not list or len(rows)>12:reject()
+        result[group]=[]
+        for row in rows:
+            check(row,label+' '+field)
+            result[group].append({label:string(row[label],100),field:string(row[field],limit)})
+        if template and [r[label] for r in result[group]]!=[r[label] for r in template[group]]:reject()
+    return result
+
 def valid_entry(entry,seed=False):
     if not isinstance(entry,dict):reject()
     check(entry,'title date detail status'+(' id' if 'id' in entry else ''))
@@ -59,6 +73,7 @@ class Store:
         self.catalog={row['id']:row['name'] for row in catalog}
         if not catalog or len(catalog)!=len(self.catalog) or any(not SLUG.fullmatch(k) or len(k)>100 or k=='projects' for k in self.catalog):
             raise ValueError('Expected distinct approved property slugs')
+        self.details={r['id']:listing_details(r['details']) for r in catalog if 'details' in r}
         self.aliases=Aliases(self,key,alias_mode,generation)
         with self.tx() as c:
             c.executescript('''
@@ -223,6 +238,15 @@ class Store:
                 posts.append(post)
             state=dict(project=slug,revision=rev,news=news,entries=entries,posts=posts,
                 rating=dict(count=rating[0],average=round(rating[1],1) if rating[0] else None))
+            if slug in self.details:
+                # The journal already serializes writes by property and revision.
+                latest=c.execute("SELECT at,payload FROM audit WHERE slug=? AND action='editDetails' ORDER BY rev DESC LIMIT 1",(slug,)).fetchone()
+                if latest:
+                    saved=json.loads(latest['payload'])['details']
+                    state['details']=saved
+                    state['detailsUpdated']=latest['at']
+                elif admin:
+                    state['details']=self.details[slug]
             if page and page['published']:
                 public=pages.public_profile(slug,json.loads(page['published']),page['published_at'])
                 canonical=json.dumps(public,sort_keys=True,separators=(',',':'),ensure_ascii=False)
@@ -257,7 +281,7 @@ class Store:
                 if page and action not in ('hide','restore') and not self._owns(page,subject):
                     reject(403,'Only the creating administrator can post to this property.')
                 if type(req.get('revision')) is not int or req['revision']!=prev:reject(409,'Reload before making another change.')
-                if action not in ('publish','hide','restore','reply'): reject()
+                if action not in ('publish','hide','restore','reply','editDetails'): reject()
             else:
                 if action not in ('question','feedback','reply','rate','report'):reject()
                 now=int(time.time())
@@ -265,7 +289,12 @@ class Store:
                 c.execute('DELETE FROM limits WHERE start<=?',(now-60,))
                 c.execute('INSERT INTO limits VALUES(?,?,1) ON CONFLICT(actor) DO UPDATE SET count=count+1',(quota,now))
                 if c.execute('SELECT count FROM limits WHERE actor=?',(quota,)).fetchone()[0]>12:reject(429,'Please wait a minute before posting again.')
-            if action=='publish':
+            if action=='editDetails':
+                if not admin or slug not in self.details or page:reject(403)
+                check(req,'action revision details')
+                req={**req,'details':listing_details(req['details'],self.details[slug])}
+                target=slug
+            elif action=='publish':
                 check(req,'action revision entry')
                 e=valid_entry(req['entry'])
                 target=e.get('id') or uuid4().hex
