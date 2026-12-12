@@ -197,6 +197,19 @@ async def test_mainnet_native_owner_deposit_send_restore_and_exact_receipt(custo
     monkeypatch.setattr(p.node,'primary',p.node,raising=False)
     monkeypatch.setattr(p.node,'start',noop,raising=False)
     monkeypatch.setattr(p.node,'close',noop,raising=False)
+    from solslot_api import token_journals as j
+    import stat
+    s1,s2=map(Path,(p.settings.generation_customer_db_path,p.settings.generation_operations_db_path))
+    assert s1.is_relative_to(tmp_path) and s2.is_relative_to(tmp_path) and s1.parent==s2.parent
+    assert s1.parent.name==generation['generationId'][2:] and s1.parent.parent.name=='generations'
+    monkeypatch.setattr(j,'GEN',generation['generationId'])
+    monkeypatch.setattr(j,'BASE',s1.parent.parent.parent)
+    monkeypatch.setattr(j.Registration,'leaf',s1.name)
+    monkeypatch.setattr(j.Operations,'leaf',s2.name)
+    monkeypatch.setattr(j,'identities',lambda:(os.geteuid(),os.getegid()))
+    s1.parent.chmod(0o2710)
+    s1.chmod(0o640)
+    s2.chmod(0o640)
     app=service.create_app()
     app.dependency_overrides[get_settings]=lambda:p.settings
     async with app.router.lifespan_context(app):
@@ -209,7 +222,15 @@ async def test_mainnet_native_owner_deposit_send_restore_and_exact_receipt(custo
             app.state.vault_token_desk=TokenDesk(TokensJournal(path,network='mainnet',generation=generation['generationId']))
         p.app.routes[-1].app=app
         route=p.customer_path+'/vaults/'+launcher+'/tokens'
+        assert isinstance(runtime.store,j.Registration) and isinstance(runtime.journal,j.Operations)
         pushes=p.node.pushes
+        p.settings.vault_token_sends_enabled=False
+        read_only=await p.client.get(route)
+        assert read_only.status_code==200
+        assets=read_only.json()['assets']
+        assert assets and all(not a['canSend'] and not a['canReceive'] and not a['receiveAddress'] for a in assets)
+        assert p.node.pushes==pushes
+        p.settings.vault_token_sends_enabled=True
         out=await p.client.get(route)
         assert out.status_code==200,out.text
         book=out.json()
@@ -217,6 +238,34 @@ async def test_mainnet_native_owner_deposit_send_restore_and_exact_receipt(custo
         assert [a['symbol'] for a in book['assets']]==['XCH','SOLS']
         assert book['assets'][0]['canReceive'] is True
         receiver=receive_address(book['assets'][0]['receiveAddress'],'mainnet')
+        from solslot_puzzles.vault_token_transfers import token_output_hash
+        p.settings.vault_token_cats=CATS
+        response=await p.client.get(route)
+        assert response.status_code==200
+        balances=response.json()
+        assert balances['generationId']==generation['generationId'] and balances['vaultLauncherId']==launcher
+        by_symbol={a['symbol']:a for a in balances['assets']}
+        assert set(by_symbol)=={'XCH','SOLS','wUSDC','wUSDT','wUSDC.b'}
+        assert len({a['receivePuzzleHash'] for a in balances['assets'] if a['canReceive']})==4
+        for aid,sym in CATS.items():
+            a=by_symbol[sym]
+            assert a['assetId']==aid and a['decimals']==3 and a['canReceive'] and not a['canSend']
+            assert a['balanceMojos']==a['pendingMojos']==a['spendableMojos']=='0'
+            assert a['receivePuzzleHash']==hx(token_output_hash(receiver,bytes32.from_hexstr(aid)))
+            assert a['receiveAddress']==by_symbol['XCH']['receiveAddress']
+            assert receive_address(a['receiveAddress'],'mainnet')==receiver
+        row=by_symbol['SOLS']
+        assert balances['receiveInnerPuzzleHash']==hx(receiver)
+        assert not row['canReceive'] and not row['canSend']
+        assert row['receiveAddress'] is row['receiveInnerPuzzleHash'] is row['receivePuzzleHash'] is None
+        assert row['restrictedInnerPuzzleHash']!=hx(receiver)
+        # A pending or closed customer route cannot issue a deposit instruction.
+        p.settings.vault_token_sends_enabled=False
+        locked=(await p.client.get(route)).json()
+        assert locked['receiveInnerPuzzleHash'] is None and not any(a['canReceive'] or a['receiveAddress'] or a['receiveInnerPuzzleHash'] or a['canSend'] for a in locked['assets'])
+        assert p.node.pushes==pushes
+        p.settings.vault_token_sends_enabled=True
+        p.settings.vault_token_cats={}
         assert receiver not in {bytes32.from_hexstr(launcher), bytes32.from_hexstr(book['currentVaultCoinId'])}
         origin=next(r.coin for r in await client.get_coin_records_by_puzzle_hash(ACS.get_tree_hash(),include_spent_coins=False) if r.coin.amount>10000)
         asset='xch'
@@ -297,6 +346,7 @@ async def test_mainnet_native_owner_deposit_send_restore_and_exact_receipt(custo
         p.settings.network='testnet11'
         assert (await p.client.get(route)).status_code==503
     assert app.state.generation_customers is None and app.state.vault_token_desk is None
+    assert stat.S_IMODE(s1.stat().st_mode)==stat.S_IMODE(s2.stat().st_mode)==0o640
 
 
 @pytest.mark.asyncio
@@ -333,3 +383,44 @@ async def test_whole_request_deadline_covers_deferred_owner_and_action_without_r
     headers=dict(completed[0]['headers'])
     assert headers[b'cache-control']==b'private, no-store'
     assert b'TOKEN_REQUEST_DEADLINE' in completed[1]['body']
+
+CATS={'0xbbb51b246fbec1da1305be31dcf17151ccd0b8231a1ec306d7ce9f5b8c742b9e': 'wUSDC', '0xfa4a180ac326e67ea289b869e3448256f6af05721f7cf934cb9901baa6b7a99d': 'wUSDC.b', '0x634f9f0de1a6c39a2189948b8e61b6852fbf774f73b0e36e143e841c49a0798c': 'wUSDT'}
+
+@pytest.mark.asyncio
+async def test_evm_token_account_never_advertises_an_unspendable_receiver(monkeypatch):
+    from solslot_api import vault_token_chain as module
+    from solslot_api.vault_token_custody import native_token_vault
+    from tests.test_vault_token_account import bh
+    snapshot={'network':'mainnet','authType':'evm','generationId':hx(bh(31)),
+        'vault':{'vaultLauncherId':hx(bh(32))}}
+    assert await native_token_vault(snapshot,bh(32),None,None,None,None,
+        pinned_module=bh(33),network='mainnet') is None
+    runtime=NS(settings=NS(network='mainnet',vault_token_cats=CATS),provider=object())
+    chain=module.TokenChain(runtime)
+    config=NS(permanent_rules=NS(sols_tail_hash=bh(34),sgt_tail_hash=bh(35)))
+    current=NS(coin=Coin(bh(36),bh(37),1))
+    async def bindings(snap):assert snap==snapshot;return config,bh(32),current,None
+    async def peak(node):return 20,bh(38)
+    async def sols(node,conf,launcher,observed,*,network):assert network=='mainnet';return 0,0
+    monkeypatch.setattr(chain,'bindings',bindings)
+    monkeypatch.setattr(module,'_primary_peak',peak)
+    monkeypatch.setattr(module,'_sols_balance',sols)
+    monkeypatch.setattr(module,'puzzle_for_vault_sols_inner',lambda **kwargs:Program.to(1))
+    result=await chain.catalog(snapshot,sends=True)
+    assert result.vault is None and result.catalog['receiveInnerPuzzleHash'] is None
+    assert all(row['canReceive'] is False and row['canSend'] is False and row['receiveAddress'] is None
+        and row['receivePuzzleHash'] is None for row in result.catalog['assets'])
+
+    assert {r["symbol"] for r in result.catalog["assets"]}=={"XCH","SOLS","wUSDC","wUSDT","wUSDC.b"}
+
+
+def test_only_reviewed_wrapped_mainnet_assets_are_accepted():
+    profile = settings()
+    for cats in [{}, CATS, *({k:v} for k,v in CATS.items())]:
+        service.validate_profile(profile.model_copy(update={'vault_token_cats':cats}))
+    byc='0xae1536f56760e471ad85ead45f00d680ff9cca73b8cc3407be778f1c0c606eac'
+    base=next(k for k,v in CATS.items() if v=='wUSDC.b')
+    for bad in [None, [], {byc:'Bytecash'}, {byc:'wUSDC.b'}, {base:'BYC'}, {base:'wUSDC'},
+                {base:'XCH'}, {base:None}, {**CATS, '0x'+'42'*32:'wUSDT'}, {base.upper():'wUSDC.b'}]:
+        with pytest.raises(ValueError, match='TOKEN_UNKNOWN_MAINNET_WARP_ASSET'):
+            service.validate_profile(profile.model_copy(update={'vault_token_cats':bad}))

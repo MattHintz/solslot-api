@@ -9,9 +9,8 @@ from starlette.responses import JSONResponse
 
 from .config import get_settings
 from .generation_customer_runtime import GenerationCustomerRuntime
-from .generation_customer_store import GenerationCustomerStore
+from .token_journals import Registration, Operations
 from .generation_index import GenerationIndexReconciler, GenerationIndexStore, load_generation_read_anchor
-from .generation_operations import GenerationOperationJournal
 from .generation_preparation import read_generation_preparation
 from .genesis_customer_vaults import GenesisCustomerVaults
 from .mainnet_customer_identity_service import identity_node
@@ -55,7 +54,23 @@ class TokenRequestDeadline:
             await response(scope, receive, send)
 
 
+# Additional CAT receivers use the three exact Mainnet Warp assets. Native XCH
+# and the generation's SOLS remain independently derived by the token service.
+WARP_DEPOSIT_ASSETS = {
+    "0xbbb51b246fbec1da1305be31dcf17151ccd0b8231a1ec306d7ce9f5b8c742b9e": "wUSDC",
+    "0xfa4a180ac326e67ea289b869e3448256f6af05721f7cf934cb9901baa6b7a99d": "wUSDC.b",
+    "0x634f9f0de1a6c39a2189948b8e61b6852fbf774f73b0e36e143e841c49a0798c": "wUSDT"
+}
+
+
 def validate_profile(settings):
+    cats = settings.vault_token_cats
+    if type(cats) is not dict or any(
+        type(tail) is not str or type(symbol) is not str or WARP_DEPOSIT_ASSETS.get(tail) != symbol
+        for tail, symbol in cats.items()
+    ):
+        raise ValueError('TOKEN_UNKNOWN_MAINNET_WARP_ASSET')
+
     if (not settings.mainnet_customer_tokens_only or settings.network != 'mainnet'
             or not settings.generation_customer_enabled or not settings.deployment_generation_id
             or settings.vault_session_cookie_path != '/protocol-api/mainnet/customer'
@@ -90,6 +105,7 @@ def create_app():
     async def lifespan(app):
         app.state.generation_customers = app.state.vault_token_desk = None
         admitted_paths(settings)
+        store, journal = Registration(settings), Operations(settings)
         provider = identity_node(settings)
         tasks = []
         try:
@@ -108,8 +124,7 @@ def create_app():
             await index.run_once()
             customers = GenerationCustomerRuntime(
                 settings=settings, index=index, provider=provider,
-                store=GenerationCustomerStore(settings.generation_customer_db_path, generation, network='mainnet'),
-                journal=GenerationOperationJournal(settings.generation_operations_db_path, generation, network='mainnet'),
+                store=store, journal=journal,
                 registry=get_registry(), genesis_vaults=GenesisCustomerVaults(preparation),
             )
             # This process reconstructs registered custody but cannot create a new vault,
