@@ -223,7 +223,7 @@ class TokenChain:
             )
         }
         a = current.get(terms["assetId"])
-        if a is None or tip is None:
+        if a is None or tip is None or (self.network == "mainnet" and a.symbol == "SOLS"):
             raise ValueError("The asset or signing method is no longer enabled.")
         inn = token_receive_inner(tip, network=self.network)
         if (
@@ -347,12 +347,14 @@ class TokenChain:
                 if inner is not None
                 else None
             )
-            receive_enabled = bool(address and sends)
             out = []
             inputs = {}
             deposits = []
             limited = False
             for a in assets:
+                # Mainnet sales and SOLS movement have a separate activation.
+                view_only = self.network == "mainnet" and a == sols
+                receive_enabled = bool(address and sends and not view_only)
                 blocked = restricted if a == sols else 0
                 if inner is not None:
                     full, total, usable, items, truncated = await self.asset_rows(
@@ -365,7 +367,9 @@ class TokenChain:
                 spendable = sum(x.coin.amount for x in usable)
                 inputs[a.id] = usable
                 reason = (
-                    "This vault’s signing method does not support token transfers yet."
+                    "SOLS transfers are not open yet."
+                    if view_only
+                    else "This vault’s signing method does not support token transfers yet."
                     if not address
                     else "Sending is currently closed."
                     if not sends
@@ -417,7 +421,7 @@ class TokenChain:
                     checkedHeight=start[0],
                     blockHash=hx(start[1]),
                     receiveInnerPuzzleHash=hx(inner.get_tree_hash())
-                    if receive_enabled
+                    if address and sends
                     else None,
                     assets=out,
                     recentDeposits=sorted(
