@@ -50,3 +50,9 @@ The first save binds the URL to the creating administrator. A draft and its medi
 Readers can ask questions about a specific milestone or the property, submit feedback, reply, report and change or remove their own rating. Public aliases are scoped to the property. They do not certify ownership. The creator can reply as the team. Confirmed administrators can hide and restore posts. Establish moderation coverage and retention before inviting users. This version loads a whole discussion and checks a revision per stream. Measure room sizes before expanding traffic.
 
 To roll back, restore the previous site, Desk and gateway routing. Preserve the journal, audit log, media and protected key reference. No ledger migration is involved.
+
+## Properties tab
+
+For a reviewed listing approved for text editing, generate its catalog with `python catalog.py --editable /path/to/reviewed-listing.json`. Only opt in approved files. The unedited listing stays in the customer build. The Desk reads the initial text from the catalog until an administrator publishes changes.
+
+The authenticated Desk can submit `editDetails` with the current revision and a details object containing status, summary, fact values and scope descriptions. Labels and section titles must match the reviewed listing in order. A successful edit appends a revision in the existing journal and refreshes the public listing. It leaves milestones, media, offering data and page ownership unchanged. The existing creator rules continue to apply to new properties. Publishing updates uses the separate timeline action.

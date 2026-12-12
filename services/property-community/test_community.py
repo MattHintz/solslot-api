@@ -298,3 +298,47 @@ def test_rejected_publications_leave_no_news(client, field, value):
 def test_require_distinct_seed_ids(tmp_path, entries):
     with pytest.raises(ValueError):
         service.Store(tmp_path / "bad.db", [dict(id=A, name="Test", entries=entries)], bytes(range(32)))
+
+
+def test_reviewed_listing_text_only(tmp_path):
+    from catalog import project
+    original = dict(progressCollectionId=A, name="House", summary="A house", status="Planned",
+                    facts=[dict(label="Bedrooms", value="3")], terms={"protected": True},
+                    scope=[dict(title="Roof", detail="Repairs planned", galleryImage="roof.webp")])
+    assert "details" not in project(original)
+    catalog = [project(original, editable=True), CATALOG[1]]
+    def reopen():
+        return service.Store(tmp_path / "db", catalog, bytes(range(32)))
+    with TestClient(service.create(reopen(), Stub()), base_url=ORIGIN) as api:
+        path = service.DESK + "/" + A
+        before = public(api)
+        assert "details" not in before
+        listing = api.get(path, headers=DESK).json()["details"]
+        assert listing["scope"] == [{"title": "Roof", "detail": "Repairs planned"}]
+        assert "terms" not in listing
+        edited = dict(listing, status=" Work started ", summary="Scaffolding in place.")
+        edited["facts"][0]["value"] = "4"
+        edited["scope"][0]["detail"] = "Installing shingles."
+        change = dict(action="editDetails", revision=0, details=edited)
+        assert api.post(path, json=change, headers=BASE).status_code == 401
+        assert api.post(service.MEMBERS + "/" + A, json=change, headers=headers(api)).status_code == 422
+        assert api.post(service.DESK + "/" + B, json=change, headers=DESK).status_code == 403
+        for override in [dict(terms={}), dict(location="Elsewhere"), dict(risks=[]), dict(gallery=[]),
+                         dict(summary=" "), dict(status="a"*81), dict(facts=[]), dict(scope=None),
+                         dict(scope=[dict(title="Other", detail="Changed")]),
+                         dict(scope=[dict(title="Roof", detail="Text", galleryImage="x")])]:
+            command = dict(change, details=dict(edited, **override))
+            assert api.post(path, json=command, headers=DESK).status_code == 422
+        assert public(api) == before
+        assert api.post(path, json=change, headers=DESK).status_code == 200
+        assert api.post(path, json=change, headers=DESK).status_code == 409
+        after = public(api)
+        assert after["details"] == dict(edited, status="Work started")
+        assert after["revision"] == 1 and after["detailsUpdated"]
+        assert after["news"] == before["news"] and after["entries"] == before["entries"]
+        assert "details" not in public(api, B)
+    store = reopen()
+    assert store.state(A) == after
+    store.change(A, "another-seat", dict(action="publish", revision=1, entry=update("New post")), True)
+    assert store.state(A)["details"] == after["details"]
+    assert store.state(A)["news"] == 2
