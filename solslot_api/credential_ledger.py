@@ -349,6 +349,9 @@ class CredentialLedger:
                 "SELECT * FROM enrollment_stamp_attempts WHERE vault_launcher_id=?",
                 (vault_launcher_id.lower(),),
             ).fetchone()
+            if self.network == 'mainnet' and row is not None:
+                from .sage_recovery import child
+                row=child(self._conn,vault_launcher_id.lower()) or row
         return dict(row) if row else None
 
     def reserve_stamp_attempt(self, *, claim: dict[str, Any], expected_coin: dict[str, Any]) -> None:
@@ -413,6 +416,17 @@ class CredentialLedger:
             try:
                 attempt = self._conn.execute("SELECT * FROM enrollment_stamp_attempts WHERE vault_launcher_id=?", (vault,)).fetchone()
                 row = self._conn.execute("SELECT * FROM enrollments WHERE vault_launcher_id=?", (vault,)).fetchone()
+                linked = False
+                if self.network == 'mainnet':
+                    from .sage_recovery import child
+                    from .sage_recovery import row_for
+                    active=child(self._conn,vault)
+                    if active is None and row_for(self._conn,vault) is not None:
+                        raise LedgerConflict('The recovery is not authorized.')
+                    if active is not None:
+                        attempt,linked=active,True
+                        if attempt['bundle_hex'] is not None:
+                            raise LedgerConflict('An approval was already processed.')
                 if not attempt or not row:
                     raise LedgerConflict("A durable stamp authorization is required before submission.")
                 claim = json.loads(attempt["claim_json"])
@@ -429,8 +443,10 @@ class CredentialLedger:
                 record["receipt"].update(chiaVaultCoinId="0x" + expected_coin.name().hex(),
                     chiaSpendBundleId=bundle_id, confirmedBlockIndex=None)
                 record.update(status="stamp_pending", updatedAt=now)
-                self._conn.execute("""UPDATE enrollment_stamp_attempts SET bundle_hex=?,bundle_id=?,updated_at=?
-                    WHERE vault_launcher_id=?""", (bundle_hex, bundle_id, now, vault))
+                statement=('UPDATE sage_recovery SET bundle_hex=?,bundle_id=?,updated_at=? WHERE vault_launcher_id=? AND state=\'claimed\' AND bundle_hex IS NULL'
+                           if linked else 'UPDATE enrollment_stamp_attempts SET bundle_hex=?,bundle_id=?,updated_at=? WHERE vault_launcher_id=?')
+                if self._conn.execute(statement,(bundle_hex,bundle_id,now,vault)).rowcount!=1:
+                    raise LedgerConflict('The saved approval changed.')
                 self._conn.execute("""UPDATE enrollments SET record_json=?,status='stamp_pending',
                     revision=revision+1,updated_at=? WHERE vault_launcher_id=?""", (_canonical_json(record), now, vault))
                 self._conn.execute("COMMIT")

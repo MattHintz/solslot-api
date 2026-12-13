@@ -1951,6 +1951,10 @@ def prepare_chia_stamp(
     vault_launcher_id: VaultLauncherPath,
     request: Request,
 ) -> PrepareChiaStampResponse:
+    return _prepare_stamp(vault_launcher_id,request)
+
+def _prepare_stamp(vault_launcher_id,request,*,_sage_time=None,
+) -> PrepareChiaStampResponse:
     settings = _settings()
     key = _normalize_hex32(vault_launcher_id, "vaultLauncherId")
     session = verify_vault_session(settings, request, key)
@@ -1997,6 +2001,10 @@ def prepare_chia_stamp(
         _verify_reserved_bridge_coin(settings, record)
         attempt = get_credential_ledger(settings).get_stamp_attempt(key)
         current_timestamp = json.loads(attempt["claim_json"])["current_timestamp"] if attempt else int(time.time())
+        if _sage_time is not None:
+            if not attempt or settings.network!='mainnet' or current_timestamp+90>=int(time.time()):
+                raise HTTPException(409,detail='Check your saved progress.')
+            current_timestamp=_sage_time
         if abs(int(time.time()) - current_timestamp) > 90:
             raise HTTPException(status_code=409,
                 detail="The retained stamp submission window expired. Check the existing attempt before recovery.")
@@ -2027,6 +2035,10 @@ async def submit_evm_chia_stamp(
     request: Request,
     *, recover_retained: bool = False,
 ) -> SubmitChiaStampResponse:
+    return await _submit_stamp(vault_launcher_id,req,request,recover_retained=recover_retained)
+
+async def _submit_stamp(vault_launcher_id,req,request,*,recover_retained=False,_sage_link=None,
+) -> SubmitChiaStampResponse:
     settings = _settings()
     key = _normalize_hex32(vault_launcher_id, "vaultLauncherId")
     if recover_retained:
@@ -2044,12 +2056,24 @@ async def submit_evm_chia_stamp(
     record = EnrollmentRecord.model_validate(existing)
     _require_enrollment_bridge_policy(settings, existing, execution=True)
     attempt = get_credential_ledger(settings).get_stamp_attempt(key)
+    if settings.network=='mainnet' and attempt is not None:
+        from . import sage_recovery as sage
+        ledger=get_credential_ledger(settings)
+        with ledger._lock:
+            linked=sage.row_for(ledger._conn,key)
+        if (linked is not None) != (_sage_link is not None) or (linked is not None and linked['state']!='reviewed'):
+            raise HTTPException(409,detail='Check your saved progress.')
     if recover_retained and (attempt is None or attempt['bundle_hex'] is not None
             or attempt['dispatch_status'] != 'not_submitted' or attempt['dispatch_count'] != 0
             or record.status != 'evm_confirmed'):
         raise HTTPException(status_code=409,detail='Saved stamp must be reconciled before recovery.')
     retained_claim = json.loads(attempt["claim_json"]) if attempt else None
-    if retained_claim:
+    if _sage_link is not None:
+        if (recover_retained or not attempt or settings.network!='mainnet' or record.status!='evm_confirmed'
+                or verified_owner.auth_type!='chia_bls' or verified_owner.session_id!=_sage_link[0].session
+                or attempt.get('bundle_hex') is not None or attempt.get('dispatch_count')!=0):
+            raise HTTPException(409,detail='Check your saved progress.')
+    elif retained_claim:
         req = SubmitChiaStampRequest(signature=retained_claim["owner_authorization"],
             currentTimestamp=retained_claim["current_timestamp"])
     if record.status == "stamp_pending" and record.receipt:
@@ -2161,7 +2185,11 @@ async def submit_evm_chia_stamp(
             owner_authorization=req.signature,
             current_timestamp=req.currentTimestamp,
         )
-        _freeze_stamp_attempt(settings, claim, expected_vault_coin)
+        if _sage_link is None:
+            _freeze_stamp_attempt(settings, claim, expected_vault_coin)
+        else:
+            from .sage_recovery import consume
+            consume(get_credential_ledger(settings),*_sage_link,claim,expected_vault_coin,int(time.time()))
         try:
             quorum = await collect_validator_quorum(settings, claim)
         except ValidatorQuorumError as exc:

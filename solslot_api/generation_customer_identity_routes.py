@@ -20,7 +20,13 @@ logger=logging.getLogger(__name__)
 
 
 class ProofBody(CurrentGeneration,RecordProofRequest):pass
-class StampBody(CurrentGeneration,SubmitChiaStampRequest):pass
+class StampBody(CurrentGeneration,SubmitChiaStampRequest):
+    recoveryTicket: str | None = Field(None, pattern=r'^[a-f0-9]{64}$')
+
+class PrepareBody(CurrentGeneration):
+    sageResume: bool = Field(False,strict=True)
+    confirmation: str | None = Field(None,pattern=r'^0x[a-f0-9]{192}$')
+
 class ChallengeBody(CurrentGeneration,RelayChallengeRequest):pass
 class EvmRelayBody(CurrentGeneration,RelayRequest):pass
 class BlsRelayBody(CurrentGeneration,BlsRelayRequest):pass
@@ -76,6 +82,7 @@ def failure(exc):
     code=detail.get('code') if isinstance(detail,dict) else str(exc)
     safe=code if isinstance(code,str) and re.fullmatch(r'CURRENT_ID_[A-Z_]{1,80}',code) else 'CURRENT_ID_STEP_UNAVAILABLE'
     message={
+        'CURRENT_ID_RECOVERY_HELD':'Your phone check is saved. Check your progress before continuing.',
         'CURRENT_ID_VALIDATOR_QUORUM_UNAVAILABLE':'Private ID is waiting for two verified Mainnet issuers. Your vault and saved progress are retained.',
         'CURRENT_ID_UNAVAILABLE':'Private ID is not ready on this network yet.',
         'CURRENT_ID_ENROLLMENT_CAPACITY_UNAVAILABLE':'Private ID is waiting for funded enrollment capacity. Your saved progress is retained.',
@@ -181,6 +188,16 @@ async def enrollment(launcher:Identity,request:Request,response:Response,setting
     try:
         service=runtime(request,settings);verified=await observed_owner(request,settings,launcher);record=service.read_saved_progress(launcher,verified)
         if record is None:raise HTTPException(404,detail={'code':'CURRENT_ID_NOT_STARTED'})
+        if settings.network=='mainnet' and record.get('status')=='evm_confirmed' and verified.auth_type=='chia_bls':
+            from . import sage_recovery as sage
+            with service.ledger._lock:
+                row=sage.row_for(service.ledger._conn,launcher)
+                if row is not None:
+                    now=int(service.clock())
+                    possible=(service.authority is not None and now<min(row['valid_until'],service.authority.expires_at,verified.expires_at)
+                        and (row['state']=='eligible' or
+                        (row['state']=='offered' and row['expires']>now and row['session_digest']==sage.digest(verified.session_id))))
+                    return {**record,'sageRecovery':'review' if possible else 'hold'}
         if saved_stamp_recovery_available(service,settings,launcher,record,verified):
             return {**record,'stampRecoveryAvailable':True}
         return record
@@ -236,15 +253,34 @@ async def relay_challenge(launcher:Identity,body:ChallengeBody,request:Request,r
 
 
 @router.post('/enrollments/{launcher}/stamp/prepare')
-async def stamp_prepare(launcher:Identity,body:CurrentGeneration,request:Request,response:Response,settings:Configured):
+async def stamp_prepare(launcher:Identity,body:PrepareBody,request:Request,response:Response,settings:Configured):
     mutation(request,settings,body);response.headers['Cache-Control']='no-store'
     try:
-        service=runtime(request,settings);await observed_owner(request,settings,launcher)
+        service=runtime(request,settings);verified=await observed_owner(request,settings,launcher)
         await require_issuer(service,settings)
-        reads,_=await service.request_reads(launcher)
+        reads,native=await service.request_reads(launcher)
         from .zkpassport_enrollments import prepare_chia_stamp
+        from . import sage_recovery as sage
+        if body.sageResume:
+            sage.require(settings.network=='mainnet' and verified.auth_type=='chia_bls')
+            with service.ledger._lock:
+                sage.require(sage.row_for(service.ledger._conn,launcher) is not None)
+            ctx=await sage.preflight(service,launcher,verified,reads,native)
+        elif settings.network=='mainnet' and verified.auth_type=='chia_bls':
+            with service.ledger._lock:
+                sage.require(sage.row_for(service.ledger._conn,launcher) is None)
         with current_identity_request(settings,reads.profile,launcher,service.customers,runtime=reads,clock=service.clock) as scope:
             reads.require_stamp(scope)
+            if body.sageResume:
+                now=int(service.clock())
+                if body.confirmation is None:
+                    return {'sageConfirmation':sage.challenge(service.ledger,ctx,now)}
+                ticket=sage.review(service.ledger,ctx,body.confirmation,now)
+                from .zkpassport_enrollments import _prepare_stamp
+                prepared=await run_in_threadpool(_prepare_stamp,launcher,request,_sage_time=now)
+                return {'prepared':prepared,'recoveryTicket':ticket}
+            if body.confirmation is not None:
+                raise ValueError('CURRENT_ID_RECOVERY_HELD')
             return await run_in_threadpool(prepare_chia_stamp,launcher,request)
     except Exception as exc:raise failure(exc) from exc
 
@@ -253,16 +289,33 @@ async def stamp_prepare(launcher:Identity,body:CurrentGeneration,request:Request
 async def stamp_submit(launcher:Identity,body:StampBody,request:Request,response:Response,settings:Configured):
     mutation(request,settings,body);response.headers['Cache-Control']='no-store'
     try:
-        service=runtime(request,settings);await observed_owner(request,settings,launcher)
+        service=runtime(request,settings);verified=await observed_owner(request,settings,launcher)
         reads,native=await service.request_reads(launcher)
+        from . import sage_recovery as sage
+        if settings.network=='mainnet' and verified.auth_type=='chia_bls':
+            with service.ledger._lock:
+                linked=sage.row_for(service.ledger._conn,launcher)
+            sage.require((linked is not None)==(body.recoveryTicket is not None))
+        else:
+            sage.require(body.recoveryTicket is None)
         if native.identity_verified:
             record=await service.sync(launcher)
             return {'enrollment':record,'spendBundleId':record.receipt.chiaSpendBundleId,
                 'expectedVaultCoinId':record.receipt.chiaStampCoinId}
         await require_issuer(service,settings)
         from .zkpassport_enrollments import submit_evm_chia_stamp
+        if body.recoveryTicket is not None:
+            ctx=await sage.preflight(service,launcher,verified,reads,native)
         with current_identity_request(settings,reads.profile,launcher,service.customers,runtime=reads,clock=service.clock) as scope:
             reads.require_stamp(scope)
+            if body.recoveryTicket is not None:
+                with service.ledger._lock:
+                    row,_=sage.inspect(service.ledger._conn,ctx,int(service.clock()))
+                    sage.authorize(row,ctx,body.recoveryTicket,int(service.clock()))
+                sage.require(body.currentTimestamp==row['prepared'])
+                req=SubmitChiaStampRequest(signature=body.signature,currentTimestamp=body.currentTimestamp)
+                from .zkpassport_enrollments import _submit_stamp
+                return await _submit_stamp(launcher,req,request,_sage_link=(ctx,body.recoveryTicket))
             # z authorization signs the root and input, not the unsigned
             # transaction clock. Refresh that clock before first dispatch;
             # existing durable attempts retain their exact original claim.
