@@ -1036,6 +1036,9 @@ class Settings(BaseSettings):
     mainnet_valuation_holder_reviews_enabled: bool = False
     mainnet_customer_registration_only: bool = False
     mainnet_customer_identity_only: bool = False
+    mainnet_committee_only: bool = False
+    committee_votes_enabled: bool = False
+    committee_ballots_db_path: str = "./state/committee-holder.sqlite3"
     mainnet_founder_enrollment_only: bool = False
     mainnet_founder_allocation_path: str | None = None
     mainnet_founder_allocation_hash: str | None = Field(default=None, pattern=r"^0x[0-9a-f]{64}$")
@@ -1757,6 +1760,11 @@ class Settings(BaseSettings):
         if self.mainnet_confirmed_admin_only:
             from .mainnet_confirmed_admin import validate_profile
             validate_profile(self)
+        if self.committee_votes_enabled and not self.mainnet_committee_only:
+            raise ValueError('Customer votes require the isolated committee profile')
+        if self.mainnet_committee_only:
+            from .mainnet_customer_committee_service import validate_profile as validate_committee
+            validate_committee(self)
         if self.mainnet_customer_identity_only and (
                 self.network!='mainnet' or not self.deployment_generation_id or not self.generation_customer_enabled
                 or self.mainnet_customer_registration_only or self.mainnet_founder_enrollment_only or self.mainnet_confirmed_admin_only
@@ -1783,12 +1791,12 @@ class Settings(BaseSettings):
         generation_bytes(self.deployment_generation_id)
         if self.network != 'testnet11' and not (
                 self.mainnet_founder_enrollment_only or self.mainnet_confirmed_admin_only
-                or self.mainnet_customer_registration_only or self.mainnet_customer_identity_only):
+                or self.mainnet_customer_registration_only or self.mainnet_customer_identity_only or self.mainnet_committee_only):
             raise ValueError('replacement generations require Chia Testnet11')
         # Explicit owned outputs only. Do not rewrite source evidence, keys,
         # private documents, recovery locations or the read-only old archive.
         for field in ('genesis_db_path','zkpassport_ledger_db_path','payment_purchase_db_path',
-            'stripe_delivery_db_path','admin_db_path','generation_preparation_db_path','generation_index_db_path','generation_operations_db_path','generation_consents_db_path','generation_ballots_db_path','generation_mint_reviews_db_path',
+            'stripe_delivery_db_path','admin_db_path','generation_preparation_db_path','generation_index_db_path','generation_operations_db_path','generation_consents_db_path','generation_ballots_db_path','committee_ballots_db_path','generation_mint_reviews_db_path',
             'generation_launch_db_path','generation_sols_orders_db_path','generation_customer_db_path','generation_customer_fee_db_path','generation_customer_identity_funding_db_path',
             'vault_registry_path','sols_capability_operations_path','challenge_store_path',
             'genesis_output_dir','deployment_manifest_path','public_artifact_path','bootstrap_manifest_path'):

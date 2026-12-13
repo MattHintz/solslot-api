@@ -1,0 +1,420 @@
+"""Mainnet customer voting. No administrative roster, publication or payment capability."""
+import asyncio
+from dataclasses import dataclass
+from hashlib import sha256
+import sqlite3
+
+from chia.types.blockchain_format.program import Program
+from chia_rs import SpendBundle
+from chia_rs.sized_bytes import bytes32
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+import httpx
+from pydantic import BaseModel, ConfigDict, Field
+from solslot_puzzles.generation_vault import vault_inner
+from solslot_puzzles.holdings import HoldingKind
+
+from .config import get_settings
+from .credential_auth import VAULT_SESSION_COOKIE, verify_vault_session
+from .generation_chain_evidence import current_evidence_unchanged, public_bill, resolve_generation_chain
+from .generation_customer_routes import Hash, Identity, _runtime
+from .generation_holder_ballots import (GenerationBallotStore, HolderBallotRequest, ballot_inputs_unchanged,
+    build_holder_operation, h, prepare_holder_ballot, sign_holder_ballot)
+from .generation_holder_evidence import HolderCustodyAnchor, preparation_custody_anchors
+from .generation_storage import admit_retained_bytes
+from .mainnet_registration_csrf import MainnetRegistrationCsrf
+from .mainnet_valuation_export import check_zero_fee
+from .protocol_submission import ProtocolSubmissionError
+
+router = APIRouter(prefix='/customer/vaults/{launcher}/committee')
+
+
+class Selection(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    proposalId: Hash
+    coinId: Hash
+    requestId: str = Field(pattern=r'^[a-zA-Z0-9-]{16,64}$')
+
+
+class Support(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    packageId: Hash
+    signature: str = Field(pattern=r'^0x(?:[a-fA-F0-9]{128}|[a-fA-F0-9]{130}|[a-fA-F0-9]{192})$')
+
+
+class HolderJournal(GenerationBallotStore):
+    """Separate from operator ballots. Keep exact signed bytes before attempting delivery."""
+    def __init__(self, path, generation):
+        super().__init__(path, generation, network='mainnet')
+        with self._db(write=True) as db:
+            db.execute('''CREATE TABLE IF NOT EXISTS committee_dispatch (
+                package TEXT PRIMARY KEY, governance TEXT UNIQUE NOT NULL, bundle BLOB NOT NULL,
+                tx TEXT NOT NULL, expires INTEGER NOT NULL, created INTEGER NOT NULL)''')
+
+    def reserve(self, package, governance, bundle, expires, now):
+        raw = bytes(bundle)
+        with self._db(write=True) as db:
+            if now >= expires or len(raw) > 2_000_000:
+                raise ValueError('Invalid delivery window or size')
+            retained = db.execute('SELECT coalesce(sum(length(bundle)+1024),0) FROM committee_dispatch').fetchone()[0]
+            admit_retained_bytes(db, retained, len(raw)+1024, self.MAX_RETAINED_BYTES)
+            # Only one send per shared governance coin, even across worker restarts.
+            db.execute('INSERT INTO committee_dispatch VALUES (?,?,?,?,?,?)',
+                       (package, governance, raw, h(bundle.name()), expires, now))
+
+    def saved(self, package):
+        with self._db() as db:
+            row = db.execute('SELECT * FROM committee_dispatch WHERE package=?', (package,)).fetchone()
+        if not row:
+            return None
+        bundle = SpendBundle.from_bytes(row['bundle'])
+        if h(bundle.name()) != row['tx']:
+            raise ValueError('Saved transaction changed')
+        return bundle
+
+    def pending_for(self, governance):
+        with self._db() as db:
+            return db.execute('SELECT package,expires FROM committee_dispatch WHERE governance=?',
+                              (governance,)).fetchone()
+
+    def release_expired(self, governance, package, now):
+        # Retain the original entry and its bytes after positive proof of expiry.
+        with self._db(write=True) as db:
+            db.execute("UPDATE committee_dispatch SET governance='expired-'||package "
+                       "WHERE package=? AND governance=? AND expires<=?", (package, governance, now))
+
+
+@dataclass
+class Committee:
+    preparation: object
+    journal: HolderJournal
+    accepting: bool = False
+
+
+def custody_for(snapshot, anchor, preparation):
+    launcher = bytes32.from_hexstr(snapshot['vault']['vaultLauncherId'])
+    generation = anchor.issuance.generation
+    if (snapshot['network'] != 'mainnet' or anchor.network != 'mainnet' or preparation.network != 'mainnet'
+            or snapshot['generationId'] != h(generation) or preparation.generation_id != h(generation)
+            or h(anchor.issuance.preparation_manifest_hash) != preparation.manifest_hash):
+        raise ValueError('Generation changed')
+    for frozen in preparation_custody_anchors(preparation):
+        if frozen.launcher_id == launcher:
+            return frozen
+    # A registered customer's launch is reconstructed from authenticated registration evidence.
+    # prepare_holder_ballot independently checks launcher, lineage, tip and current owner on-chain.
+    pub = bytes.fromhex(snapshot['ownerPublicKey'][2:])
+    pool = bytes32.from_hexstr(preparation.coordinates['pool'].launcher_id)
+    bridge = bytes32.from_hexstr(preparation.bridge_policy_hash)
+    inner = vault_inner(network='mainnet', vault_launcher_id=launcher, owner_pubkey=pub,
+        auth_type={'chia_bls': 1, 'evm': 3}[snapshot['authType']], members_merkle_root=Program.to(pub).get_tree_hash(),
+        pool_launcher_id=pool, zkpassport_bridge_policy_hash=bridge)
+    return HolderCustodyAnchor(generation, launcher, inner, pool, bridge, 'mainnet')
+
+
+def view(chain, owner, now):
+    gov = chain.governance.state
+    current = chain.holdings.state[0].holdings
+    active = gov.active
+    vote = None
+    if active:
+        tree, seq = chain.snapshots[active.proposal_id]
+        if tree.root != active.snapshot or seq != active.ledger_sequence:
+            raise ValueError('Opening changed')
+        choices = []
+        for coin, value in sorted(current.items()):
+            if (value.owner_hash == owner and value.kind in (HoldingKind.HOLDER, HoldingKind.LOCKED_HOLDER)
+                    and tree.holdings.get(coin) == value and (not value.lock_id or value.lock_id in gov.closed.keys)):
+                choices.append({'coinId': h(coin), 'amount': value.amount,
+                                'priorLock': h(value.lock_id) if value.lock_id else None})
+        vote = dict(proposalId=h(active.proposal_id), proposal=public_bill(active.bill), proposalNonce=gov.nonce-1,
+            votingSeconds=active.voting_seconds, snapshotRoot=h(active.snapshot.hash),
+            openedAt=active.opened_at or None, votingClosesAt=active.voting_closes_at,
+            eligibleSupply=active.snapshot.eligible, requiredVotes=active.required_votes, yesWeight=active.yes_weight,
+            stage='OPENING' if not active.opened_at else 'ENDED' if now >= active.voting_closes_at else 'OPEN',
+            holdings=choices, counted=sum(v.amount for v in current.values()
+                if v.owner_hash == owner and v.lock_id == active.proposal_id))
+    receipts = []
+    for i, transition in enumerate(chain.holdings.transitions):
+        for coin in transition.created:
+            value = transition.tree.holdings.get(coin)
+            if value and value.owner_hash == owner and value.kind == HoldingKind.LOCKED_HOLDER:
+                receipts.append(dict(proposalId=h(value.lock_id), amount=value.amount, lockCoinId=h(coin),
+                    confirmedHeight=chain.holdings.records[i+2].confirmed_height, stillLocked=coin in current))
+    history = []
+    for transition in reversed(chain.governance.transitions):
+        if transition.action == 'FINALIZE':
+            p = transition.before.active
+            passed = p.yes_weight >= p.required_votes
+            pending = gov.action_key(p.proposal_id, p.bill) in gov.approved.keys
+            history.append(dict(proposalId=h(p.proposal_id), proposal=public_bill(p.bill),
+                votingClosesAt=p.voting_closes_at, yesWeight=p.yes_weight, requiredVotes=p.required_votes,
+                stage='FAILED' if not passed else 'APPROVED' if pending else 'APPLIED'))
+    return dict(active=vote, history=history, receipts=receipts[::-1], checkedAt=now)
+
+
+def inputs(chain):
+    return {k: h(getattr(chain, k).current.coin.name()) for k in ('governance', 'registry', 'holdings')}
+
+
+async def authenticated(launcher: Identity, request: Request, settings=Depends(get_settings)):
+    if settings.network != 'mainnet' or not request.cookies.get(VAULT_SESSION_COOKIE):
+        raise HTTPException(401)
+    owner = verify_vault_session(settings, request, launcher)
+    runtime = _runtime(request, settings)
+    board = request.app.state.committee
+    if not board or board.journal.generation_id != settings.deployment_generation_id:
+        raise HTTPException(503)
+    if (founder := runtime.genesis_launcher(launcher)):
+        await runtime.genesis_vaults.observe(runtime, founder)
+    else:
+        try:
+            runtime.current_vault_snapshot(launcher)
+        except ValueError as exc:
+            if str(exc) != 'CURRENT_CUSTOMER_CUSTODY_OBSERVATION_UNAVAILABLE':
+                raise
+            # Only refresh this session's confirmed custody. No purchase or ID requirement.
+            identity, _ = runtime.store.registered_vault(launcher)
+            await runtime.observe_current_vault(identity)
+    snap = runtime.current_vault_snapshot(launcher)
+    if (snap['owner'].lower() != owner.owner_key.lower() or snap['authType'] != owner.auth_type
+            or snap['vault']['vaultLauncherId'] != launcher):
+        raise HTTPException(403)
+    custody = custody_for(snap, runtime.index.anchor, board.preparation)
+    return board, runtime, snap, custody
+
+
+def unchanged(runtime, snap):
+    current = runtime.current_vault_snapshot(snap['vault']['vaultLauncherId'])
+    if any(current[k] != snap[k] for k in ('owner', 'authType', 'ownerPublicKey', 'vault', 'generationId')):
+        raise HTTPException(409)
+
+
+def personal(document, snap, require_tip=True):
+    # The review response is flat. A retained journal document wraps the same review.
+    proposal = document.get('review', document)['proposal']
+    row, = document['holders']
+    context, wallet = row['context'], row['request']
+    selected, = document['request']['selected']
+    if (document['request']['kind'] != 'CAST_VOTE' or document['request']['feeCapMojos'] != 0
+            or (require_tip and not allowed(proposal))
+            or context['network'] != 'mainnet' or context['generationId'] != snap['generationId']
+            or selected['vaultLauncherId'] != snap['vault']['vaultLauncherId']
+            or context['vault']['launcherId'] != selected['vaultLauncherId']
+            or context['owner']['publicKey'] != snap['ownerPublicKey']
+            or context['owner']['address'].lower() != snap['owner'].lower()
+            or context['owner']['authType'] != {'chia_bls': 1, 'evm': 3}[snap['authType']]
+            or wallet['sgtCoinId'] != selected['coinId'] or wallet['action'] != 'LOCK'):
+        raise HTTPException(404)
+    if require_tip and wallet['vaultCoinId'] != snap['vault']['currentCoinId']:
+        raise HTTPException(409)
+    return wallet['sgtCoinId']
+
+
+async def read_chain(runtime):
+    evidence = getattr(runtime.index, 'evidence', None)
+    if evidence and await current_evidence_unchanged(evidence, provider=runtime.provider):
+        return evidence
+    return await resolve_generation_chain(runtime.index.anchor, provider=runtime.provider)
+
+
+# Exact projected local CAT amendments. A different revision or order needs a
+# fresh review. These hashes never activate checkout, relay funds or publish a bill.
+_ROUTE_BILLS = {
+    '0x82528e3feefdf43e7dbcbe427eca440b2e3f0db96095057a42c198fe50c644f8':  # Base USDC
+        '0xfa4a180ac326e67ea289b869e3448256f6af05721f7cf934cb9901baa6b7a99d',
+    '0xd469cc9aa77e7f5bca4959854fb56d006e032a0ab329776acbd75845a0a26aad':  # Ethereum USDC
+        '0xbbb51b246fbec1da1305be31dcf17151ccd0b8231a1ec306d7ce9f5b8c742b9e',
+    '0xd3b70f019b6cb87efd4dd69b8e690575346494db0d61c9e62a3f60aab7a2bb3b':  # Ethereum USDT
+        '0x634f9f0de1a6c39a2189948b8e61b6852fbf774f73b0e36e143e841c49a0798c',
+}
+
+
+def allowed(bill):
+    if bill['kind'] == 'MINT_MAINNET_EDITION':
+        return True
+    if bill['kind'] != 'STATUTES':
+        return False
+    s = bill['statutes']
+    if s['recordKind'] == 'COLLECTION':
+        return True
+    # public_bill() decodes the exact confirmed chain program and computes its tree hash.
+    asset = _ROUTE_BILLS.get(bill['billHash'])
+    if not asset or s['recordKind'] != 'ROUTE':
+        return False
+    generation = '0x98b865c8e1a28b7f1fa1225826c3efb9e62a33b2282a7998b77eea2ded757b63'
+    key = h(Program.to([b'SOLSLOT_SUNNYMEADE_LOCAL_CAT_V1', bytes32.from_hexstr(generation),
+                        bytes32.from_hexstr(asset)]).get_tree_hash())
+    return s['key'] == key and s['record'] == [key, generation, generation, asset, asset, 3, 1]
+
+
+@router.get('')
+async def dashboard(context=Depends(authenticated)):
+    board, runtime, snap, custody = context
+    chain = await read_chain(runtime)
+    result = view(chain, custody.owner, int(runtime.clock()))
+    active = result['active']
+    if active:
+        active['supported'] = allowed(active['proposal'])
+        pending = board.journal.pending_for(inputs(chain)['governance'])
+        active['busy'] = bool(pending and pending['expires'] > result['checkedAt'])
+    unchanged(runtime, snap)
+    return dict(**result, generationId=snap['generationId'], vaultLauncherId=h(custody.launcher_id),
+                vaultCoinId=snap['vault']['currentCoinId'], network='mainnet', accepting=board.accepting)
+
+
+@router.post('/review')
+async def review(selection: Selection, context=Depends(authenticated)):
+    board, runtime, snap, custody = context
+    if not board.accepting:
+        raise HTTPException(503)
+    chain = await read_chain(runtime)
+    active = chain.governance.state.active
+    if not active or not active.opened_at or not allowed(public_bill(active.bill)):
+        raise HTTPException(409)
+    pending = board.journal.pending_for(inputs(chain)['governance'])
+    if pending and pending['expires'] > int(runtime.clock()):
+        raise HTTPException(409)
+    expected = inputs(chain)
+    key = sha256((h(custody.launcher_id)+selection.requestId).encode()).hexdigest()
+    ballot = HolderBallotRequest.model_validate(dict(generationId=snap['generationId'], requestKey=key,
+        kind='CAST_VOTE', proposalId=selection.proposalId, feeCapMojos=0, expectedInputs=expected,
+        selected=[dict(coinId=selection.coinId, vaultLauncherId=h(custody.launcher_id))]))
+    result = await prepare_holder_ballot(ballot, anchor=runtime.index.anchor, custodies=(custody,),
+        provider=runtime.provider, store=board.journal, consents=None, clock=runtime.clock)
+    personal(result, snap)
+    if result['stage'] != 'AWAITING_HOLDER_SIGNATURES':
+        raise HTTPException(409)
+    unchanged(runtime, snap)
+    return result
+
+
+@router.get('/reviews/{package}')
+async def recheck(package: Identity, context=Depends(authenticated)):
+    board, runtime, snap, _ = context
+    doc = board.journal.document(package)
+    personal(doc, snap)
+    if not board.accepting or board.journal.saved(package):
+        raise HTTPException(409)
+    await ballot_inputs_unchanged(doc, runtime.provider)
+    result = board.journal.status(package, int(runtime.clock()))
+    if result['stage'] != 'AWAITING_HOLDER_SIGNATURES':
+        raise HTTPException(409)
+    unchanged(runtime, snap)
+    return result
+
+
+async def observe(board, runtime, snap, package):
+    store = board.journal
+    doc = store.document(package)
+    original = personal(doc, snap, require_tip=False)
+    bundle = store.saved(package)
+    response = dict(packageId=package, proposalId=doc['request']['proposalId'], coinId=original,
+                    amount=doc['review']['selectedWeight'], expiresAt=doc['expiresAt'])
+    if not bundle:
+        stage = store.status(package, int(runtime.clock()))['stage']
+        return dict(**response, stage='SIGNED' if stage == 'READY' else stage)
+    observed = await runtime.provider.observe_exact_protocol_bundle(bundle.to_json_dict())
+    response.update(tx=h(bundle.name()), stage='UNCERTAIN')
+    if not observed and int(runtime.clock()) >= doc['expiresAt']:
+        response['stage'] = 'EXPIRED'
+    if observed and observed['status'] == 'MEMPOOL':
+        response.update(stage='SUBMITTED')
+    if observed and observed['status'] == 'CONFIRMED':
+        chain = await read_chain(runtime)
+        custody = custody_for(snap, runtime.index.anchor, board.preparation)
+        for row in view(chain, custody.owner, int(runtime.clock()))['receipts']:
+            if (row['proposalId'] == response['proposalId'] and row['amount'] == response['amount']
+                    and row['confirmedHeight'] == observed['confirmed_height']
+                    and any(h(c.parent_coin_info) == original and h(c.name()) == row['lockCoinId']
+                            for c in bundle.additions())):
+                return dict(**response, **{'receipt': row}) | {'stage': 'COUNTED'}
+    return response
+
+
+@router.get('/receipts/{package}')
+async def receipt(package: Identity, context=Depends(authenticated)):
+    board, runtime, snap, _ = context
+    result = await observe(board, runtime, snap, package)
+    unchanged(runtime, snap)
+    return result
+
+
+@router.post('/support')
+async def support(body: Support, context=Depends(authenticated)):
+    board, runtime, snap, _ = context
+    store, package, provider = board.journal, body.packageId, runtime.provider
+    doc = store.document(package)
+    coin = personal(doc, snap, require_tip=False)
+    if store.saved(package):
+        result = await observe(board, runtime, snap, package)
+        unchanged(runtime, snap)
+        return result
+    if not board.accepting:
+        raise HTTPException(503)
+    personal(doc, snap)
+    await sign_holder_ballot(package, coin, bytes.fromhex(body.signature[2:]), provider=provider,
+                             store=store, clock=runtime.clock)
+    op = await build_holder_operation(package, anchor=runtime.index.anchor, provider=provider,
+                                      store=store, consents=None, clock=runtime.clock)
+    bundle = op.bundle()
+    governance = doc['request']['expectedInputs']['governance']
+    pending = store.pending_for(governance)
+    if pending:
+        if pending['expires'] > int(runtime.clock()):
+            raise HTTPException(409)
+        old = store.saved(pending['package'])
+        if await provider.observe_exact_protocol_bundle(old.to_json_dict()) is not None:
+            raise HTTPException(409)
+    try:
+        proof = await check_zero_fee(bundle, provider, 300)
+    except (ValueError, ProtocolSubmissionError):
+        raise HTTPException(409, detail='ZERO_FEE_PREFLIGHT_UNAVAILABLE') from None
+    if proof['spendBundleId'] != h(bundle.name()) or proof['feeMojos'] != 0:
+        raise HTTPException(409)
+    if pending:
+        store.release_expired(governance, pending['package'], proof['quotePeakTimestamp'])
+    await ballot_inputs_unchanged(doc, provider)
+    unchanged(runtime, snap)
+    if not board.accepting:
+        raise HTTPException(503)
+    store.reserve(package, governance, bundle, doc['expiresAt'], int(runtime.clock()))
+    try:
+        await provider.push_tx_confirmed_in_primary_mempool(bundle.to_json_dict(), required_coin_id=coin,
+            required_spend_bundle_id=h(bundle.name()), timeout_seconds=10, poll_seconds=0.5)
+    except (RuntimeError, TimeoutError, OSError, httpx.HTTPError):
+        return {'packageId': package, 'stage': 'UNCERTAIN', 'tx': h(bundle.name())}
+    return {'packageId': package, 'stage': 'SUBMITTED', 'tx': h(bundle.name())}
+
+
+def application(settings, *, lifespan=None):
+    """Construct an isolated owner service. Never include the admin or registration routers."""
+    if (settings.network != 'mainnet' or settings.generation_customer_public_origin != 'https://solslot.com'
+            or settings.vault_session_cookie_path != '/protocol-api/mainnet/customer'
+            or len(settings.vault_session_jwt_secret or '') < 32):
+        raise ValueError('A dedicated Mainnet customer session is required')
+    app = FastAPI(docs_url=None, openapi_url=None, redoc_url=None, lifespan=lifespan)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.state.committee = None
+    from starlette.middleware.trustedhost import TrustedHostMiddleware
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=['solslot.com', 'localhost', '127.0.0.1'])
+    app.include_router(router)
+    app.add_middleware(MainnetRegistrationCsrf, secret=settings.vault_session_jwt_secret)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(request, exc):
+        return JSONResponse({'detail': 'INVALID_VOTE_REQUEST'}, status_code=422)
+
+    @app.middleware('http')
+    async def private(request, call_next):
+        try:
+            async with asyncio.timeout(100):
+                result = await call_next(request)
+        except (ValueError, KeyError, sqlite3.IntegrityError):
+            result = JSONResponse({'detail': 'RECHECK_VOTE'}, status_code=409)
+        except (TimeoutError, OSError, RuntimeError, httpx.HTTPError, sqlite3.Error):
+            result = JSONResponse({'detail': 'VOTE_UNAVAILABLE'}, status_code=503)
+        result.headers['Cache-Control'] = 'private, no-store'
+        return result
+    return app

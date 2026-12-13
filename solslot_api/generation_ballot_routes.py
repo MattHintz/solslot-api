@@ -58,11 +58,12 @@ def cached_holder_selection(index,preparation,now):
         {k:status['snapshot']['chainEvidence'][k]['coinId'] for k in ('registry','governance','holdings')})
 
 
-def holder_selection(chain,p,generation,network,checked_at,inputs):
+def holder_selection(chain,p,generation,network,checked_at,inputs,*,only_launcher=None):
     tree,_=chain.holdings.state;gov=chain.governance.state
     snapshot=chain.snapshots[gov.active.proposal_id][0] if gov.active else tree
     names={row.custody.launcher_id:row.name for row in p.administrators}
-    anchors={c.owner:c for c in preparation_custody_anchors(p)}
+    anchors={c.owner:c for c in preparation_custody_anchors(p)
+             if only_launcher is None or h(c.launcher_id)==only_launcher}
     rows=[]
     for identity,holding in sorted(tree.holdings.items()):
         custody=anchors.get(holding.owner_hash)
