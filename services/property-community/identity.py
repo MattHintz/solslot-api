@@ -110,6 +110,11 @@ class Identity:
 
     async def vault(self, request: Request) -> str | None:
         """Return the registered launcher. Registration alone confers no holder or ID badge."""
+        account = await self.account(request)
+        return account[1] if account else None
+
+    async def account(self, request: Request) -> tuple[str, str, str, str] | None:
+        """Scope private data to the active generation, launcher and authenticated owner."""
         # Starlette's cookie dict collapses duplicate names. Reject ambiguous credentials.
         values = []
         for line in request.headers.getlist("cookie"):
@@ -136,7 +141,9 @@ class Identity:
                 or type(checked) is not int or not 0 <= now - checked <= 60
                 or type(expires) is not int):
             raise _unavailable()
-        return vault["vaultLauncherId"] if expires > now else None
+        if expires <= now:
+            return None
+        return self.generation, vault["vaultLauncherId"], data["authType"], data["owner"].lower()
 
     async def admin(self, request: Request) -> str:
         """The confirmed desk verifies signature, expiry, live roster and current seat."""
