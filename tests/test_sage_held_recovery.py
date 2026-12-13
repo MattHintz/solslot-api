@@ -130,3 +130,42 @@ def test_race_restart_and_backup(tmp_path):
         assert copy._conn.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
         assert not copy._conn.execute('PRAGMA foreign_key_check').fetchall()
     finally:copy.close()
+
+
+@pytest.mark.parametrize("funding,broadcast", [(None,"NOT_SENT"),("prepared","UNKNOWN"),("mempool","SENT")])
+def test_saved_sage_progress_never_offers_a_second_claim(case,monkeypatch,funding,broadcast):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from solslot_api import generation_customer_identity_routes as routes
+    from solslot_api.generation_customer_identity_progress import saved_stamp_progress
+
+    ledger,ctx,prior,coin=case
+    message=sr.challenge(ledger,ctx,T)['message']
+    ticket=sr.review(ledger,ctx,proof(message),T+1)
+    sr.consume(ledger,ctx,ticket,new_claim(T+1),coin,T+3)
+    ledger._conn.execute("UPDATE sage_recovery SET bundle_id='fixture',bundle_hex='aa'")
+    record=dict(status='stamp_pending',vaultLauncherId=ctx.vault)
+    record['stampProgress']=saved_stamp_progress(record,ledger.get_stamp_attempt(ctx.vault),
+        dict(status=funding) if funding else None)
+    ledger._conn.execute("PRAGMA query_only=ON")
+    fake=SimpleNamespace(ledger=ledger,read_saved_progress=lambda *_:record)
+    owner=SimpleNamespace(auth_type='chia_bls')
+    monkeypatch.setattr(routes,'runtime',lambda *_:fake)
+    monkeypatch.setattr(routes,'observed_owner',AsyncMock(return_value=owner))
+
+    def read():
+        response=SimpleNamespace(headers={})
+        result=asyncio.run(routes.enrollment(ctx.vault,None,response,SimpleNamespace(network='mainnet')))
+        assert response.headers['Cache-Control']=='no-store'
+        return result
+    result=read()
+    assert result['stampProgress']['broadcastState']==broadcast
+    assert not result['stampProgress']['resumeAvailable']
+    if funding=='mempool':
+        assert result==record
+    else:
+        assert result['stampRecoveryState']=='AWAITING_STAMP_RECONCILIATION'
+        assert result['stampProgress']['state']=='RECONCILING'
+    owner.auth_type='evm'
+    assert read()==record
+    assert original(ledger)==prior
