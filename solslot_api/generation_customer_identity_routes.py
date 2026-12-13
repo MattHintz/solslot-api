@@ -188,6 +188,17 @@ async def enrollment(launcher:Identity,request:Request,response:Response,setting
     try:
         service=runtime(request,settings);verified=await observed_owner(request,settings,launcher);record=service.read_saved_progress(launcher,verified)
         if record is None:raise HTTPException(404,detail={'code':'CURRENT_ID_NOT_STARTED'})
+        # A claimed Sage recovery cannot use the ordinary empty-signature
+        # retry path. Keep the observed broadcast evidence, never offer replay.
+        if (settings.network=='mainnet' and verified.auth_type=='chia_bls'
+                and record.get('status')=='stamp_pending' and not record.get('stampRecoveryState')
+                and (record.get('stampProgress') or {}).get('state')=='READY_TO_RESUME'):
+            from . import sage_recovery as sage
+            with service.ledger._lock:
+                linked=sage.child(service.ledger._conn,launcher)
+                if linked is not None and linked['bundle_id']:
+                    return {**record,'stampRecoveryState':'AWAITING_STAMP_RECONCILIATION',
+                        'stampProgress':{**record['stampProgress'],'state':'RECONCILING','resumeAvailable':False}}
         if settings.network=='mainnet' and record.get('status')=='evm_confirmed' and verified.auth_type=='chia_bls':
             from . import sage_recovery as sage
             with service.ledger._lock:
