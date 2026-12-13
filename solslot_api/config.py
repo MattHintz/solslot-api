@@ -1041,6 +1041,10 @@ class Settings(BaseSettings):
     vault_token_sends_enabled: bool = False
     vault_token_cats: dict[str, str] = Field(default_factory=dict)
     vault_token_db_path: str = "./vault-tokens.sqlite"
+    mainnet_customer_gifts_only: bool = False
+    verified_holder_gifts_enabled: bool = False
+    verified_holder_gift_db_path: str = "./verified-holder-gifts.sqlite"
+    verified_holder_gift_purchase_journals: list[str] = Field(default_factory=list, max_length=16)
     mainnet_founder_enrollment_only: bool = False
     mainnet_founder_allocation_path: str | None = None
     mainnet_founder_allocation_hash: str | None = Field(default=None, pattern=r"^0x[0-9a-f]{64}$")
@@ -1765,13 +1769,24 @@ class Settings(BaseSettings):
         if self.mainnet_customer_tokens_only and (
                 self.network != 'mainnet' or not self.deployment_generation_id or not self.generation_customer_enabled
                 or self.mainnet_customer_registration_only or self.mainnet_customer_identity_only
-                or self.mainnet_founder_enrollment_only or self.mainnet_confirmed_admin_only
+                or self.mainnet_founder_enrollment_only or self.mainnet_confirmed_admin_only or self.mainnet_customer_gifts_only
                 or self.alpha_writes_enabled or self.generation_customer_identity_enabled
                 or self.generation_customer_purchase_enabled or self.generation_execution_enabled
                 or self.generation_launch_enabled or self.minting_enabled or self.protocol_fee_funding_enabled):
             raise ValueError('Mainnet token transfers require their own owner-funded process')
         if self.vault_token_sends_enabled and not self.mainnet_customer_tokens_only:
             raise ValueError('Token sending requires the isolated Mainnet token process')
+        if self.mainnet_customer_gifts_only and (
+                self.network != 'mainnet' or not self.deployment_generation_id or not self.generation_customer_enabled
+                or self.mainnet_customer_registration_only or self.mainnet_customer_identity_only or self.mainnet_customer_tokens_only
+                or self.mainnet_founder_enrollment_only or self.mainnet_confirmed_admin_only
+                or self.alpha_writes_enabled or self.generation_customer_identity_enabled
+                or self.generation_customer_purchase_enabled or self.generation_execution_enabled
+                or self.generation_launch_enabled or self.minting_enabled or self.protocol_fee_funding_enabled
+                or self.vault_token_sends_enabled):
+            raise ValueError('Mainnet gifts require their own two-owner process')
+        if self.verified_holder_gifts_enabled and not self.mainnet_customer_gifts_only:
+            raise ValueError('Gifts require the isolated Mainnet gift process')
         if self.mainnet_customer_identity_only and (
                 self.network!='mainnet' or not self.deployment_generation_id or not self.generation_customer_enabled
                 or self.mainnet_customer_registration_only or self.mainnet_founder_enrollment_only or self.mainnet_confirmed_admin_only
@@ -1798,14 +1813,14 @@ class Settings(BaseSettings):
         generation_bytes(self.deployment_generation_id)
         if self.network != 'testnet11' and not (
                 self.mainnet_founder_enrollment_only or self.mainnet_confirmed_admin_only
-                or self.mainnet_customer_registration_only or self.mainnet_customer_identity_only or self.mainnet_customer_tokens_only):
+                or self.mainnet_customer_registration_only or self.mainnet_customer_identity_only or self.mainnet_customer_tokens_only or self.mainnet_customer_gifts_only):
             raise ValueError('replacement generations require Chia Testnet11')
         # Explicit owned outputs only. Do not rewrite source evidence, keys,
         # private documents, recovery locations or the read-only old archive.
         for field in ('genesis_db_path','zkpassport_ledger_db_path','payment_purchase_db_path',
             'stripe_delivery_db_path','admin_db_path','generation_preparation_db_path','generation_index_db_path','generation_operations_db_path','generation_consents_db_path','generation_ballots_db_path','generation_mint_reviews_db_path',
             'generation_launch_db_path','generation_sols_orders_db_path','generation_customer_db_path','generation_customer_fee_db_path','generation_customer_identity_funding_db_path',
-            'vault_registry_path','vault_token_db_path','sols_capability_operations_path','challenge_store_path',
+            'vault_registry_path','vault_token_db_path','verified_holder_gift_db_path','sols_capability_operations_path','challenge_store_path',
             'genesis_output_dir','deployment_manifest_path','public_artifact_path','bootstrap_manifest_path'):
             if os.environ.get('SOLSLOT_ONE_NATIVE_CARD')=='1' and self.vault_card_delivery_enabled and field in ('payment_purchase_db_path','stripe_delivery_db_path'):
                 # Both are already isolated by the sole selected generation/order; the owner recovery catalogue
