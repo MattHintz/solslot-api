@@ -6,6 +6,7 @@ from fastapi import APIRouter,Depends,HTTPException,Path,Request,Response
 from pydantic import BaseModel,ConfigDict,Field
 from .config import Settings,get_settings
 from .credential_auth import VAULT_SESSION_COOKIE,issue_vault_session,OwnerAuth
+from .chia_provider import ChiaProviderError
 from .generation_customer_runtime import GenerationCustomerRuntime,normalized_owner
 from .generation_customer_store import CustomerRegistrationConflict
 from .generation_storage import GenerationRetentionFull
@@ -225,6 +226,16 @@ async def _current_owner_session(runtime,launcher,owner,settings):
                 snapshot['owner'].lower()!=owner.owner_key.lower()):
             raise ValueError('CURRENT_CUSTOMER_SESSION_OWNER_CHANGED')
         return {**snapshot,'sessionExpiresAt':owner.expires_at}
+    except ChiaProviderError:
+        if settings.network != 'mainnet':
+            raise
+        # A missing fresh observation cannot grant or revoke access. Keep the
+        # existing cookie and let a foreground reader retry after provider backoff.
+        from .mainnet_registration_provider import UNAVAILABLE_BACKOFF
+        raise HTTPException(503,detail={
+            'code':'CURRENT_CUSTOMER_AUTHORITY_UNAVAILABLE',
+            'message':'We couldn’t check your vault. Stay signed in and try again shortly.',
+        },headers={'Cache-Control':'private, no-store','Retry-After':str(UNAVAILABLE_BACKOFF)}) from None
     except (ValueError,OSError,sqlite3.Error) as exc:raise _failure(exc) from exc
 
 
