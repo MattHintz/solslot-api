@@ -959,6 +959,9 @@ if _server_settings.mainnet_card_reconciliation_only:
     app.add_middleware(PaidCardRoutes)
 if _server_settings.mainnet_confirmed_admin_only:
     from .mainnet_confirmed_admin import ConfirmedRoutes
+    if _server_settings.generation_sols_batch_enabled:
+        from .mainnet_sols_browser import SolsBrowser
+        app.add_middleware(SolsBrowser)
     app.add_middleware(ConfirmedRoutes)
 if _server_settings.mainnet_founder_enrollment_only:
     from .mainnet_founder_enrollment import FounderRoutes

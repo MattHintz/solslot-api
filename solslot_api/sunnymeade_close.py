@@ -83,6 +83,8 @@ class SourceAuthority:
             if db.execute('SELECT scope,shape,receipt FROM baskets WHERE purchase=?',(purchase,)).fetchone() != (
                     SCOPE, digest(['CHIA',purchase,[pair]]), None):
                 raise ValueError(DENY)
+            if hasattr(self.placement, 'verify_snapshot'):
+                self.placement.verify_snapshot(db)
         return True
 
 
@@ -118,7 +120,10 @@ def intake_open(placement,inventory=None):
         from .hosted_admission import validate_intake
         from .sunnymeade_roster import require_roster
         db.execute('BEGIN')
-        validate_intake(db,SCOPE)
+        if hasattr(placement, 'verify_snapshot'):
+            placement.verify_snapshot(db)
+        else:
+            validate_intake(db,SCOPE)
         if inventory is not None:
             pairs=[(checked(row['deedLauncherId']),checked(row['inventoryId'])) for row in inventory]
             if not pairs or len(set(pairs))!=len(pairs):raise ValueError(DENY)
