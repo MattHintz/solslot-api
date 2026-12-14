@@ -48,10 +48,15 @@ def bundle_id(bundle):
 class GenerationOperationJournal:
     MAX_RETAINED_BYTES = 256 * 1024 * 1024
     MAX_REVIEW_ALIASES = 10000
-    def __init__(self, path: str, generation_id: str, *, network: str = 'testnet11'):
+    def __init__(self, path: str, generation_id: str, *, network: str = 'testnet11', sols_batch: bool = False):
         generation_bytes(generation_id)
-        self.generation_id = generation_id
+        if network not in ('testnet11', 'mainnet'):
+            raise ValueError('unsupported operation network')
+        if type(sols_batch) is not bool or (sols_batch and network != 'mainnet'):
+            raise ValueError('SOLS journal selector requires Mainnet')
         self.network = network
+        self.generation_id = generation_id
+        self.sols_batch = sols_batch
         self.path = generation_path(path, generation_id)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -80,7 +85,8 @@ class GenerationOperationJournal:
     @contextmanager
     def _db(self, write=False):
         db = connect_generation_sqlite(self.path, timeout=5, isolation_level=None, generation_id=self.generation_id,
-                                      generation_network=self.network, allow_mainnet=self.network == 'mainnet')
+            generation_network=self.network, allow_mainnet=self.network == 'mainnet' and not self.sols_batch,
+            sols_batch_role='settlements' if self.sols_batch else None)
         db.row_factory = sqlite3.Row
         try:
             db.execute('PRAGMA synchronous=FULL')
@@ -92,9 +98,17 @@ class GenerationOperationJournal:
             raise
         finally: db.close()
 
+    def _check_mainnet_kind(self, kind):
+        if self.network == 'mainnet':
+            if self.sols_batch and kind != 'PRIMARY_SOLS_BATCH':
+                raise ValueError('the Mainnet SOLS journal accepts only a primary batch')
+            if not self.sols_batch and kind != 'CREATE_CUSTOMER_VAULT':
+                raise ValueError('the Mainnet customer journal accepts only a vault registration')
+
     def _row(self, db, identity):
         row = db.execute('SELECT * FROM generation_operations WHERE operation_id=?', (identity,)).fetchone()
         if row is None: raise ValueError('operation does not exist in this generation')
+        self._check_mainnet_kind(row['kind'])
         return row
 
     def reviewed_request(self, request_key, request_digest):
@@ -125,6 +139,7 @@ class GenerationOperationJournal:
                 or type(fee_cap) is not int or not 0 <= fee_cap <= 1_000_000_000
                 or type(now) is not int or now <= 0):
             raise ValueError('operation requires exact generation, bounded request key and reviewed fee cap')
+        self._check_mainnet_kind(operation.kind)
         protocol = operation.bundle()
         raw = bytes(protocol)
         if len(raw) > MAX_BUNDLE_BYTES: raise ValueError('native operation exceeds its storage bound')
@@ -133,8 +148,6 @@ class GenerationOperationJournal:
         if request_digest is not None:
             generation_bytes(request_digest)
         document=None
-        if self.network == 'mainnet' and operation.kind != 'CREATE_CUSTOMER_VAULT':
-            raise ValueError('the Mainnet customer journal accepts only a vault registration')
         if operation.kind=='CREATE_CUSTOMER_VAULT':
             from .generation_customer_execution import validate_customer_bundle
             _,_,output=validate_customer_bundle(protocol,request_document)
@@ -361,9 +374,20 @@ async def submit_saved_operation(journal, identity, submitter, *, clock, selecti
     network = status['network']
     if customer_network is not None and (status['kind'] != 'CREATE_CUSTOMER_VAULT' or customer_network != network):
         raise ValueError('customer dispatch must match the reviewed registration')
-    if network != 'testnet11' and (network != 'mainnet' or customer_network != network):
+    if network != journal.network or network not in ('testnet11', 'mainnet'):
+        raise ValueError('operation network differs from its journal')
+    batch = network == 'mainnet' and status['kind'] == 'PRIMARY_SOLS_BATCH'
+    if network == 'mainnet' and not batch and customer_network != network:
         raise ValueError('only the customer registration service can dispatch its own mainnet review')
     if status['stage'] == 'CONFIRMED': return status
+    if network == 'mainnet':
+        store = submitter.funding_store
+        if (journal.sols_batch is not batch or submitter.mainnet_sols_batch is not batch
+                or submitter.policy.native_admission_network != network
+                or getattr(store, 'network', None) != network
+                or store.generation_id != journal.generation_id
+                or store.mainnet_sols_generation != (journal.generation_id if batch else None)):
+            raise ValueError('Mainnet dispatch requires matching journal, funding and service roles')
     if (submitter.funding_store is None or not submitter.policy.native_admission_enabled
             or submitter.faucet.network != network or not submitter.policy.enabled
             or submitter.policy.maximum_mojos > int(status['feeCapMojos'])
@@ -372,10 +396,11 @@ async def submit_saved_operation(journal, identity, submitter, *, clock, selecti
     expected_backing = int(status['review']['issuanceBackingMojos']) if status['kind']=='PRIMARY_SOLS_BATCH' else 0
     protocol = journal.protocol_bundle(identity)
     if network == 'mainnet':
-        from .generation_customer_execution import validate_customer_bundle
-        validate_customer_bundle(protocol, status['review'])
+        if not batch:
+            from .generation_customer_execution import validate_customer_bundle
+            validate_customer_bundle(protocol, status['review'])
         if not primary_network_matches(await submitter.provider.get_network_info_primary(), network):
-            raise ValueError('customer dispatch requires the reviewed primary network')
+            raise ValueError('dispatch requires the reviewed primary network')
     document = journal.saved_funding(identity)
     if document is not None:
         retained = submitter.funding_store.lookup(network, bundle_id(protocol),
@@ -389,9 +414,42 @@ async def submit_saved_operation(journal, identity, submitter, *, clock, selecti
         code = exc.code if exc.code in ERRORS else 'RECONCILIATION_REQUIRED' if exc.submission_attempted else 'NODE_UNAVAILABLE'
         journal.fail(identity, code, int(clock()))
         raise
+    if batch and receipt['status'] == 'CONFIRMED':
+        # A submitter response can only identify the exact funded transaction.
+        # Publicly credit buyers after the primary proves its output records.
+        return await reconcile_saved_operation(journal, identity, submitter.provider, clock=clock)
     journal.observed(identity, transaction_id=receipt['spendBundleId'], status=receipt['status'],
         confirmed_height=receipt.get('confirmedHeight'), now=int(clock()))
     return journal.status(identity)
+
+
+async def prove_mainnet_batch_outputs(provider, bundle_json, confirmed_height, *, review=None):
+    """Verify every persistent output from the already matched settlement block."""
+    import asyncio
+    from .generation_coin_evidence import read_confirmed_coin
+    bundle = SpendBundle.from_json_dict(bundle_json)
+    spent = {coin.name() for coin in bundle.removals()}
+    outputs = [coin for coin in bundle.additions() if coin.name() not in spent]
+    if type(confirmed_height) is not int or confirmed_height <= 0 or not outputs:
+        raise ValueError('SOLS batch confirmation has no provable outputs')
+    if review is not None:
+        from .sols_delivery_receipt import verify_funded_delivery
+        verify_funded_delivery(review, outputs)
+    semaphore = asyncio.Semaphore(6)
+
+    async def confirm(coin):
+        async with semaphore:
+            name = coin.name()
+            raw = await provider.get_coin_record_by_name_primary('0x' + name.hex())
+            record = read_confirmed_coin(raw, name, allow_zero=coin.amount == 0)
+            if record.coin != coin or record.confirmed_height != confirmed_height:
+                raise ValueError('A SOLS batch output differs from the reviewed settlement block')
+
+    await asyncio.gather(*(confirm(coin) for coin in outputs))
+    # A reorganized chain cannot retain the earlier confirmation result.
+    after = await provider.observe_exact_protocol_bundle(bundle_json)
+    if not after or after['status'] != 'CONFIRMED' or after.get('confirmed_height') != confirmed_height:
+        raise ValueError('SOLS batch confirmation changed while checking outputs')
 
 
 async def reconcile_saved_operation(journal, identity, provider, *, clock):
@@ -401,10 +459,15 @@ async def reconcile_saved_operation(journal, identity, provider, *, clock):
     try:
         import asyncio
         async with asyncio.timeout(20):
-            network = journal.status(identity)['network']
-            if not primary_network_matches(await provider.get_network_info_primary(), network):
+            status = journal.status(identity)
+            network = status['network']
+            if network != journal.network or not primary_network_matches(await provider.get_network_info_primary(), network):
                 raise ValueError('operation reconciliation requires its reviewed primary network')
             receipt = await provider.observe_exact_protocol_bundle(document['spendBundle'])
+            if (network == 'mainnet' and status['kind'] == 'PRIMARY_SOLS_BATCH'
+                    and receipt and receipt['status'] == 'CONFIRMED'):
+                await prove_mainnet_batch_outputs(provider, document['spendBundle'], receipt['confirmed_height'],
+                                                  review=status['review'])
         if receipt is None:
             journal.fail(identity, 'RECONCILIATION_REQUIRED', int(clock()))
         else:

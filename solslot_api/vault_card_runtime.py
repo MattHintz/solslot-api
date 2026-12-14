@@ -178,6 +178,11 @@ def build_worker(app, settings, executor):
         till = FieldFeeWallet.configured(settings)
     else:
         till = _local_fee_wallet(settings)
+    return _build_exact_worker(app, settings, executor, native, till)
+
+
+def _build_exact_worker(app,settings,executor,native,till,*,primary=None,worker_class=StripeDeliveryWorker):
+    from .payment_purchase_store import get_payment_purchase_store
     if till.address_hex != settings.vault_card_fee_puzzle_hash:
         raise ValueError("Current card funding address differs")
     ordinary = getattr(app.state, "faucet", None)
@@ -208,7 +213,7 @@ def build_worker(app, settings, executor):
     cap = min(native.scope.maximumFeePerStageMojos, settings.protocol_maximum_fee_mojos)
     if not 0 < settings.protocol_minimum_fee_mojos <= cap:
         raise ValueError("Card fee minimum exceeds approved cap")
-    primary = CardPrimary.for_release(app.state.coinset, native.release_id, cap, settings,
+    primary = primary or CardPrimary.for_release(app.state.coinset, native.release_id, cap, settings,
                                       separated_card=getattr(native.scope, "paymentExpiresAt", None) is not None)
     submitter = ProtocolBundleSubmitter(
         provider=primary,
@@ -232,6 +237,10 @@ def build_worker(app, settings, executor):
         interval_seconds=settings.stripe_delivery_interval_seconds,
         lease_seconds=settings.stripe_delivery_lease_seconds,
     )
+    if primary is not None and settings.network == 'mainnet':
+        # Independent canonical replay can exceed a minute. Keep one exclusive lease until it finishes.
+        config=StripeDeliveryWorkerConfig(enabled=True,interval_seconds=config.interval_seconds,
+            advance_timeout_seconds=180,lease_seconds=max(210,config.lease_seconds))
     if native.release_id == EASTMORELAND_BANK_RELEASE and settings.vault_bank_approved_scope_sha256 == EASTMORELAND_BANK_RELEASE:
         # Both registered validators independently reconstruct both reserved deeds.
         # Keep their checks and the exact receipt submission inside one exclusive lease.
@@ -250,7 +259,7 @@ def build_worker(app, settings, executor):
                                 order_store=VaultCardStore(settings.payment_purchase_db_path),
                                 release=field.RELEASE, purchase=field.PURCHASE, batch=field.BATCH,
                                 max_fee=cap, allow_until=field.NATIVE_END, clock=time.time)
-    worker = StripeDeliveryWorker(
+    worker = worker_class(
         settings=settings,
         faucet=till,
         provider=primary,

@@ -296,7 +296,8 @@ async def lifespan(app: FastAPI):
         if settings.network != 'testnet11':
             raise RuntimeError('automatic checkout lifecycle requires isolated testnet11')
     validate_server_hardening_at_startup(settings)
-    preflight_challenge_storage(settings)
+    if not settings.mainnet_card_reconciliation_only:
+        preflight_challenge_storage(settings)
     if settings.mainnet_founder_enrollment_only:
         if not _server_settings.mainnet_founder_enrollment_only:
             raise RuntimeError("Founder profile changed after the HTTP service was constructed.")
@@ -310,14 +311,15 @@ async def lifespan(app: FastAPI):
         app.state.settings = settings
         yield
         return
-    genesis_store = None if settings.mainnet_confirmed_admin_only else _load_genesis_store_for_runtime(settings)
+    genesis_store = None if (settings.mainnet_confirmed_admin_only or settings.mainnet_card_reconciliation_only) else _load_genesis_store_for_runtime(settings)
 
     # POP-CANON-016: fail fast at boot if the admin desk is enabled but
     # SOLSLOT_ADMIN_JWT_SECRET is unset.  This complements the runtime
     # guard inside ``get_jwt_secret``; with both, an operator gets the
     # clear error during deployment rather than at the first admin
     # request hours later.
-    validate_admin_config_at_startup(settings)
+    if not settings.mainnet_card_reconciliation_only:
+        validate_admin_config_at_startup(settings)
 
     app.state.settings = settings
     app.state.coinset = create_chia_provider(
@@ -339,6 +341,16 @@ async def lifespan(app: FastAPI):
     await app.state.coinset.start()
     from .generation_admission import handoff_selected, initialize_handoff
     app.state.generation_admission = None
+    if settings.mainnet_card_reconciliation_only:
+        from .mainnet_card_reconciliation import activate
+        try:
+            if not _server_settings.mainnet_card_reconciliation_only:
+                raise RuntimeError("The card reconciliation profile changed after application setup")
+            async with activate(app, settings, app.state.coinset):
+                yield
+        finally:
+            await app.state.coinset.close()
+        return
     if settings.mainnet_confirmed_admin_only:
         from .mainnet_confirmed_admin import activate
         try:
@@ -787,13 +799,15 @@ async def lifespan(app: FastAPI):
             raise RuntimeError('Sols batch orders require the verified generation anchor and retained journals')
         from solslot_puzzles.generation_pool import GenerationPool
         from .generation_sols_batches import GenerationSolsOrderBook
+        from .generation_sols_batch_assets import configured_batch_cats
         from .generation_sols_batch_observer import GenerationSolsBatchObserver
         pool=next((s for s in app.state.generation_index.anchor.economic_components if isinstance(s,GenerationPool)),None)
         if pool is None:raise RuntimeError('Sols ordering cannot substitute an unbound pool')
         # XCH opens first. A CAT requires a separately reviewed immutable asset
         # binding; a label such as USDC never authorizes a different chain token.
         app.state.generation_sols_orders=GenerationSolsOrderBook(settings.generation_sols_orders_db_path,
-            settings.deployment_generation_id,pool.permanent.permanent_rules.sols_tail_hash)
+            settings.deployment_generation_id,pool.permanent.permanent_rules.sols_tail_hash,
+            approved_assets=frozenset(configured_batch_cats(settings,pool)))
         generation_sols_task=asyncio.create_task(GenerationSolsBatchObserver(app.state.generation_sols_orders,
             app.state.generation_index,app.state.generation_operations,app.state.coinset,settings).run(),name='generation-sols-receipts')
     generation_index_task = (
@@ -940,6 +954,9 @@ async def faucet_selection_restricted_handler(
 # production accept exact HTTPS origins from SOLSLOT_CORS_ORIGINS.
 from .generation_admission import GenerationAdmissionMiddleware
 app.add_middleware(GenerationAdmissionMiddleware)
+if _server_settings.mainnet_card_reconciliation_only:
+    from .mainnet_card_reconciliation import PaidCardRoutes
+    app.add_middleware(PaidCardRoutes)
 if _server_settings.mainnet_confirmed_admin_only:
     from .mainnet_confirmed_admin import ConfirmedRoutes
     app.add_middleware(ConfirmedRoutes)

@@ -36,7 +36,8 @@ def current_customer_launch_bindings(settings, index, *, now: int) -> CustomerLa
     anchor, evidence = index.anchor, index.evidence
     status = index.store.status(now, verified_in_process=True)
     checked = status.get('lastCheckedAt')
-    if (status.get('generationId') != preparation.generation_id or status.get('status') != 'READY'
+    if (settings.network != preparation.network or status.get('generationId') != preparation.generation_id
+            or status.get('status') != 'READY'
             or type(checked) is not int or not 0 <= now - checked <= 30
             or anchor.network != preparation.network or index.store.network != preparation.network
             or anchor.issuance.generation != generation

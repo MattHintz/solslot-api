@@ -1827,7 +1827,7 @@ def verify_stripe_settlement_claim(
     raw_pubkeys = validator_set.get("pubkeys")
     fee_destination=str(puzzle_hashes.get("protocolTreasuryPuzzleHash","")).lower()
     proceeds=(current.evidence.order.primary_proceeds_puzzle_hash if current is not None else fee_destination)
-    if (validator_set.get("threshold") != 2 or raw_pubkeys != settings.roster_pubkeys
+    if (validator_set.get("threshold") != 2 or raw_pubkeys != list(settings.roster_pubkeys)
         or claim.protocol_puzzle_hash!=proceeds or purchase.protocol_treasury_puzzle_hash!=bytes32.from_hexstr(fee_destination)):
         raise ValidatorEvidenceError(
             "Stripe delivery differs from the signed treasury or validator roster"
@@ -2027,10 +2027,16 @@ async def sign_current_stripe_settlement(settings, ledger, claim, claim_hash, *,
         raise ValidatorEvidenceError("Stripe claim hash does not match canonical evidence")
     proof.require_claim(claim)
     evidence = _checked_stripe_evidence(settings, claim)
-    records = await run_in_threadpool(
-        _read_stripe_records, settings, evidence.payment_intent_id, evidence.event_id,
-        current_card=True, include_session=_order_needs_checkout_session(proof.evidence.order),
-    )
+    if settings.network == "mainnet":
+        from .mainnet_card_validator_reader import MainnetCardReaderProfile, read_validator_records
+        profile = MainnetCardReaderProfile(settings.stripe_account_id,settings.deployment_generation_id,
+            settings.generation_chain_anchor_hash,Path(settings.stripe_restricted_key_file))
+        records = await read_validator_records(profile,proof.evidence.order,evidence,now=int(time.time()))
+    else:
+        records = await run_in_threadpool(
+            _read_stripe_records, settings, evidence.payment_intent_id, evidence.event_id,
+            current_card=True, include_session=_order_needs_checkout_session(proof.evidence.order),
+        )
     # A provider read may span several blocks. Recheck the vault, its two
     # reservations and the receipt before using this validator's signing key.
     from .vault_card_native import VaultCardNative

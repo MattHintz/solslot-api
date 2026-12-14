@@ -56,9 +56,22 @@ class OwnerChallenge:
 class CredentialLedger:
     """SQLite-backed V2 credential state machine and replay ledger."""
 
-    def __init__(self, path: str | Path, timeout: float = 10.0, *, generation_id: str | None = None, network: str = "testnet11", allow_mainnet: bool = False) -> None:
+    def __init__(self, path: str | Path, timeout: float = 10.0, *,
+                 generation_id: str | None = None, network: str = "testnet11",
+                 allow_mainnet: bool = False, mainnet_buyer_sessions: bool = False) -> None:
         self.path = str(path) if path == ":memory:" else str(Path(path))
         self.network = network
+        # Validate the card service scope before creating a database or
+        # directory. The storage layer checks the current admission on open.
+        from .generation_storage import _payment_role
+        scope = _payment_role.get()
+        if mainnet_buyer_sessions:
+            if (allow_mainnet or network != "mainnet" or not generation_id
+                    or not scope or scope[0].get(self.path) != "buyer-session"
+                    or scope[1].settings.deployment_generation_id != generation_id):
+                raise ValueError("A dedicated mainnet buyer-session journal is required")
+        elif scope is not None:
+            raise ValueError("Customer credentials cannot use a payment journal")
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = connect_generation_sqlite(
@@ -72,7 +85,8 @@ class CredentialLedger:
         self._lock = threading.RLock()
         try:
             from .generation_storage import bind_generation
-            bind_generation(self._conn, generation_id, network, allow_mainnet=allow_mainnet)
+            bind_generation(self._conn, generation_id, network, allow_mainnet=allow_mainnet,
+                            payment_role="buyer-session" if mainnet_buyer_sessions else None)
             self._configure()
             self._migrate()
             self._prepare_owner_challenge_retention()

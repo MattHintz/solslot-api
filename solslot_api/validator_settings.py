@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import re
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal, Any
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from .generation_sols_batch_assets import BatchCatPolicy
 
 
 MAX_IDENTITY_PROOF_AGE_SECONDS = 7 * 24 * 60 * 60
@@ -51,6 +53,8 @@ class ValidatorSettings(BaseSettings):
     vault_card_release_sha256: str = Field(default='', pattern=r'^(|0x[0-9a-f]{64})$')
     vault_bank_approved_scope_sha256: str = Field(default='', pattern=r'^(|0x[0-9a-f]{64})$')
     generation_sols_batch_enabled:bool=False
+    generation_sols_batch_cat_policy: BatchCatPolicy | None = None
+    payment_oracle_allowed_cat_asset_ids: list[str] = Field(default_factory=list)
     generation_customer_identity_enabled:bool=False
     generation_customer_identity_recovery_enabled:bool=False
     generation_customer_purchase_atomic_enabled: bool = False
@@ -146,6 +150,20 @@ class ValidatorSettings(BaseSettings):
     @model_validator(mode="after")
     def _permit_deployment(self) -> "ValidatorSettings":
         if self.network == 'mainnet':
+            if self.generation_sols_batch_enabled:
+                evidence = (self.deployment_generation_id, self.generation_primary_url,
+                            self.generation_chain_anchor_path, self.generation_chain_anchor_hash,
+                            self.generation_preparation_path, self.generation_preparation_hash,
+                            self.generation_sols_batch_cat_policy)
+                if (self.generation_primary_readonly_gateway
+                        or not all(evidence) or self.enrollment_activation is not None
+                        or self.generation_sols_batch_cat_policy.network != self.network
+                        or self.generation_sols_batch_cat_policy.generation_id != self.deployment_generation_id
+                        or not Path(self.ledger_db_path).is_absolute()
+                        or any(getattr(self, k) for k in type(self).model_fields
+                               if k.endswith('_enabled') and k != 'generation_sols_batch_enabled')):
+                    raise ValueError('Mainnet batch signing requires independent mainnet generation evidence and ledger')
+                return self
             if (not self.generation_customer_identity_enabled or self.enrollment_activation is not None
                     or self.generation_primary_readonly_gateway or self.coinset_base_url == 'https://testnet11.api.coinset.org'
                     or not all((self.generation_primary_ca_cert_path, self.generation_primary_client_cert_path,

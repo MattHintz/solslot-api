@@ -33,12 +33,14 @@ class CustomerLaunchBindings:
     vault_module: bytes32
     network: str = "testnet11"
 
-    def validate(self):
+    def validate(self, network: str | None = None):
         fields = (self.generation, self.preparation_manifest, self.pool_launcher,
                   self.bridge_policy, self.vault_module)
         if any(not isinstance(v, bytes32) or v == bytes32.zeros for v in fields):
             raise ValueError('fresh customer launch requires exact nonzero generation bindings')
-        if self.vault_module != vault_module(self.network).get_tree_hash():
+        if (self.network not in ("testnet11", "mainnet")
+                or (network is not None and network != self.network)
+                or self.vault_module != vault_module(self.network).get_tree_hash()):
             raise ValueError('customer launch requires the reviewed generation custody module')
         return self
 

@@ -33,7 +33,11 @@ def primary_admission_state(response):
     return height, used, capacity, peak_time
 
 
-def admission_conditions(bundle, height, network, *, reviewed_network='testnet11'):
+def admission_conditions(bundle, height, network, *, reviewed_network=None, mainnet_sols_batch=False):
+    if type(mainnet_sols_batch) is not bool or (mainnet_sols_batch and network != 'mainnet'):
+        raise ProtocolSubmissionError('Native admission requires the selected Chia settlement profile')
+    if reviewed_network is None:
+        reviewed_network = 'mainnet' if mainnet_sols_batch else 'testnet11'
     if network != reviewed_network or network not in ('testnet11', 'mainnet'):
         raise ProtocolSubmissionError('Native admission requires the network named by its funding policy')
     constants = DEFAULT_CONSTANTS.replace(AGG_SIG_ME_ADDITIONAL_DATA=AGG_SIG_ME_DATA[network])

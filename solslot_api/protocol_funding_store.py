@@ -37,7 +37,18 @@ def valid_expired_input_evidence(bundle, proof):
 
 
 class ProtocolFundingStore:
-    def __init__(self, path: str, *, generation_id=None, network='testnet11'):
+    def __init__(self, path: str, *, generation_id=None, network=None, mainnet_sols_generation=None):
+        if mainnet_sols_generation is not None:
+            if generation_id is not None or network is not None:
+                raise ValueError('SOLS funding requires its own generation binding')
+            generation_id, network = mainnet_sols_generation, 'mainnet'
+        if network is None:
+            network = 'testnet11'
+        if network not in ('testnet11', 'mainnet'):
+            raise ValueError('unsupported funding network')
+        self.mainnet_sols_generation = mainnet_sols_generation
+        self.generation_id = generation_id
+        self.network = network
         if network == 'mainnet' and generation_id is None:
             raise ValueError('a Mainnet funding store requires its generation')
         self.path = str(path)
@@ -50,7 +61,9 @@ class ProtocolFundingStore:
             os.close(fd)
         self.lock = threading.RLock()
         self.db = connect_generation_sqlite(self.path, isolation_level=None, check_same_thread=False,
-            generation_id=generation_id, generation_network=network, allow_mainnet=network == 'mainnet')
+            generation_id=generation_id, generation_network=network,
+            allow_mainnet=network == 'mainnet' and mainnet_sols_generation is None,
+            sols_batch_role='funding' if mainnet_sols_generation is not None else None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("PRAGMA journal_mode=WAL")
