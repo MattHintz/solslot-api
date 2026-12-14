@@ -162,29 +162,32 @@ def load_generation_read_anchor(settings, *, include_mainnet=False) -> Generatio
 
 
 class GenerationIndexStore:
-    def __init__(self,path,generation_id,anchor_hash):
+    def __init__(self,path,generation_id,anchor_hash, *, network='testnet11'):
         from .generation_context import generation_bytes
         generation_bytes(generation_id);generation_bytes(anchor_hash)
         self.generation_id,self.anchor_hash=generation_id,anchor_hash
-        self.path=self.initialize_storage(path,generation_id)
+        self.network = network
+        self.path=self.initialize_storage(path,generation_id,network=network)
 
     @staticmethod
-    def initialize_storage(path,generation_id):
+    def initialize_storage(path,generation_id, *, network="testnet11"):
         from .generation_context import generation_bytes
         generation_bytes(generation_id)
         path=generation_path(path,generation_id)
         Path(path).parent.mkdir(parents=True,exist_ok=True,mode=0o700)
-        with closing(connect_generation_sqlite(path,timeout=5,generation_id=generation_id)) as con,con:
+        with closing(connect_generation_sqlite(path,timeout=5,generation_id=generation_id, generation_network=network,
+            sols_batch_role="index" if network == "mainnet" else None)) as con,con:
             con.execute('CREATE TABLE IF NOT EXISTS generation_index_cache ('
                 'anchor_hash TEXT PRIMARY KEY,payload TEXT,checked_at INTEGER,last_attempt_at INTEGER NOT NULL,'
                 'error_code TEXT)')
         return path
 
     def _connect(self):
-        return connect_generation_sqlite(self.path,timeout=5,generation_id=self.generation_id)
+        return connect_generation_sqlite(self.path,timeout=5,generation_id=self.generation_id, generation_network=self.network,
+            sols_batch_role="index" if self.network == "mainnet" else None)
 
     def save(self,payload,now):
-        if payload.get('generationId')!=self.generation_id or payload.get('network')!='testnet11' or payload.get('checkedAt')!=now:
+        if payload.get('generationId')!=self.generation_id or payload.get('network')!=self.network or payload.get('checkedAt')!=now:
             raise ValueError('index payload has different deployment bindings')
         raw=json.dumps(payload,sort_keys=True,separators=(',',':'))
         if len(raw)>131072:raise ValueError('public index projection exceeds its bound')
@@ -213,7 +216,7 @@ class GenerationIndexStore:
         elif not verified_in_process:state='RECONCILING'
         elif not row or row[1] is None or not 0<=now-row[1]<=90:state='STALE'
         else:state='READY'
-        return {'generationId':self.generation_id,'network':'testnet11','status':state,
+        return {'generationId':self.generation_id,'network':self.network,'status':state,
             'lastCheckedAt':row[1] if row else None,'lastAttemptAt':row[2] if row else None,
             'errorCode':row[3] if row else None,'snapshot':payload,
             'pollAfterSeconds':5 if state!='READY' or (payload and payload['active']) else 30}

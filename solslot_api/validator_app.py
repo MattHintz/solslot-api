@@ -218,8 +218,16 @@ def create_validator_app(
             load_stripe_restricted_key(signer_settings)
         if getattr(signer_settings,"vault_card_settlement_enabled",False):
             load_stripe_restricted_key(signer_settings,current_card=True)
+        batch_mainnet = signer_settings.network == 'mainnet' and signer_settings.generation_sols_batch_enabled
+        batch_connector = None
+        if batch_mainnet:
+            from functools import partial
+            from .generation_storage import connect_generation_sqlite
+            batch_connector = partial(connect_generation_sqlite,
+                generation_id=signer_settings.deployment_generation_id, generation_network='mainnet',
+                sols_batch_role='validator')
         active_ledger = configured_ledger or ValidatorLedger(
-            signer_settings.ledger_db_path
+            signer_settings.ledger_db_path, _connector=batch_connector
         )
         if not active_ledger.healthcheck():
             raise RuntimeError("validator signature ledger failed SQLite quick_check")
@@ -232,7 +240,8 @@ def create_validator_app(
         identity_provider = None
         application.state.identity_deployment = None
         application.state.identity_provider = None
-        if Path(signer_settings.public_artifact_path).is_file() and not signer_settings.generation_customer_identity_enabled:
+        if (signer_settings.network != 'mainnet' and Path(signer_settings.public_artifact_path).is_file()
+                and not signer_settings.generation_customer_identity_enabled):
             artifact, _release = load_validator_artifact(signer_settings)
             identity_provider = create_chia_provider(
                 ChiaProviderConfig(
@@ -258,19 +267,24 @@ def create_validator_app(
                 or getattr(signer_settings,'vault_card_reservations_enabled',False) or getattr(signer_settings,'vault_card_settlement_enabled',False)):
             from .generation_sols_batch_validators import generation_settings
             from .generation_index import load_generation_read_anchor
-            load_generation_read_anchor(generation_settings(signer_settings))
+            load_generation_read_anchor(generation_settings(signer_settings), include_mainnet=batch_mainnet)
             if not signer_settings.generation_primary_url:
                 raise RuntimeError('generation delivery requires an independent primary node')
             if signer_settings.generation_primary_readonly_gateway:
                 from .generation_primary_reader import private_primary_reader
                 generation_provider = private_primary_reader(signer_settings)
             else:
-                generation_provider=create_chia_provider(ChiaProviderConfig(network='testnet11',
+                generation_provider=create_chia_provider(ChiaProviderConfig(network='mainnet' if batch_mainnet else 'testnet11',
                 primary_url=signer_settings.generation_primary_url,fallback_url=signer_settings.coinset_base_url,primary_required=True,
                 primary_ca_cert_path=signer_settings.generation_primary_ca_cert_path,
                 primary_client_cert_path=signer_settings.generation_primary_client_cert_path,
                 primary_client_key_path=signer_settings.generation_primary_client_key_path))
             await generation_provider.start();application.state.generation_provider=generation_provider
+            if batch_mainnet and (await generation_provider.get_network_info_primary()).get('network_name') != 'mainnet':
+                await generation_provider.close()
+                if configured_ledger is None:
+                    active_ledger.close()
+                raise RuntimeError('Mainnet batch validator requires a mainnet primary node')
         if signer_settings.generation_customer_identity_enabled:
             from .generation_customer_identity_validators import selected_current_identity_profile
             selected_current_identity_profile(signer_settings)
@@ -321,6 +335,11 @@ def create_validator_app(
     @application.middleware('http')
     async def current_signer_scope(request, call_next):
         from fastapi.responses import JSONResponse
+        if getattr(current_settings(), 'network', None) == 'mainnet':
+            permitted = {('GET', '/health'), ('POST', '/v1/generation/primary-sols/sign')}
+            if (request.method, request.url.path) not in permitted:
+                return JSONResponse({'detail': 'CURRENT_SIGNER_ACTION_DISABLED'}, status_code=404)
+            return await call_next(request)
         if getattr(current_settings(), 'generation_customer_identity_enabled', False):
             permitted = {('GET', '/health'), ('POST', '/v1/generation/identity/sign')}
             if getattr(current_settings(),'vault_card_settlement_enabled',False) and getattr(application.state,'checkout_test_window',None) is None:
@@ -602,7 +621,8 @@ def create_validator_app(
                 raise HTTPException(status_code=503, detail="permit health release does not match the reviewed activation")
         artifact_hash: str | None = None
         artifact_ready = False
-        if Path(signer_settings.public_artifact_path).is_file() and not signer_settings.generation_customer_identity_enabled:
+        if (signer_settings.network != 'mainnet' and Path(signer_settings.public_artifact_path).is_file()
+                and not signer_settings.generation_customer_identity_enabled):
             try:
                 artifact, _ = load_validator_artifact(signer_settings)
                 artifact_hash = str(artifact["artifactHash"])
