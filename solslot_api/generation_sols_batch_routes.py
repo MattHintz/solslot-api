@@ -276,9 +276,16 @@ async def prepare_batch(body:PrepareBatch,request:Request,settings:Annotated[Set
             claim=body.claim.with_buyers(buyers)
             prepared,evidence=await resolve_batch(claim,settings=settings,anchor=index.anchor,provider=request.app.state.coinset)
             if settings.network == 'mainnet':
-                from .sunnymeade_close import reserve_source, assigned_result
-                require_available(request.app.state, settings, book, book.catalog(), int(time.time()))
-                reserve_source(request.app.state, prepared)
+                from .sunnymeade_close import assigned_result
+                from .sunnymeade_host import reserve_for_review
+                catalog = book.catalog()
+                until = require_available(request.app.state, settings, book, catalog, int(time.time()))
+                await reserve_for_review(request.app.state, prepared, deadline=min(until, claim.expires_at))
+                # Waiting on another writer must not extend a price or admit a
+                # changed catalog to the validator round.
+                if book.catalog() != catalog or int(time.time()) >= claim.expires_at:
+                    raise ValueError('BATCH_PRICE_REVIEW_EXPIRED')
+                require_available(request.app.state, settings, book, catalog, int(time.time()))
                 assigned_result(request.app.state, prepared)
             prepared=await collect_primary_batch(settings,claim,prepared)
             from .generation_chain_evidence import current_evidence_unchanged

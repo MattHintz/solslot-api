@@ -52,7 +52,7 @@ def read_db(path):
 class SourceAuthority:
     placement: object
 
-    def reserve(self, result):
+    def reservation(self, result):
         if self.placement.scope != SCOPE or '0x'+result.generation.hex() != GENERATION:
             raise ValueError(DENY)
         spend, = result.primary_spends
@@ -62,7 +62,11 @@ class SourceAuthority:
         coin = spend.coin.name().hex()
         launcher = receipt.record.deed_launcher_id.hex()
         purchase = source_id('0x'+result.batch.commitment.hex(), '0x'+coin)
-        self.placement.reserve('CHIA', purchase, [(launcher, coin)])
+        return purchase, (launcher, coin)
+
+    def reserve(self, result):
+        purchase, pair = self.reservation(result)
+        self.placement.reserve('CHIA', purchase, [pair])
         return purchase
 
     def verify(self, commitment, source):

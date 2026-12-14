@@ -1,4 +1,5 @@
 """Bind the SOLS coordinator and validator to the same existing custody records."""
+import asyncio
 from contextlib import closing
 from dataclasses import dataclass
 import json
@@ -7,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import stat
 import time
+from threading import Event
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from solslot_api.sunnymeade_close import SourceAuthority, GENERATION, COLL, SCOPE, checked, intake_open, digest
@@ -124,17 +126,47 @@ class ExistingPlacement:
             db.execute('INSERT INTO slots(launcher,coin,scope,rail,purchase,receipt) VALUES(?,?,?,?,?,?)', slot)
         return shape
 
-    def reserve(self, rail, purchase, pairs):
+    def reserve(self, rail, purchase, pairs, *, guard=None):
         need(rail == 'CHIA' and self.scope == SCOPE)
         uri = self.path.as_uri() + '?mode=rw'
-        with closing(sqlite3.connect(uri, uri=True, timeout=0.2)) as db, db:
+        # Only this writer waits. Status reads retain their short timeout.
+        # There is no transaction replay after a lock timeout.
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db, db:
             db.execute('BEGIN IMMEDIATE')
+            if guard is not None:
+                guard()
             self._gate()
             need(db.execute('SELECT phase,proof FROM intake WHERE scope=?',
                             (SCOPE,)).fetchall() == [('OPEN', None)])
             result = self.claim(db, rail, purchase, pairs)
             self.verify_snapshot(db)
+            if guard is not None:
+                guard()
             return result
+
+
+async def reserve_for_review(state, prepared, *, deadline):
+    """Keep Chia objects on the event loop. Pass only the immutable claim to SQLite."""
+    try:
+        authority = state.sunnymeade_sources
+        need(type(authority) is SourceAuthority and type(authority.placement) is ExistingPlacement)
+        purchase, pair = authority.reservation(prepared)
+        cancelled = Event()
+
+        def check_active():
+            need(not cancelled.is_set() and type(deadline) is int and int(time.time()) < deadline)
+
+        check_active()
+        try:
+            await asyncio.to_thread(authority.placement.reserve, 'CHIA', purchase, [pair], guard=check_active)
+        finally:
+            # If cancellation overlaps a completed commit, the exact same
+            # purchase reuses the existing slot. No worker signs or sends.
+            cancelled.set()
+        need(state.sunnymeade_sources is authority and int(time.time()) < deadline)
+        return purchase
+    except Exception as exc:
+        raise ValueError('SOLS_COLLECTION_UNAVAILABLE') from exc
 
 
 def open_host(*, writers, journal, evidence, verifier_hex, binding, roster_sha256):
