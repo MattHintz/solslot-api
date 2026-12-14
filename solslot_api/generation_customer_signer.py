@@ -71,6 +71,31 @@ class CustomerFeeFaucet:
     def add_coin_reservation_source(self, source):
         self._faucet.add_coin_reservation_source(source)
 
+    def fee_candidates(self, records, *, minimum, maximum, purpose):
+        """Snapshot for one mempool scan only. Never authorize from this list."""
+        from chia_rs import Coin
+        from .protocol_submission import ProtocolSubmissionError
+
+        try:
+            self._policy.validate(self._policy.generation_id, int(self._clock()))
+            self._faucet.require_spend_purpose(purpose)
+            heads = self.public_funding.heads('fee')
+            held = self._faucet.reserved_coin_ids()
+        except (RuntimeError, TypeError, ValueError) as exc:
+            raise ProtocolSubmissionError('registration fee evidence unavailable') from exc
+        for row in records:
+            try:
+                coin = Coin.from_json_dict(row.get('coin') or row)
+            except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+                continue
+            if (row.get('spent_block_index') in (0, None)
+                    and row.get('spent', False) is False
+                    and coin.puzzle_hash == self.address_puzzle_hash
+                    and minimum <= coin.amount <= maximum
+                    and heads.get('0x' + coin.name().hex()) == int(coin.amount)
+                    and coin.name() not in held):
+                yield row, coin
+
     def select_coin(self, records, **kwargs):
         self._policy.validate(self._policy.generation_id, int(self._clock()))
         from chia_rs import Coin
