@@ -232,6 +232,7 @@ def create_validator_app(
     *,
     settings: ValidatorSettings | None = None,
     ledger: ValidatorLedger | None = None,
+    sunnymeade_bootstrap=None,
 ) -> FastAPI:
     configured = settings
     configured_ledger = ledger
@@ -300,7 +301,8 @@ def create_validator_app(
                 primary_client_cert_path=signer_settings.generation_primary_client_cert_path,
                 primary_client_key_path=signer_settings.generation_primary_client_key_path))
             await generation_provider.start();application.state.generation_provider=generation_provider
-            if batch_mainnet and (await generation_provider.get_network_info_primary()).get('network_name') != 'mainnet':
+            from .generation_coin_evidence import primary_network_matches
+            if batch_mainnet and not primary_network_matches(await generation_provider.get_network_info_primary(), 'mainnet'):
                 await generation_provider.close()
                 if configured_ledger is None:
                     active_ledger.close()
@@ -335,7 +337,14 @@ def create_validator_app(
                     application.state.current_issuer = TestnetIssuerJournal.in_validator_journal(
                         active_ledger, policy, cutover_hash=signer_settings.generation_customer_purchase_cutover_hash)
         try:
-            yield
+            if batch_mainnet:
+                from .sunnymeade_lifecycle import admitted
+                with admitted(active_ledger, signer_settings, sunnymeade_bootstrap, role='validator'):
+                    yield
+            elif sunnymeade_bootstrap is not None:
+                raise ValueError('SOLS_HOST_UNAVAILABLE')
+            else:
+                yield
         finally:
             if generation_provider is not None:await generation_provider.close()
             if identity_provider is not None:

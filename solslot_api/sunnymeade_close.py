@@ -52,7 +52,7 @@ def read_db(path):
 class SourceAuthority:
     placement: object
 
-    def reserve(self, result):
+    def reservation(self, result):
         if self.placement.scope != SCOPE or '0x'+result.generation.hex() != GENERATION:
             raise ValueError(DENY)
         spend, = result.primary_spends
@@ -62,7 +62,11 @@ class SourceAuthority:
         coin = spend.coin.name().hex()
         launcher = receipt.record.deed_launcher_id.hex()
         purchase = source_id('0x'+result.batch.commitment.hex(), '0x'+coin)
-        self.placement.reserve('CHIA', purchase, [(launcher, coin)])
+        return purchase, (launcher, coin)
+
+    def reserve(self, result):
+        purchase, pair = self.reservation(result)
+        self.placement.reserve('CHIA', purchase, [pair])
         return purchase
 
     def verify(self, commitment, source):
@@ -83,6 +87,8 @@ class SourceAuthority:
             if db.execute('SELECT scope,shape,receipt FROM baskets WHERE purchase=?',(purchase,)).fetchone() != (
                     SCOPE, digest(['CHIA',purchase,[pair]]), None):
                 raise ValueError(DENY)
+            if hasattr(self.placement, 'verify_snapshot'):
+                self.placement.verify_snapshot(db)
         return True
 
 
@@ -118,7 +124,10 @@ def intake_open(placement,inventory=None):
         from .hosted_admission import validate_intake
         from .sunnymeade_roster import require_roster
         db.execute('BEGIN')
-        validate_intake(db,SCOPE)
+        if hasattr(placement, 'verify_snapshot'):
+            placement.verify_snapshot(db)
+        else:
+            validate_intake(db,SCOPE)
         if inventory is not None:
             pairs=[(checked(row['deedLauncherId']),checked(row['inventoryId'])) for row in inventory]
             if not pairs or len(set(pairs))!=len(pairs):raise ValueError(DENY)

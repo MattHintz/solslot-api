@@ -62,7 +62,10 @@ async def active_batch_service(app, settings, provider, anchor):
         observer = GenerationSolsBatchObserver(book, index, journal, provider, settings)
         app.state.generation_sols_observer = observer
         jobs.append(asyncio.create_task(observer.run(), name='mainnet-sols-order-book'))
-        yield
+        from .sunnymeade_lifecycle import admitted
+        with admitted(app.state, settings, getattr(app.state, 'sunnymeade_bootstrap', None),
+                      role='coordinator'):
+            yield
     finally:
         app.state.generation_sols_observer = None
         for job in jobs:
