@@ -47,7 +47,7 @@ def allowed(method,path):
         return path in {'/admin/auth/challenge','/admin/auth/login','/admin/auth/refresh','/admin/generation/consents/prepare',
             '/admin/generation/consents/collection-valuation/prepare'} or bool(
             re.fullmatch(r'/admin/generation/consents/0x[0-9a-f]{64}/sign',path))
-    return method=='GET' and (path in {'/admin/auth/session','/admin/generation/consents'} or bool(
+    return method=='GET' and (path in {'/admin/generation/sunnymeade/readiness','/admin/auth/session','/admin/generation/consents'} or bool(
         re.fullmatch(r'/admin/generation/consents/0x[0-9a-f]{64}(?:/opening-status)?',path)))
 
 
