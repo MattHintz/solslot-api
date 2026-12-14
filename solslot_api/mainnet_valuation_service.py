@@ -66,4 +66,6 @@ def create_app() -> FastAPI:
     from .mainnet_valuation_holder_routes import router as holder_reviews
     app.include_router(holder_reviews)
     app.include_router(opening_status)
+    from .sunnymeade_readiness import router as sunnymeade_readiness
+    app.include_router(sunnymeade_readiness)
     return app
