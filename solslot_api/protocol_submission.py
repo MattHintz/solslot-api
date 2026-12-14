@@ -607,18 +607,35 @@ class ProtocolBundleSubmitter:
 
         reserved_coin_ids = self._reserved_fee_coin_ids()
         available: list[dict[str, Any]] = []
-        for record in records:
-            try:
-                coin = self.faucet.select_coin(
-                    [record],
-                    min_amount=fee,
-                    max_amount=self.policy.maximum_funding_coin_mojos,
+        # Public creation may have 32 pending reviews and 32 fee inputs.
+        # Avoid verifying every pending signature for each unrelated coin.
+        # The final choice below and the signer always re-read live holds.
+        from .generation_customer_signer import CustomerFeeFaucet
+
+        public_creation = (type(self.faucet) is CustomerFeeFaucet
+                           and self.faucet.public_funding is not None)
+
+        def candidates():
+            if public_creation:
+                yield from self.faucet.fee_candidates(
+                    records, minimum=fee, maximum=self.policy.maximum_funding_coin_mojos,
                     purpose=selection_purpose,
                 )
-            except RuntimeError as exc:
-                raise ProtocolSubmissionError(str(exc)) from exc
-            except (KeyError, TypeError, ValueError):
-                continue
+                return
+            for record in records:
+                try:
+                    coin = self.faucet.select_coin(
+                        [record], min_amount=fee,
+                        max_amount=self.policy.maximum_funding_coin_mojos,
+                        purpose=selection_purpose,
+                    )
+                except RuntimeError as exc:
+                    raise ProtocolSubmissionError(str(exc)) from exc
+                except (KeyError, TypeError, ValueError):
+                    continue
+                yield record, coin
+
+        for record, coin in candidates():
             if coin is None:
                 continue
             if bytes(coin.name()) in excluded_coin_ids:
@@ -643,6 +660,10 @@ class ProtocolBundleSubmitter:
             )
         except RuntimeError as exc:
             raise ProtocolSubmissionError(str(exc)) from exc
+        if selected is not None and public_creation:
+            # Extra submitter holds can also change while the RPCs are in flight.
+            if bytes(selected.name()) in self._reserved_fee_coin_ids():
+                selected = None
         if selected is None:
             raise ProtocolSubmissionError(
                 "protocol fee till has no eligible confirmed, unreserved coin", code="NO_ELIGIBLE_FEE_COIN"
