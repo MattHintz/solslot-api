@@ -23,7 +23,8 @@ def setup(tmp_path,fee=0,register=True,asset=asset):
     q,rows=split(state,budgets)
     review=dict(generationId=GENERATION,kind='PRIMARY_SOLS_BATCH',orderIds=[b.order for b in budgets],
                 paymentDecimals=3,solsPaymentAsset=asset,solsDeliveryAsset=hx(SOLS),buyers=[],
-                deedReference=dict(wholeDeedSolsAtomic=str(q.seller_sols_mojos),referenceUsdMinor='87000'),
+                deedReference=dict(wholeDeedSolsAtomic=str(q.seller_sols_mojos),referenceUsdMinor='87000',rateBasis='INITIAL'),
+                feeAllocations=['750000','5250','2250'],
                 primaryCoinId=h('source'),primaryCoinIds=[h('source')],backingCoinId=h('back'),
                 backingCoinIds=[h('back')],priceRoundHash=h('round'),paymentAmount='757500')
     op=dict(operationId=h('operation'),transactionId=h('confirmed'),confirmedHeight=40,
@@ -387,3 +388,96 @@ def test_dedicated_journal_does_not_adopt_unrelated_state(tmp_path):
         StripeOrders(foreign, f.profile)
     with closing(sqlite3.connect(foreign)) as db:
         assert db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == [('unrelated',)]
+
+
+@pytest.mark.parametrize('i', [0, 1])
+def test_renew_expired_unbound_coverage_after_upgrade(tmp_path, i):
+    f = setup(tmp_path, fee=250)
+    oid, initial, bind, receipt = facts(f, i)
+    assert f.orders.observe(oid, **event(f, i))
+    assert f.orders.settle(oid, **initial)
+    with f.orders._db() as db:
+        # Reconstruct the previous schema with an existing proof, event and order.
+        db.execute('DROP TABLE stripe_test_prior_coverage')
+        original = tuple(db.execute('SELECT settlement,deadline,coverage,balance FROM orders WHERE oid=?', (oid,)).fetchone())
+    j = StripeOrders(f.db, f.profile)
+    assert not j.observe(oid, **event(f, i))
+    with pytest.raises(ValueError, match='stale coverage'):
+        j.bind_action(oid, **dict(bind, now=1050))
+    next_proof = dict(initial, now=1051, proof=dict(initial['proof'], checkedAt=1050, validUntil=1100))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert sum(pool.map(lambda _: j.settle(oid, **next_proof), range(8))) == 1
+    j = StripeOrders(f.db, f.profile)
+    assert not j.settle(oid, **initial)
+    assert not j.settle(oid, **next_proof)
+    with j._db() as db:
+        prior = db.execute('SELECT settlement,deadline,coverage,balance FROM stripe_test_prior_coverage WHERE oid=?', (oid,))
+        assert list(map(tuple, prior)) == [original]
+    assert j.bind_action(oid, **dict(bind, now=1052))
+    assert j.confirm(oid, dict(receipt, chainTime=1055))
+    assert j.status(oid)['deliveredAtomic'] == receipt['amount']
+
+
+@pytest.mark.parametrize('fault', ['early', 'loss', 'bound', 'allocationId', 'coverageMinor', 'releaseAfter',
+                                   'lossReviewClear', 'changedBalance', 'expired'])
+def test_renewal_never_replaces_the_underlying_settlement(tmp_path, fault):
+    f = setup(tmp_path)
+    oid, initial, bind, _ = facts(f)
+    assert f.orders.observe(oid, **event(f))
+    assert f.orders.settle(oid, **initial)
+    update = deepcopy(initial)
+    update.update(now=1051)
+    update['proof'].update(checkedAt=1050, validUntil=1100)
+    if fault == 'loss':
+        assert f.orders.observe(oid, **event(f, kind='charge.dispute.created', eid='D'))
+    elif fault == 'bound':
+        assert f.orders.bind_action(oid, **bind)
+    elif fault == 'early':
+        update['now'] = 1049
+        update['proof']['checkedAt'] = 1049
+    elif fault == 'changedBalance':
+        update['snapshot']['balance']['available_on'] += 1
+    elif fault == 'expired':
+        update['now'] = 1100
+    elif fault == 'allocationId':
+        update['proof'][fault] = h('replacement')
+    elif fault == 'lossReviewClear':
+        update['proof'][fault] = False
+    else:
+        update['proof'][fault] += 1
+    with pytest.raises(ValueError):
+        f.orders.settle(oid, **update)
+    with f.orders._db() as db:
+        assert db.execute('SELECT COUNT(*) FROM stripe_test_prior_coverage').fetchone()[0] == 0
+        assert db.execute('SELECT deadline FROM orders WHERE oid=?', (oid,)).fetchone()[0] == 1050
+
+
+def test_credit_requires_exact_immutable_approval_again_after_restart(tmp_path):
+    f = setup(tmp_path, fee=250)
+    oid, settlement, bind, _ = facts(f, 1)
+    assert f.orders.observe(oid, **event(f, 1))
+    assert f.orders.settle(oid, **settlement)
+    terms = f.entries[1].terms
+    for invalid in ('withdrawn:' + terms.fingerprint, [terms.fingerprint], {terms.fingerprint}):
+        profile = replace(f.profile, approved_credit_quotes=invalid)
+        with pytest.raises(ValueError, match='exact credit quote'):
+            terms.validate(profile)
+        with pytest.raises(ValueError, match='fee permission withdrawn'):
+            StripeOrders(f.db, profile).bind_action(oid, **bind)
+    assert f.orders.bind_action(oid, **bind)
+
+
+@pytest.mark.parametrize('fault', ['rateBasis', 'amount', 'split', 'missing'])
+def test_matching_buyer_ratios_do_not_replace_native_amount_checks(tmp_path, fault):
+    f = setup(tmp_path, register=False)
+    review = f.args['operation']['review']
+    if fault == 'rateBasis':
+        review['deedReference']['rateBasis'] = 'RESERVE'
+    elif fault == 'amount':
+        review['feeAllocations'] = ['750001', '5250', '2250']
+    elif fault == 'split':
+        review['feeAllocations'] = ['750000', '2250', '5250']
+    else:
+        del review['feeAllocations']
+    with pytest.raises(ValueError):
+        f.orders._persist_confirmed(f.entries, **f.args)

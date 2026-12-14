@@ -15,9 +15,11 @@ class StripeOrders:
         with self._db(initialize=True) as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
                 self._check_scope(db)
-                return
-            db.execute('CREATE TABLE stripe_test_scope(scope TEXT PRIMARY KEY NOT NULL)')
-            db.execute('INSERT INTO stripe_test_scope VALUES(?)', (self._scope,))
+                present={row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                need({'orders','events','batches'} <= present, 'incomplete test journal')
+            else:
+                db.execute('CREATE TABLE stripe_test_scope(scope TEXT PRIMARY KEY NOT NULL)')
+                db.execute('INSERT INTO stripe_test_scope VALUES(?)', (self._scope,))
             schema = """
             CREATE TABLE IF NOT EXISTS batches(batch TEXT PRIMARY KEY, op TEXT UNIQUE NOT NULL,
                  tx TEXT UNIQUE NOT NULL, source TEXT UNIQUE NOT NULL, backing TEXT UNIQUE NOT NULL, data TEXT NOT NULL);
@@ -29,6 +31,9 @@ class StripeOrders:
                  result TEXT, output TEXT UNIQUE, delivered INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS events(eid TEXT PRIMARY KEY, oid TEXT NOT NULL REFERENCES orders(oid),
                  fingerprint TEXT NOT NULL, observation TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS stripe_test_prior_coverage(
+                 oid TEXT NOT NULL REFERENCES orders(oid), settlement TEXT NOT NULL, deadline INTEGER NOT NULL,
+                 coverage TEXT NOT NULL, balance TEXT NOT NULL, PRIMARY KEY(oid,deadline), UNIQUE(oid,settlement));
             """
             for statement in schema.strip().rstrip(';').split(';'):
                 db.execute(statement)
@@ -120,11 +125,22 @@ class StripeOrders:
             ident(coverage)
             mark=canonical(dict(fingerprint=digest(proof),checkedAt=proof['checkedAt'],
                                 balance=digest(snapshot['balance'])))
-            if rec['settlement']:
-                need(rec['settlement']==mark,'different settlement')
+            if rec['settlement']==mark or db.execute(
+                    'SELECT 1 FROM stripe_test_prior_coverage WHERE oid=? AND settlement=?',(oid,mark)).fetchone():
                 return False
-            need(rec['state']=='PAID' and rec['paid']==1,'not releasable')
+            renewing=rec['settlement'] is not None
+            need(rec['paid']==1 and rec['state']==('RELEASE_READY' if renewing else 'PAID')
+                 and rec['tx'] is None and rec['action'] is None and rec['result'] is None,'not releasable')
             covered(row,snapshot,proof,now)
+            if renewing:
+                # Permit only a fresh observation of the exact prior proof after expiry.
+                prior=json.loads(rec['settlement'])
+                original=dict(proof,checkedAt=prior['checkedAt'],validUntil=rec['deadline'])
+                need(rec['deadline']<=proof['checkedAt'] and prior['fingerprint']==digest(original)
+                     and prior['balance']==digest(snapshot['balance'])
+                     and coverage==rec['coverage'] and proof['balanceId']==rec['balance'],'different settlement')
+                db.execute('INSERT INTO stripe_test_prior_coverage(oid,settlement,deadline,coverage,balance) '
+                           'SELECT oid,settlement,deadline,coverage,balance FROM orders WHERE oid=?',(oid,))
             db.execute("""UPDATE orders SET state='RELEASE_READY',coverage=?,balance=?,settlement=?,deadline=?
                           WHERE oid=?""",(coverage,proof['balanceId'],mark,proof['validUntil'],oid))
         return True
@@ -148,7 +164,7 @@ class StripeOrders:
                      and snapshot['intent']['latest_charge']['balance_transaction']==rec['balance'],
                      'stale coverage or loss')
                 if row['terms']['budget']['card_cost']:
-                    need(row['fingerprint'] in self.profile.approved_credit_quotes,'fee permission withdrawn')
+                    need(self.profile.permits_credit(row['fingerprint']),'fee permission withdrawn')
             else:
                 need(now<row['terms']['timeout'] and provider_state(row,snapshot)=='returned','recovery blocked')
             db.execute('UPDATE orders SET state=?,action=?,tx=? WHERE oid=?',(branch+'_BOUND',branch,tx,oid))

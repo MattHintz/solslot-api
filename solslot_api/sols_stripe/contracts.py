@@ -14,6 +14,8 @@ from .pricing import Budget, split, need, nat
 
 
 from solslot_api.sunnymeade_sols import GENERATION, SOLS
+from solslot_api.sunnymeade_value import DEED_MINOR, SUBTOTAL_MINOR, reference
+from solslot_api.generation_sols_policy import REVIEWED_FEES
 
 
 def canonical(obj):
@@ -42,6 +44,9 @@ class Profile:
     merchant: str
     release: str
     approved_credit_quotes: frozenset[str]=frozenset()
+
+    def permits_credit(self, fingerprint):
+        return type(self.approved_credit_quotes) is frozenset and fingerprint in self.approved_credit_quotes
 
 
 @dataclass(frozen=True)
@@ -87,8 +92,7 @@ class Purchase:
              nat(self.technology_minor) and self.technology_minor<amount and
              nat(self.quantity) and self.quantity>0,'bad purchase terms')
         if self.budget.card_cost:
-            need(type(profile.approved_credit_quotes) is frozenset and self.fingerprint in profile.approved_credit_quotes,
-                 'exact credit quote not approved')
+            need(profile.permits_credit(self.fingerprint), 'exact credit quote not approved')
 
 
 @dataclass(frozen=True)
@@ -122,9 +126,8 @@ def register_rows(profile,entries,economy,operation,receipts):
          'invalid buyer batch commitment')
     need(nat(operation['confirmedHeight']) and operation['confirmedHeight']>0,'invalid batch confirmation')
     quote,shares=split(economy,[e.terms.budget for e in entries])
-    need(review['deedReference']['wholeDeedSolsAtomic']==str(quote.seller_sols_mojos)
-         and review['deedReference']['referenceUsdMinor']=='87000' and
-         review['generationId']==GENERATION
+    need(review.get('deedReference')==reference(quote)
+         and review['generationId']==GENERATION
          and review['kind']=='PRIMARY_SOLS_BATCH','wrong quote or asset')
     for value in (operation['operationId'],operation['transactionId']): ident(value)
     weights=[]
@@ -146,8 +149,15 @@ def register_rows(profile,entries,economy,operation,receipts):
         need(n>0 and str(n)==buyer['netPaymentAmount'] and int(buyer['changeAmount'])>=0,'wrong tender')
         weights.append(n)
     # Matching the fiat ratio exactly avoids hidden rounding transfers or assuming CAT parity.
-    need(all(n*75750==sum(weights)*r.terms.budget.net() for n,r in zip(weights,entries,strict=True)),
+    total=sum(weights)
+    need(all(n*SUBTOTAL_MINOR==total*r.terms.budget.net() for n,r in zip(weights,entries,strict=True)),
          'sponsored tender weights differ')
+    # Match PrimaryFeeRouting.allocations in CAT atomic units, including ceiling rounding.
+    fee=(total*(SUBTOTAL_MINOR-DEED_MINOR)+SUBTOTAL_MINOR-1)//SUBTOTAL_MINOR
+    bps=REVIEWED_FEES['feeBps']
+    protocol=(fee*REVIEWED_FEES['protocolFeeBps']+bps-1)//bps
+    need(0<fee<total<2**64 and review.get('feeAllocations')==[str(total-fee),str(protocol),str(fee-protocol)],
+         'sponsored tender allocations differ')
     need(str(sum(int(x['paymentAmount']) for x in review['buyers']))==review['paymentAmount'],'wrong payment total')
     return [dict(**asdict(reg),held=reg.terms.held,fingerprint=reg.terms.fingerprint,
                  operation=operation['operationId'],transaction=operation['transactionId'],

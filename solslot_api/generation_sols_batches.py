@@ -55,6 +55,10 @@ def verify_order_signature(offer,*,additional_data=TESTNET11_SIGNATURE_DATA):
         raise ValueError('ORDER_SIGNATURE_INVALID')
 
 
+DELIVERY_PENDING = 'Keep this receipt. Check the original transaction and wallet before placing another order.'
+DELIVERY_CONFIRMED = 'Your Sols were delivered in the confirmed settlement. Keep this receipt.'
+
+
 class GenerationSolsOrderBook:
     def __init__(self, path, generation_id, sols_asset, approved_assets=frozenset(),*,signature_data=TESTNET11_SIGNATURE_DATA, network="testnet11"):
         self.generation_id = '0x' + generation_bytes(generation_id).hex()
@@ -196,7 +200,8 @@ class GenerationSolsOrderBook:
             'transactionId':completion['transaction_id'] if completion else None,
             'confirmedHeight':completion['confirmed_height'] if completion else None,
             'lastCheckedAt': row['last_checked_at'], 'pollAfterSeconds': 5 if row['operation_id'] and row['stage']!='FILLED' else 30,
-            'nextAction': ('Your Sols were delivered in the confirmed settlement. Keep this receipt.' if row['stage']=='FILLED' else
+            'nextAction': ((DELIVERY_PENDING if self.network == 'mainnet' else DELIVERY_CONFIRMED)
+                if row['stage'] == 'FILLED' else
                 'Cancel the original offer in your wallet. Removing it here does not cancel it on chain.'
                 if row['stage'] == 'REMOVED_FROM_MATCHING' else
                 'Waiting for a whole SmartDeed and matching signed orders.' if row['stage'] == 'WAITING_FOR_MATCH' else

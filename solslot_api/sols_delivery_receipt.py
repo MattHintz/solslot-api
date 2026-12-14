@@ -87,6 +87,8 @@ def confirmed_delivery(receipt, operation, asset):
                 or buyer['minimumSolsAmount'] != receipt['solsAmount']
                 or buyer['paymentAmount'] != receipt['paymentAmount']
                 or type(coins) is not list
+                or any(type(buyer[k]) is not str or str(int(buyer[k])) != buyer[k]
+                       for k in ('changeAmount', 'netPaymentAmount', 'paymentAmount', 'minimumSolsAmount'))
                 or not 0 <= int(buyer['changeAmount']) < int(receipt['paymentAmount']) < 2**64
                 or int(buyer['changeAmount']) + int(buyer['netPaymentAmount']) != int(receipt['paymentAmount'])
                 or not 0 < int(receipt['solsAmount']) <= int(amount) < 2**64

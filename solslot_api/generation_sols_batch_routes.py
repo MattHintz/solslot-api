@@ -12,7 +12,8 @@ from .config import get_settings,Settings
 from .generation_execution import Model,Hash
 from .generation_sols_batch_execution import PrimaryBatchClaim,PrimaryBatchSelection,BatchBuyer,resolve_batch,unspent
 from .generation_sols_batch_validators import collect_primary_batch
-from .generation_sols_batches import external_inputs,parse_signed_order,verify_order_signature
+from .generation_sols_batches import (DELIVERY_CONFIRMED, DELIVERY_PENDING,
+    external_inputs, parse_signed_order, verify_order_signature)
 from .generation_operations import submit_saved_operation
 from .protocol_submission import ProtocolSubmissionError
 from .generation_sols_policy import require_order_policy,REVIEWED_FEES
@@ -177,12 +178,28 @@ def order_status(identity:Identity,request:Request,settings:Annotated[Settings,D
         receipt = book.status(identity)
         if receipt['stage'] == 'FILLED':
             journal = getattr(request.app.state, 'generation_operations', None)
+            mainnet = settings.network == 'mainnet'
+            if mainnet:
+                receipt['nextAction'] = DELIVERY_PENDING
             if journal and receipt['operationId']:
-                operation = journal.status(receipt['operationId'])
-                if settings.network == 'mainnet':
+                try:
+                    operation = journal.status(receipt['operationId'])
+                except (ValueError, sqlite3.Error, OSError):
+                    # Authorization and order lookup already succeeded. Retain the
+                    # original order and retry the unavailable delivery proof on GET.
+                    if mainnet:
+                        return receipt
+                    raise
+                if mainnet:
                     from .sols_delivery_receipt import confirmed_delivery
-                    receipt.update(confirmed_delivery(receipt, operation, book.sols_asset))
-                if operation['stage'] == 'CONFIRMED' and operation['transactionId'] == receipt['transactionId']:
+                    from .generation_sols_batch_assets import MAINNET_SOLS_TENDERS
+                    proof = confirmed_delivery(receipt, operation, book.sols_asset)
+                    if proof:
+                        receipt.update(proof, nextAction=DELIVERY_CONFIRMED)
+                    elif receipt['paymentAsset'] in MAINNET_SOLS_TENDERS:
+                        return receipt
+                if (isinstance(operation, dict) and operation.get('stage') == 'CONFIRMED'
+                        and operation.get('transactionId') == receipt['transactionId']):
                     review = operation.get('review') or {}
                     for buyer in review.get('buyers', []):
                         if buyer.get('orderId') == identity and 'changeAmount' in buyer:
