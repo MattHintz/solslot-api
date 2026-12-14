@@ -35,7 +35,8 @@ CATS = (
     '0x634f9f0de1a6c39a2189948b8e61b6852fbf774f73b0e36e143e841c49a0798c',
 )
 BYC = '0xae1536f56760e471ad85ead45f00d680ff9cca73b8cc3407be778f1c0c606eac'
-GEN = key(1)
+from solslot_api.sunnymeade_sols import GENERATION
+GEN = bytes32.from_hexstr(GENERATION)
 NOW = 1500
 
 
@@ -58,6 +59,8 @@ def test_exact_local_projection_is_required_by_coordinator_and_validator(asset):
     exact = route(asset)
     for actor in (settings, generation_settings(settings)):
         assert active_batch_cats(actor, pool, map(route, ids)) == {bytes32.from_hexstr(k): 3 for k in CATS}
+        assert not active_batch_cats(actor, pool, [exact, object()])
+        assert not active_batch_cats(actor, pool, [route(BYC)])
         for fault in (dict(active=True), dict(active=0), dict(decimals=6), dict(decimals=3.0),
                       dict(route_id=GEN), dict(asset_id=GEN), dict(remote_asset_id=GEN),
                       dict(source_chain_id=key(4)), dict(destination_chain_id=key(4)), {}):
@@ -102,9 +105,13 @@ def test_mainnet_catalog_rechecks_exact_two_signature_non_parity_prices(monkeypa
     for rate, item in enumerate(CATS, start=99):
         asset = bytes32.from_hexstr(item)
         assert checked_price(state, settings, book, catalog, asset, NOW).price_usd_minor_per_asset == rate
-        require_payment_route(book, asset, state=state, settings=settings)
+        # Price validity alone is insufficient without a verified release and assignment.
+        with pytest.raises(ValueError, match="SOLS_LAUNCH_NOT_READY"):
+            require_payment_route(book, asset, state=state, settings=settings)
     for other in (None, bytes32.from_hexstr(BYC), key(10)):
         with pytest.raises(ValueError, match='SOLS_PAYMENT_PRICE_UNAVAILABLE'):
+            checked_price(state, settings, book, catalog, other, NOW)
+        with pytest.raises(ValueError, match="SOLS_LAUNCH_NOT_READY"):
             require_payment_route(book, other, state=state, settings=settings)
     state.generation_index.evidence = NS(network='mainnet')
     result = batch_capability(NS(app=NS(state=state)), settings)
@@ -135,3 +142,15 @@ def test_untrusted_prices_and_partial_route_sets_are_not_accepted(fault):
     state.generation_sols_observer.published_catalog = deepcopy(catalog)
     with pytest.raises(ValueError, match='SOLS_PAYMENT_PRICE_UNAVAILABLE'):
         checked_price(state, settings, book, catalog, bytes32.from_hexstr(CATS[0]), NOW)
+
+
+def test_other_generation_cannot_reuse_asset_policy():
+    other = key(1)
+    policy = BatchCatPolicy.model_validate(dict(network="mainnet", generationId=hx(other),
+        assets=[dict(assetId=v, decimals=3) for v in CATS]))
+    settings = NS(network="mainnet", deployment_generation_id=hx(other),
+        generation_sols_batch_cat_policy=policy, payment_oracle_allowed_cat_asset_ids=list(CATS))
+    pool = NS(generation=other, permanent=NS(permanent_rules=NS(sols_tail_hash=key(2), sgt_tail_hash=key(3))))
+    asset = bytes32.from_hexstr(CATS[0])
+    identity = Program.to([b'SOLSLOT_SUNNYMEADE_LOCAL_CAT_V1', other, asset]).get_tree_hash()
+    assert not active_batch_cats(settings, pool, [BridgeRoute(identity, other, other, asset, asset, 3, 1)])

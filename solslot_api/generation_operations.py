@@ -196,6 +196,15 @@ class GenerationOperationJournal:
                     raise ValueError('retry changes the saved operation; review a new action explicitly')
                 identity=prior[0]['operation_id']
             else:
+                if self.network == 'mainnet' and operation.kind == 'PRIMARY_SOLS_BATCH':
+                    # BEGIN IMMEDIATE serializes competing workers. Every primary
+                    # purchase spends the same singleton pool. Retry above is safe.
+                    # Only confirmation or proven expiry releases this reservation.
+                    busy = db.execute("SELECT 1 FROM generation_operations "
+                        "WHERE kind='PRIMARY_SOLS_BATCH' AND stage NOT IN "
+                        "('CONFIRMED','EXPIRED_RECONCILED') LIMIT 1").fetchone()
+                    if busy:
+                        raise ValueError('SOLS_POOL_SETTLEMENT_PENDING')
                 # Reserve bounded space for eventual fee attachment before
                 # preparation. A full journal must not strand a funded action.
                 retained=db.execute('SELECT coalesce(sum(length(protocol_bundle)+coalesce(length(CAST(funded_document AS BLOB)),?)+33792),0) FROM generation_operations',
@@ -251,10 +260,12 @@ class GenerationOperationJournal:
                 raise ValueError('fee attachment changes a reviewed protocol spend or exceeds its limit')
             if row['funded_document'] is not None:
                 if row['funded_document'] != encoded: raise ValueError('saved funded transaction cannot be replaced')
-                return
+                return False
             if row['stage'] != 'PREPARED': raise ValueError('operation cannot acquire another transaction')
             db.execute('UPDATE generation_operations SET funded_document=?,transaction_id=?,stage=\'DISPATCHING\','
                        'updated_at=?,error_code=NULL WHERE operation_id=?', (encoded, prepared.spend_bundle_id, now, identity))
+
+            return True
 
     def fail(self, identity, code, now):
         if code not in ERRORS: raise ValueError('unknown operation recovery code')
@@ -360,7 +371,8 @@ class GenerationOperationJournal:
                 "WHERE transaction_id IS NOT NULL AND stage NOT IN ('CONFIRMED','EXPIRED_RECONCILED') ORDER BY updated_at,operation_id LIMIT ?",(limit,))]
 
 
-async def submit_saved_operation(journal, identity, submitter, *, clock, selection_purpose=None, customer_network=None):
+async def submit_saved_operation(journal, identity, submitter, *, clock, selection_purpose=None,
+                                 customer_network=None, dispatch_check=None):
     """Explicit write only. Never called by status polling or automatic retry.
 
     The caller must authorize the exact operation and its fee cap first. The
@@ -377,6 +389,8 @@ async def submit_saved_operation(journal, identity, submitter, *, clock, selecti
     if network != journal.network or network not in ('testnet11', 'mainnet'):
         raise ValueError('operation network differs from its journal')
     batch = network == 'mainnet' and status['kind'] == 'PRIMARY_SOLS_BATCH'
+    if network == 'mainnet' and status['kind'] == 'MINT_COLLECTION':
+        raise ValueError('Mainnet issuance dispatch is unavailable')
     if network == 'mainnet' and not batch and customer_network != network:
         raise ValueError('only the customer registration service can dispatch its own mainnet review')
     if status['stage'] == 'CONFIRMED': return status
@@ -402,14 +416,38 @@ async def submit_saved_operation(journal, identity, submitter, *, clock, selecti
         if not primary_network_matches(await submitter.provider.get_network_info_primary(), network):
             raise ValueError('dispatch requires the reviewed primary network')
     document = journal.saved_funding(identity)
-    if document is not None:
+    if batch:
+        retained = submitter.funding_store.lookup(network, bundle_id(protocol),
+            {'feeTill': submitter.faucet.address_hex, 'purpose': None, 'backingMojos': expected_backing})
+        if retained is not None:
+            if (retained.get('protocolSpendBundle') != protocol.to_json_dict()
+                    or submitter.funding_store.is_released(network, bundle_id(protocol))):
+                raise ValueError('SOLS_SAVED_FUNDING_CHANGED')
+            # Repair an interrupted funding callback without ever selecting another fee coin.
+            recovered = PreparedProtocolBundle(SpendBundle.from_json_dict(retained['spendBundle']),
+                int(retained['feeMojos']), retained['feeCoinId'], int(retained['backingMojos']))
+            if (any(retained.get(k) != v for k, v in recovered.to_json().items())
+                    or (document is not None and recovered.to_json() != document)):
+                raise ValueError('SOLS_SAVED_FUNDING_CHANGED')
+            journal.save_funded(identity, recovered, int(clock()))
+            return await reconcile_saved_operation(journal, identity, submitter.provider, clock=clock)
+        if document is not None or status['stage'] != 'PREPARED':
+            raise ValueError('SOLS_SAVED_FUNDING_MISSING')
+        if not callable(dispatch_check) or dispatch_check() is not True:
+            raise ValueError('SOLS_LAUNCH_NOT_READY')
+    elif document is not None:
         retained = submitter.funding_store.lookup(network, bundle_id(protocol),
             {'feeTill': submitter.faucet.address_hex, 'purpose': selection_purpose, 'backingMojos': expected_backing})
         if retained is None or any(retained.get(k) != v for k, v in document.items()):
             raise ValueError('saved dispatch requires its original funding journal; no replacement can be built')
-    async def save(prepared): journal.save_funded(identity, prepared, int(clock()))
+    async def save(prepared):
+        first = journal.save_funded(identity, prepared, int(clock()))
+        if batch and not first:
+            raise ProtocolSubmissionError('Existing dispatch requires observation', code='RECONCILIATION_REQUIRED')
     try:
-        receipt = await submitter.submit(protocol.to_json_dict(), before_push=save, selection_purpose=selection_purpose, expected_backing_mojos=expected_backing)
+        receipt = await submitter.submit(protocol.to_json_dict(), before_push=save,
+            selection_purpose=selection_purpose, expected_backing_mojos=expected_backing,
+            **({'dispatch_check': dispatch_check} if batch else {}))
     except ProtocolSubmissionError as exc:
         code = exc.code if exc.code in ERRORS else 'RECONCILIATION_REQUIRED' if exc.submission_attempted else 'NODE_UNAVAILABLE'
         journal.fail(identity, code, int(clock()))

@@ -139,7 +139,10 @@ class ProtocolBundleSubmitter:
         | None = None,
         selection_purpose: str | None = None,
         expected_backing_mojos: int = 0,
+        dispatch_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
+        if self.mainnet_sols_batch and (not callable(before_push) or not callable(dispatch_check)):
+            raise ProtocolSubmissionError("Mainnet SOLS admission required")
         # Production keeps one worker for faucet-backed writes. Holding this
         # lock until mempool observation prevents reuse of an unconfirmed coin.
         async with self._lock:
@@ -154,6 +157,9 @@ class ProtocolBundleSubmitter:
             try:
                 saved = store.lookup(self.faucet.network, original_id, context) if store else None
                 if saved:
+                    if self.mainnet_sols_batch:
+                        raise ProtocolSubmissionError("Reconcile the existing SOLS reservation",
+                                                      code="RECONCILIATION_REQUIRED")
                     if store.is_released(self.faucet.network, original_id):
                         raise ProtocolSubmissionError("Saved transaction expired and was reconciled; prepare the current reviewed action")
                     if not self.policy.enabled:
@@ -195,6 +201,8 @@ class ProtocolBundleSubmitter:
                             raise ProtocolSubmissionError(
                                 "Network fees changed. The exact saved transaction is retained; check it again before retrying. No replacement was sent."
                             )
+                    if self.mainnet_sols_batch and dispatch_check() is not True:
+                        raise ProtocolSubmissionError("SOLS order window changed", code="RECONCILIATION_REQUIRED")
                     mempool = await self.provider.push_tx_confirmed_in_primary_mempool(
                         prepared.bundle.to_json_dict(),
                         required_coin_id=prepared.fee_coin_id,
@@ -307,6 +315,8 @@ class ProtocolBundleSubmitter:
         sponsor_deadline: int | None = None,
     ) -> dict[str, Any]:
         """Fund, persist, and hand one exact bundle to its sole executor."""
+        if self.mainnet_sols_batch:
+            raise ProtocolSubmissionError("Use the saved Mainnet SOLS operation journal")
 
         async with self._lock:
             prepared = await self._prepare_locked(
@@ -341,6 +351,8 @@ class ProtocolBundleSubmitter:
         before_push: Callable[[], Awaitable[None] | None] | None = None,
     ) -> dict[str, Any]:
         """Idempotently replay one exact durable bundle after an unknown push."""
+        if self.mainnet_sols_batch:
+            raise ProtocolSubmissionError("Reconcile Mainnet SOLS by observation only")
 
         try:
             bundle_json = reservation["spendBundle"]

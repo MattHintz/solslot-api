@@ -25,6 +25,8 @@ from .generation_context import generation_bytes
 from .generation_storage import connect_generation_sqlite, generation_path, admit_retained_bytes
 from .generation_operations import canonical, submit_saved_operation
 
+# Match the observer's queue window. This bounds *active* work. All
+# receipts and their input locks still count toward the retained byte budget.
 MAX_ORDERS = 512
 _TERMINAL_ORDER_STAGES = ("FILLED", "REMOVED_FROM_MATCHING", "EXPIRED", "INPUT_SPENT")
 MAX_RETAINED_BYTES = 128 * 1024 * 1024
@@ -114,6 +116,10 @@ class GenerationSolsOrderBook:
     def place(self, offer, *, payment_asset, destination, now,receipt_key=None):
         from solslot_puzzles.primary_purchase_v2_driver import chia_cat_driver
         if type(now) is not int or now <= 0: raise ValueError('ORDER_TIME_INVALID')
+        if self.network == 'mainnet':
+            from .generation_sols_batch_assets import MAINNET_SOLS_TENDERS
+            if payment_asset is None or '0x' + payment_asset.hex() not in MAINNET_SOLS_TENDERS:
+                raise ValueError('SOLS_ASSET_NOT_SELECTED')
         order = inspect_buyer_offer(offer, generation=self.generation, sols_asset=self.sols_asset,
             sols_driver=chia_cat_driver(self.sols_asset), payment_asset=payment_asset,
             destination_inner_hash=destination, approved_payment_assets=self.approved_assets)
@@ -132,9 +138,15 @@ class GenerationSolsOrderBook:
             if existing:
                 if bytes(existing[0]) != order.offer_bytes: raise ValueError('ORDER_RECEIPT_CHANGED')
             else:
-                if db.execute('SELECT COUNT(*) FROM sols_orders').fetchone()[0] >= MAX_ORDERS:
+                # The immediate transaction makes the last available slot atomic.
+                # Unknown and interrupted states continue to occupy queue space.
+                active, retained = db.execute(
+                    "SELECT COUNT(CASE WHEN stage NOT IN (?,?,?,?) THEN 1 END), "
+                    "COALESCE(SUM(LENGTH(original_offer)+16384),0) FROM sols_orders",
+                    _TERMINAL_ORDER_STAGES,
+                ).fetchone()
+                if active >= MAX_ORDERS:
                     raise ValueError('ORDER_RECEIPT_CAPACITY_FULL')
-                retained = int(db.execute('SELECT COALESCE(SUM(LENGTH(original_offer)+16384),0) FROM sols_orders').fetchone()[0])
                 admit_retained_bytes(db, retained, len(order.offer_bytes) + 16384, MAX_RETAINED_BYTES)
                 if any(db.execute('SELECT 1 FROM sols_order_inputs WHERE coin_id=?', (i,)).fetchone() for i in ids):
                     raise ValueError('ORDER_INPUT_ALREADY_LISTED')
@@ -326,7 +338,7 @@ class GenerationSolsOrderBook:
                         or (times['max_height'] is not None and height>=int(times['max_height']))):
                     db.execute("UPDATE sols_orders SET stage='EXPIRED',error_code='ORDER_EXPIRED',last_checked_at=? WHERE order_id=?",(now,row['order_id']))
 
-    def retain_settlement(self, settlement, *, journal, pool_tip, statutes_tip, registry_tip, fee_cap, now):
+    def retain_settlement(self, settlement, *, journal, pool_tip, statutes_tip, registry_tip, fee_cap, now, governance_tip=None):
         if not isinstance(settlement, PrimaryBatchSettlement) or settlement.generation != self.generation:
             raise ValueError('SETTLEMENT_GENERATION_CHANGED')
         identities = ['0x' + order.order_id.hex() for order in settlement.batch.orders]
@@ -353,15 +365,33 @@ class GenerationSolsOrderBook:
             for buyer, order, change in zip(document['buyers'], settlement.batch.orders, settlement.buyer_change, strict=True):
                 buyer['changeAmount'] = str(change)
                 buyer['netPaymentAmount'] = str(order.payment_amount - change)
-        if self.network == 'mainnet' and settlement.batch.payment_asset is not None:
+        if self.network == 'mainnet':
+            from .generation_sols_batch_assets import MAINNET_SOLS_TENDERS
+            if settlement.batch.payment_asset is None:
+                raise ValueError('SOLS_ASSET_NOT_SELECTED')
             from .sols_delivery_receipt import delivery_rows, hx
             document['solsDeliveryAsset'] = hx(self.sols_asset)
             document['solsPaymentAsset'] = hx(settlement.batch.payment_asset)
-            if (document['paymentDecimals'] != 3 or any(change < 0 for change in settlement.buyer_change)
-                    or sum(int(b['netPaymentAmount']) for b in document['buyers'])
-                       != sum(r.total_payment for r in settlement.routings)):
+            from .sunnymeade_value import reference, require_one
+            require_one(settlement.primary_spends)
+            require_one(settlement.receipts)
+            require_one(settlement.routings)
+            basis = reference(settlement.receipts[0].deed_to_sols_quote)
+            if (document['paymentDecimals'] != 3 or document['solsPaymentAsset'] not in MAINNET_SOLS_TENDERS
+                    or any(r < 0 for r in settlement.buyer_change) or
+                    sum(int(b['netPaymentAmount']) for b in document['buyers']) != settlement.routings[0].total_payment):
                 raise ValueError('SOLS_NET_CHARGE_MISMATCH')
+            if governance_tip is None:
+                raise ValueError('SOLS_AUTHORITY_MISSING')
+            tips = dict(reviewedPoolCoinId=pool_tip, reviewedStatutesCoinId=statutes_tip,
+                        reviewedRegistryCoinId=registry_tip, reviewedGovernanceCoinId=governance_tip)
+            removed = {coin.name() for coin in settlement.bundle.removals()}
+            if any(tip.current.coin.name() not in removed for tip in tips.values()):
+                raise ValueError('SOLS_REVIEW_INPUT_CHANGED')
+            document.update(deedReference=basis, **{k: hx(v.current.coin.name()) for k, v in tips.items()})
             proofs = delivery_rows(settlement, self.sols_asset)
+            if sum(int(p['deliveredSolsAmount']) for p in proofs) != int(basis['wholeDeedSolsAtomic']):
+                raise ValueError('SOLS_QUOTE_DELIVERY_MISMATCH')
             for buyer, proof in zip(document['buyers'], proofs, strict=True):
                 buyer.update(proof)
         digest='0x'+sha256(canonical(document).encode()).hexdigest()

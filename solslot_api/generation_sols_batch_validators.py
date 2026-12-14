@@ -23,6 +23,9 @@ async def sign_primary_batch(claim,*,settings,provider,ledger,clock):
         raise ValueError('BATCH_DELIVERY_SIGNER_NOT_ENABLED')
     bound=generation_settings(settings);anchor=load_generation_read_anchor(bound, include_mainnet=bound.network == "mainnet")
     result,_=await resolve_batch(claim,settings=bound,anchor=anchor,provider=provider,clock=clock)
+    if settings.network == 'mainnet':
+        from .sunnymeade_close import assigned_result
+        assigned_result(ledger, result)
     private=load_validator_private_key(settings);public=bytes(private.get_g1())
     if public!=bytes.fromhex(settings.roster_pubkeys[settings.signer_index].removeprefix('0x')):
         raise ValueError('BATCH_SIGNER_ROSTER_CHANGED')
@@ -42,6 +45,8 @@ async def sign_primary_batch(claim,*,settings,provider,ledger,clock):
     from .protocol_admission import primary_admission_state
     _,_,_,chain_time=primary_admission_state(await provider.get_fee_estimate(target_times=[30],cost=1_000_000,require_primary=True))
     if chain_time>=claim.expires_at:raise ValueError('BATCH_PRICE_REVIEW_EXPIRED_ON_CHAIN')
+    if settings.network == 'mainnet':
+        assigned_result(ledger, result)
     ledger.record_generation_batch(claim=claim,signature=encoded,now=chain_time)
     return ValidatorSignatureResponse(claimHash=claim.digest(),signerIndex=settings.signer_index,
         validatorPubkey='0x'+public.hex(),signature=encoded)
