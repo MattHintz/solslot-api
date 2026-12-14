@@ -1,7 +1,7 @@
 """Test-only observation journal. No endpoint, payment, transaction construction or signing."""
 from contextlib import contextmanager,closing
 import json,sqlite3
-from .contracts import canonical,digest,ident,output,register_rows,hx,SOLS,GENERATION
+from .contracts import canonical,digest,ident,output,hx,SOLS,GENERATION
 from solslot_api.generation_sols_batch_assets import MAINNET_SOLS_TENDERS
 from .pricing import nat,need
 from .processor import notification,covered,provider_state
@@ -54,31 +54,10 @@ class StripeOrders:
                 self._check_scope(db)
             yield db
 
-    def _persist_confirmed(self,entries,*,economy,operation,receipts):
-        """Offline fixtures only. This does not establish chain authority or reserve inventory."""
-        rows=register_rows(self.profile,entries,economy,operation,receipts)
-        t=entries[0].terms
-        body=digest(dict(rows=rows,review=operation['review'],receipts=receipts))
-        with self._db() as db:
-            old=db.execute('SELECT data FROM batches WHERE batch=?',(t.batch,)).fetchone()
-            if old:
-                need(old[0]==body,'batch changed')
-                original=db.execute('SELECT op,tx,source,backing FROM batches WHERE batch=?',(t.batch,)).fetchone()
-                need(tuple(original)==(operation['operationId'],operation['transactionId'],t.primary,t.backing),
-                     'batch identity changed')
-                expected=sorted((row['terms']['budget']['order'],row['terms']['purchase'],row['session'],
-                                 row['intent'],row['charge'],row['held'],canonical(row)) for row in rows)
-                stored=db.execute('SELECT oid,purchase,session,intent,charge,held,data FROM orders WHERE batch=? ORDER BY oid',
-                                  (t.batch,))
-                need([tuple(record) for record in stored]==expected,'registration changed')
-                return False
-            db.execute('INSERT INTO batches VALUES(?,?,?,?,?,?)',
-                (t.batch,operation['operationId'],operation['transactionId'],t.primary,t.backing,body))
-            for row in rows:
-                x=row['terms']
-                db.execute('INSERT INTO orders(oid,batch,purchase,session,intent,charge,held,data) VALUES(?,?,?,?,?,?,?,?)',
-                    (x['budget']['order'],t.batch,x['purchase'],row['session'],row['intent'],row['charge'],row['held'],canonical(row)))
-        return True
+    async def register_batch(self, entries, *, economy, authority):
+        """Use only the current test coordinator's enrolled operation and chain readers."""
+        from solslot_api.stripe_link import register_confirmed
+        return await register_confirmed(self, entries, economy=economy, authority=authority)
 
     def _row(self,db,oid):
         stored=db.execute('SELECT * FROM orders WHERE oid=?',(oid,)).fetchone()
@@ -195,3 +174,28 @@ class StripeOrders:
             db.execute('UPDATE orders SET result=?,output=?,delivered=?,state=? WHERE oid=?',
                        (mark,target,t['quantity'] if release else 0,state,oid))
         return True
+
+
+def _insert_registration(db, rows, body):
+    # SQL only. The caller holds the placement and order write transactions.
+    t = rows[0]['terms']
+    need(db.in_transaction, 'missing write lock')
+    old=db.execute('SELECT data FROM batches WHERE batch=?',(t['batch'],)).fetchone()
+    if old:
+        need(old[0]==body,'batch changed')
+        original=db.execute('SELECT op,tx,source,backing FROM batches WHERE batch=?',(t['batch'],)).fetchone()
+        need(tuple(original)==(rows[0]['operation'],rows[0]['transaction'],t['primary'],t['backing']),
+             'batch identity changed')
+        expected=sorted((row['terms']['budget']['order'],row['terms']['purchase'],row['session'],
+                         row['intent'],row['charge'],row['held'],canonical(row)) for row in rows)
+        stored=db.execute('SELECT oid,purchase,session,intent,charge,held,data FROM orders WHERE batch=? ORDER BY oid',
+                          (t['batch'],))
+        need([tuple(record) for record in stored]==expected,'registration changed')
+        return False
+    db.execute('INSERT INTO batches VALUES(?,?,?,?,?,?)',
+        (t['batch'],rows[0]['operation'],rows[0]['transaction'],t['primary'],t['backing'],body))
+    for row in rows:
+        x=row['terms']
+        db.execute('INSERT INTO orders(oid,batch,purchase,session,intent,charge,held,data) VALUES(?,?,?,?,?,?,?,?)',
+            (x['budget']['order'],t['batch'],x['purchase'],row['session'],row['intent'],row['charge'],row['held'],canonical(row)))
+    return True
