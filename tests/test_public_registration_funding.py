@@ -294,3 +294,187 @@ def test_public_policy_is_finite_and_network_bound(tmp_path, mutation):
             now=100,
             network="mainnet",
         )
+
+
+@pytest.mark.parametrize("auth_type", ["evm", "chia_bls"])
+def test_unsigned_preview_order_is_stable_and_preserves_eligible_consent(auth_type):
+    from types import SimpleNamespace
+
+    from solslot_api.generation_customer_runtime import _preview_candidates
+
+    parents = ["0x" + sha256(bytes([i])).hexdigest() for i in range(4)]
+    binding = object()
+    owners = [
+        "0x" + format(i, "040x" if auth_type == "evm" else "096x") for i in range(100)
+    ]
+
+    def order(owner, available, preview=None, now=1):
+        return _preview_candidates(
+            available,
+            bindings=binding,
+            owner=owner,
+            auth_type=auth_type,
+            preview=preview,
+            now=now,
+        )
+
+    assert {order(owner, parents)[0] for owner in owners} == set(parents)
+    for owner in owners:
+        ranked = order(owner, parents)
+        assert order(owner, reversed(parents)) == ranked
+        assert order(owner, set(parents) - {ranked[0]}) == ranked[1:]
+        prior = SimpleNamespace(
+            bindings=binding,
+            owner=owner,
+            auth_type=auth_type,
+            expires_at=2,
+            funding_coin_id=bytes.fromhex(ranked[-1][2:]),
+        )
+        assert order(owner, parents, prior)[0] == ranked[-1]
+        assert order(owner, ranked[:-1], prior) == ranked[:-1]
+        assert order(owner, [], prior) == []
+        assert order(owner, parents, prior, now=2) == ranked
+        for field, changed in (
+            ("bindings", object()),
+            ("owner", "other"),
+            ("auth_type", "other"),
+        ):
+            invalid = SimpleNamespace(**{**vars(prior), field: changed})
+            assert order(owner, parents, invalid) == ranked
+
+
+@pytest.mark.parametrize("core", ["mainnet"], indirect=True)
+@pytest.mark.asyncio
+async def test_distinct_public_inputs_survive_restart_and_confirm_together(customer):
+    """A second wallet may race, but only one consent per input can progress."""
+    from contextlib import AsyncExitStack
+    from solslot_api.generation_customer_runtime import _preview_candidates
+
+    p = customer
+    generation = p.settings.deployment_generation_id
+    holdings = {
+        "0x" + record.coin.name().hex(): int(record.coin.amount)
+        for record in await p.c.client.get_coin_records_by_puzzle_hash(
+            p.c.faucet.address_puzzle_hash
+        )
+        if not record.spent and 1 < record.coin.amount <= 1_000_000_000
+    }
+    first, second, fee1, fee2 = sorted(holdings)[:4]
+    creations = {coin: holdings[coin] for coin in (first, second)}
+    fees = {coin: holdings[coin] for coin in (fee1, fee2)}
+    policy = public_policy(
+        generation, p.c.faucet.address_hex, creations, fees, p.now[0]
+    )
+    path = Path(p.settings.generation_customer_policy_path)
+    path.write_text(json.dumps(policy))
+    p.settings.generation_customer_policy_hash = (
+        "0x" + sha256(path.read_bytes()).hexdigest()
+    )
+    p.settings.mainnet_customer_registration_only = True
+
+    def restart():
+        rt = configured_generation_customers(
+            p.settings,
+            index=p.index,
+            provider=p.node,
+            journal=p.journal,
+            registry=p.registry,
+            clock=lambda: p.now[0],
+            mainnet_registration_signer=Faucet.from_master_private_key_hex(
+                bytes(p.c.faucet.master_sk).hex(), "mainnet"
+            ),
+        )
+        p.app.routes[-1].app.state.generation_customers = rt
+        return rt
+
+    # Select two wallets with distinct first choices and one racing the first.
+    wallets = []
+    wanted = [first, second, first]
+    for i in range(100):
+        key = AugSchemeMPL.key_gen(
+            sha256(f"parallel registration {i}".encode()).digest()
+        )
+        owner = "0x" + bytes(key.get_g1()).hex()
+        ranked = _preview_candidates(
+            creations,
+            bindings=None,
+            owner=owner,
+            auth_type="chia_bls",
+            preview=None,
+            now=0,
+        )
+        if ranked[0] == wanted[len(wallets)]:
+            wallets.append((key, owner))
+            if len(wallets) == len(wanted):
+                break
+    assert len(wallets) == 3
+    base = p.customer_path + "/registration/reviews"
+    async with AsyncExitStack() as stack:
+        rt = restart()
+        stack.callback(lambda: rt.close())
+        clients = [
+            await stack.enter_async_context(
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=p.app),
+                    base_url="https://test",
+                    headers={"origin": "https://test"},
+                )
+            )
+            for _ in wallets
+        ]
+        reviews = []
+        for client, (_, owner) in zip(clients, wallets):
+            reply = await client.post(
+                base,
+                json={
+                    "generationId": generation,
+                    "owner": owner,
+                    "authType": "chia_bls",
+                },
+            )
+            assert reply.status_code == 200
+            reviews.append(reply.json())
+        assert [r["review"]["fundingCoinId"] for r in reviews] == wanted
+        assert not rt.store.held_funding_ids()
+        rt.close()
+        rt = restart()
+        results = await asyncio.gather(
+            *(
+                client.post(
+                    base + "/" + review["registrationId"] + "/authorize",
+                    json={
+                        "generationId": generation,
+                        "signature": sign(read_consent(review["review"]), key),
+                    },
+                )
+                for client, review, (key, _) in zip(clients, reviews, wallets)
+            )
+        )
+        assert sorted(r.status_code for r in results) == [200, 200, 409]
+        assert (
+            next(r for r in results if r.status_code == 409).json()["detail"]["code"]
+            == "CUSTOMER_REVIEW_SUPERSEDED"
+        )
+        winners = [i for i, r in enumerate(results) if r.status_code == 200]
+        assert {wanted[i] for i in winners} == set(creations)
+        assert p.node.pushes == 0
+        rt.close()
+        rt = restart()
+        await rt.fulfill_public_requests_once()
+        assert p.node.pushes == 2
+        await p.c.sim.farm_block()
+        for i in winners:
+            await reconcile_saved_operation(
+                p.journal,
+                results[i].json()["operationId"],
+                p.node,
+                clock=lambda: p.now[0],
+            )
+        assert await rt.reconcile_once() == 2
+        for i in winners:
+            confirmed = await clients[i].get(base + "/" + reviews[i]["registrationId"])
+            assert confirmed.json()["stage"] == "VAULT_READY"
+            assert confirmed.json()["vaultLauncherId"] == reviews[i]["vaultLauncherId"]
+        assert not set(creations).intersection(rt.public_funding.heads("creation"))
+        await rt.fulfill_public_requests_once()
+        assert p.node.pushes == 2

@@ -49,7 +49,7 @@ class Node(Primary):
     async def get_mempool_items_by_coin_name(self, name):
         identity=bytes32.from_hexstr(name)
         return [item for item in (await self.client.get_all_mempool_items()).values()
-            if identity in {c.name() for c in item.spend_bundle.removals()}]
+            if identity in {c.name() for c in item.to_spend_bundle().removals()}]
     async def observe_exact_protocol_bundle(self, raw):
         bundle=SpendBundle.from_json_dict(raw)
         result={'provider':'local-full-node','observed_at':'synthetic','ambiguous_push':False}
