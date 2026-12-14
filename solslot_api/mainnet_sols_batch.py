@@ -58,10 +58,12 @@ async def active_batch_service(app, settings, provider, anchor):
         jobs.append(asyncio.create_task(index.run(), name='mainnet-sols-index'))
         jobs.append(asyncio.create_task(GenerationOperationReconciler(journal, provider).run(),
                                         name='mainnet-sols-settlement-readback'))
-        jobs.append(asyncio.create_task(GenerationSolsBatchObserver(book, index, journal, provider, settings).run(),
-                                        name='mainnet-sols-order-book'))
+        observer = GenerationSolsBatchObserver(book, index, journal, provider, settings)
+        app.state.generation_sols_observer = observer
+        jobs.append(asyncio.create_task(observer.run(), name='mainnet-sols-order-book'))
         yield
     finally:
+        app.state.generation_sols_observer = None
         for job in jobs:
             job.cancel()
         for job in jobs:

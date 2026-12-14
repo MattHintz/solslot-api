@@ -31,8 +31,11 @@ def runtime(request,settings):
     return book
 
 
-def require_payment_route(book, asset):
-    catalog = book.catalog()
+def require_payment_route(book, asset, *, state=None, settings=None):
+    catalog = book.catalog() or {}
+    if getattr(settings, 'network', None) == 'mainnet':
+        from .generation_sols_projection import checked_price
+        checked_price(state, settings, book, catalog, asset, int(time.time()))
     proof = (catalog.get('signedPricesByAsset') or {}).get('0x' + (asset or bytes32.zeros).hex())
     now = int(time.time())
     checked = catalog.get('lastCheckedAt')
@@ -63,12 +66,17 @@ def batch_capability(request:Request,settings:Annotated[Settings,Depends(get_set
         fresh = (bool(catalog.get('ready')) and type(checked) is int
                  and 0 <= now - checked <= 45)
         if settings.network == 'mainnet':
+            from .generation_sols_projection import require_projection
+            require_projection(request.app.state, settings, book, catalog, now)
             fresh = (fresh and settings.mainnet_confirmed_admin_only
                      and getattr(getattr(request.app.state, 'protocol_submitter', None), 'mainnet_sols_batch', False))
-    except (ValueError,AttributeError):fresh=False
+    except (ValueError,AttributeError,sqlite3.Error,OSError):fresh=False
     if settings.network == 'mainnet' and catalog:
         catalog = {key: catalog[key] for key in ('generationId', 'ready', 'lastCheckedAt',
             'errorCode', 'inventory', 'nativePaymentReady', 'approvedPaymentAssets') if key in catalog}
+        if not fresh:
+            catalog.update(ready=False, nativePaymentReady=False, approvedPaymentAssets=[], inventory=[],
+                           errorCode=catalog.get('errorCode') or 'SOLS_PAYMENT_PRICE_UNAVAILABLE')
     return {'generationId':settings.deployment_generation_id,'network':settings.network,'purpose':'MAINNET' if settings.network == 'mainnet' else 'TEST_ONLY',
         'enabled':bool(settings.network in AGG_SIG_ME_DATA and settings.generation_sols_batch_enabled and fresh
             and book.generation_id==settings.deployment_generation_id),
@@ -99,13 +107,16 @@ async def review_offer(body:ReviewOffer,request:Request,settings:Annotated[Setti
             offered=offer.get_offered_amounts()
             if len(offered)!=1:raise ValueError('SOLS_OFFER_PAYMENT_CHANGED')
             asset=next(iter(offered));destination=requested[0].puzzle_hash
-            require_payment_route(book, asset)
+            require_payment_route(book, asset, state=request.app.state, settings=settings)
             order=inspect_buyer_offer(offer,generation=book.generation,sols_asset=book.sols_asset,
                 sols_driver=chia_cat_driver(book.sols_asset),payment_asset=asset,
                 destination_inner_hash=destination,approved_payment_assets=book.approved_assets)
             verify_order_signature(offer, additional_data=AGG_SIG_ME_DATA[settings.network])
             if (await provider.get_network_info_primary()).get('network_name') != settings.network:raise ValueError('SOLS_NETWORK_CHANGED')
             for coin in external_inputs(offer):await unspent(provider,coin)
+            # The node reads can outlive the signed price or observer snapshot.
+            if settings.network == 'mainnet':
+                require_payment_route(book, asset, state=request.app.state, settings=settings)
             return {'generationId':book.generation_id,'orderId':'0x'+order.order_id.hex(),
                 'paymentAsset':'0x'+asset.hex() if asset else None,'paymentAmount':str(order.payment_amount),
                 'solsAmount':str(order.sols_amount),'destination':'0x'+destination.hex(),
@@ -132,7 +143,8 @@ async def place_offer(body:PlaceOffer,request:Request,settings:Annotated[Setting
             existing=book.existing_receipt(offer,body.receipt_key)
             if existing:return existing
             require_order_policy(book)
-            require_payment_route(book, bytes32.from_hexstr(body.payment_asset) if body.payment_asset else None)
+            asset = bytes32.from_hexstr(body.payment_asset) if body.payment_asset else None
+            require_payment_route(book, asset, state=request.app.state, settings=settings)
             if (await provider.get_network_info_primary()).get('network_name') != settings.network:raise ValueError('SOLS_NETWORK_CHANGED')
             from solslot_puzzles.generation_batch_orders import inspect_buyer_offer
             from solslot_puzzles.primary_purchase_v2_driver import chia_cat_driver
@@ -141,6 +153,9 @@ async def place_offer(body:PlaceOffer,request:Request,settings:Annotated[Setting
                 destination_inner_hash=bytes32.from_hexstr(body.destination),approved_payment_assets=book.approved_assets)
             verify_order_signature(offer, additional_data=AGG_SIG_ME_DATA[settings.network])
             for coin in external_inputs(offer):await unspent(provider,coin)
+            # The node reads can outlive the signed price or observer snapshot.
+            if settings.network == 'mainnet':
+                require_payment_route(book, asset, state=request.app.state, settings=settings)
             return book.place(offer,payment_asset=bytes32.from_hexstr(body.payment_asset) if body.payment_asset else None,
                 destination=bytes32.from_hexstr(body.destination),now=int(time.time()),receipt_key=body.receipt_key)
     except (ValueError,OSError,TimeoutError,RuntimeError,sqlite3.Error) as exc:raise public_error(exc) from exc
@@ -157,6 +172,9 @@ def order_status(identity:Identity,request:Request,settings:Annotated[Settings,D
             journal = getattr(request.app.state, 'generation_operations', None)
             if journal and receipt['operationId']:
                 operation = journal.status(receipt['operationId'])
+                if settings.network == 'mainnet':
+                    from .sols_delivery_receipt import confirmed_delivery
+                    receipt.update(confirmed_delivery(receipt, operation, book.sols_asset))
                 if operation['stage'] == 'CONFIRMED' and operation['transactionId'] == receipt['transactionId']:
                     review = operation.get('review') or {}
                     for buyer in review.get('buyers', []):

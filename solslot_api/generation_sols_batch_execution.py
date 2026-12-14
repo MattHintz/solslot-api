@@ -161,6 +161,11 @@ async def resolve_batch(claim,*,settings,anchor,provider,clock=time.time,signatu
         if transition.statute_kind:records[transition.statute_kind]=transition.statute_records
     allowed=active_batch_cats(settings, pool, records['ROUTE'])
     approved=frozenset(allowed)
+    if settings.network == 'mainnet':
+        from .generation_sols_batch_assets import MAINNET_SOLS_TENDERS
+        if (price.round.network != 'mainnet'
+                or any(b.payment_asset not in MAINNET_SOLS_TENDERS for b in claim.buyers)):
+            raise ValueError('BATCH_PAYMENT_ASSET_PRICE_OR_ROUTE_CHANGED')
     orders=[];inputs=[]
     for buyer in claim.buyers:
         asset=bytes32.from_hexstr(buyer.payment_asset) if buyer.payment_asset else None

@@ -383,7 +383,7 @@ async def submit_saved_operation(journal, identity, submitter, *, clock, selecti
     return journal.status(identity)
 
 
-async def prove_mainnet_batch_outputs(provider, bundle_json, confirmed_height):
+async def prove_mainnet_batch_outputs(provider, bundle_json, confirmed_height, *, review=None):
     """Verify every persistent output from the already matched settlement block."""
     import asyncio
     from .generation_coin_evidence import read_confirmed_coin
@@ -392,6 +392,9 @@ async def prove_mainnet_batch_outputs(provider, bundle_json, confirmed_height):
     outputs = [coin for coin in bundle.additions() if coin.name() not in spent]
     if type(confirmed_height) is not int or confirmed_height <= 0 or not outputs:
         raise ValueError('SOLS batch confirmation has no provable outputs')
+    if review is not None:
+        from .sols_delivery_receipt import verify_funded_delivery
+        verify_funded_delivery(review, outputs)
     semaphore = asyncio.Semaphore(6)
 
     async def confirm(coin):
@@ -420,7 +423,8 @@ async def reconcile_saved_operation(journal, identity, provider, *, clock):
                 raise ValueError('operation reconciliation requires the configured primary Chia network')
             receipt = await provider.observe_exact_protocol_bundle(document['spendBundle'])
             if journal.network == 'mainnet' and receipt and receipt['status'] == 'CONFIRMED':
-                await prove_mainnet_batch_outputs(provider, document['spendBundle'], receipt['confirmed_height'])
+                await prove_mainnet_batch_outputs(provider, document['spendBundle'], receipt['confirmed_height'],
+                                                  review=journal.status(identity)['review'])
         if receipt is None:
             journal.fail(identity, 'RECONCILIATION_REQUIRED', int(clock()))
         else:

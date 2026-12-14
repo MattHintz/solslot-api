@@ -28,6 +28,7 @@ class GenerationSolsBatchObserver:
     def __init__(self,book,index,journal,provider,settings,*,clock=time.time):
         self.book,self.index,self.journal,self.provider,self.settings,self.clock=book,index,journal,provider,settings,clock
         self.cursor=0
+        self.published_evidence = self.published_catalog = None
 
     async def run_once(self):
         now=int(self.clock());active=False
@@ -51,6 +52,7 @@ class GenerationSolsBatchObserver:
                 continue
         evidence=self.index.evidence if self.index.verified else None
         if evidence is None:
+            self.published_evidence = self.published_catalog = None
             self.book.save_catalog({'generationId':self.book.generation_id,'ready':False,'lastCheckedAt':now,
                 'errorCode':'GENERATION_CHAIN_NOT_READY','inventory':[]});return active
         pools=[history for history in evidence.economic_components.values() if isinstance(history.state,GenerationPool)]
@@ -86,14 +88,20 @@ class GenerationSolsBatchObserver:
             waiting = self.book.waiting(512)
             for price in catalog.values():
                 matches.extend(suggest_matches(waiting, rows, price, limit=1))
-        self.book.save_catalog({'generationId':self.book.generation_id,'ready':ready,
+        document = {'generationId':self.book.generation_id,'ready':ready,
             'feePolicy':fees, 'lastCheckedAt':now,'errorCode':error,'inventory':rows,
             'signedPrice':catalog.get(h(bytes32.zeros)), 'signedPricesByAsset':catalog, 'suggestedMatches':matches,
             'anchorHash':self.settings.generation_chain_anchor_hash,'registryCoinId':h(evidence.registry.current.coin.name()),
             'poolCoinId':h(pools[0].current.coin.name()),'statutesCoinId':h(statutes[0].current.coin.name()),
             'nativePaymentReady':h(bytes32.zeros) in catalog,
             'approvedPaymentAssets':[{'assetId':h(asset),'decimals':decimals} for asset,decimals in assets.items()
-                                     if h(asset) in catalog]})
+                                     if h(asset) in catalog]}
+        if self.settings.network == 'mainnet' and (
+                not self.index.verified or self.index.evidence is not evidence):
+            raise ValueError('SOLS_AUTHORITIES_CHANGED')
+        self.book.save_catalog(document)
+        self.published_catalog = document
+        self.published_evidence = evidence
         return active
 
     def price_catalog(self, source, assets, maximum_age, now):
@@ -106,6 +114,8 @@ class GenerationSolsBatchObserver:
         for asset, decimals in {bytes32.zeros:12, **assets}.items():
             try:
                 value = load_authorized_oracle_round(self.settings, asset_id=asset, now=now)
+                if value.round.network != self.settings.network:
+                    continue
                 proof = value.public_evidence()
                 proof['signatures'] = proof['signatures'][:2]
                 signed_price(proof).verify(keys, asset=asset, decimals=decimals,
@@ -121,6 +131,7 @@ class GenerationSolsBatchObserver:
             try:
                 async with asyncio.timeout(60):interval=5 if await self.run_once() else 30
             except (ValueError,KeyError,TypeError,OSError,RuntimeError,TimeoutError,sqlite3.Error) as exc:
+                self.published_evidence = self.published_catalog = None
                 logger.warning('Sols batch observer unavailable (%s)',type(exc).__name__)
                 try:
                     self.book.save_catalog({'generationId':self.book.generation_id,'ready':False,
