@@ -80,6 +80,26 @@ class CustomerCreationPolicy:
                 raise ValueError('public registration requires a finite, exact Mainnet allocation')
         return self
 
+def _preview_candidates(available, *, bindings, owner, auth_type, preview, now):
+    """Rank only unheld public inputs. Unsigned previews never reserve a coin.
+
+    Rendezvous hashing keeps the relative order stable across restarts and
+    changes to the other inputs. Prefer a valid prior preview, even if another
+    coin has since become available. The caller still verifies each coin.
+    """
+    preferred = None
+    if (preview is not None and preview.bindings == bindings
+            and preview.owner == owner and preview.auth_type == auth_type
+            and now < preview.expires_at):
+        preferred = '0x' + preview.funding_coin_id.hex()
+    prefix = b'solslot-public-preview-v1/' + auth_type.encode() + b'/' + owner.encode() + b'/'
+
+    def rank(coin):
+        return coin != preferred, hashlib.sha256(prefix + coin.encode('ascii')).digest(), coin
+
+    return sorted(available, key=rank)
+
+
 class GenerationCustomerRuntime:
     def __init__(self,*,settings,index,provider,store,journal,registry,faucet=None,policy=None,submitter=None,clock=time.time, public_funding=None, genesis_vaults=None):
         self.settings,self.index,self.provider=settings,index,provider
@@ -172,7 +192,11 @@ class GenerationCustomerRuntime:
                 heads = self.public_funding.heads('creation') if self.public_funding else {}
                 available = set(heads) if self.public_funding else self.policy.allowed_parent_ids
                 if self.public_funding and available and available <= held:raise busy()
-                for identity in sorted(available-held):
+                candidates = (_preview_candidates(
+                    available - held, bindings=b, owner=owner, auth_type=auth_type,
+                    preview=preview, now=now,
+                ) if self.public_funding else sorted(available - held))
+                for identity in candidates:
                     raw=await self.provider.get_coin_record_by_name_primary(identity)
                     try:coin=_funding_coin(raw,identity)
                     except ValueError:continue
