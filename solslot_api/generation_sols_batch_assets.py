@@ -7,13 +7,18 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, model_v
 Digest = Annotated[StrictStr, Field(pattern=r"^0x[0-9a-f]{64}$")]
 
 
-# Token names never authorize payment. These IDs identify the reviewed Chia CATs.
-MAINNET_BATCH_CAT_IDS = frozenset({
-    "0xae1536f56760e471ad85ead45f00d680ff9cca73b8cc3407be778f1c0c606eac",  # Bytecash
+# The policy reader also recognizes historical deployments. Only the three
+# reviewed local CATs below are eligible for new Mainnet batch settlements.
+MAINNET_SOLS_TENDERS = frozenset({
     "0xbbb51b246fbec1da1305be31dcf17151ccd0b8231a1ec306d7ce9f5b8c742b9e",  # Ethereum USDC
     "0xfa4a180ac326e67ea289b869e3448256f6af05721f7cf934cb9901baa6b7a99d",  # Base USDC
     "0x634f9f0de1a6c39a2189948b8e61b6852fbf774f73b0e36e143e841c49a0798c",  # Ethereum USDT
 })
+
+
+MAINNET_BATCH_CAT_IDS = MAINNET_SOLS_TENDERS | {
+    "0xae1536f56760e471ad85ead45f00d680ff9cca73b8cc3407be778f1c0c606eac",  # Bytecash
+}
 
 
 class BatchCatAsset(BaseModel):
@@ -75,6 +80,26 @@ def configured_batch_cats(settings, pool):
 def active_batch_cats(settings, pool, routes):
     """Require one active local settlement route per configured CAT with exactly its reviewed units."""
     configured = configured_batch_cats(settings, pool)
+    if settings.network == "mainnet":
+        from chia.types.blockchain_format.program import Program
+        from solslot_puzzles.protocol_statutes_v1 import BridgeRoute
+
+        # A local settlement CAT is distinct from the EVM deposit or bridge
+        # receipt. Reject shadow routes sharing either the route ID or asset.
+        records = tuple(routes)
+        if any(type(row) is not BridgeRoute for row in records):
+            return {}
+        result = {}
+        for asset, precision in configured.items():
+            if "0x" + asset.hex() not in MAINNET_SOLS_TENDERS or precision != 3:
+                continue
+            key = Program.to([b"SOLSLOT_SUNNYMEADE_LOCAL_CAT_V1", pool.generation, asset]).get_tree_hash()
+            exact = BridgeRoute(key, pool.generation, pool.generation, asset, asset, precision, 1)
+            peers = [row for row in records if row.route_id == key or row.asset_id == asset]
+            if (peers == [exact] and type(peers[0].active) is int
+                    and type(peers[0].decimals) is int):
+                result[asset] = precision
+        return result
     candidates = {}
     for r in routes:
         if (

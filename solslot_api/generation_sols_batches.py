@@ -26,6 +26,7 @@ from .generation_storage import connect_generation_sqlite, generation_path, admi
 from .generation_operations import canonical, submit_saved_operation
 
 MAX_ORDERS = 512
+_TERMINAL_ORDER_STAGES = ("FILLED", "REMOVED_FROM_MATCHING", "EXPIRED", "INPUT_SPENT")
 MAX_RETAINED_BYTES = 128 * 1024 * 1024
 
 
@@ -173,7 +174,10 @@ class GenerationSolsOrderBook:
             row = db.execute('SELECT * FROM sols_orders WHERE order_id=?', (identity,)).fetchone()
             completion=db.execute('SELECT transaction_id,confirmed_height FROM sols_order_completions WHERE order_id=?',(identity,)).fetchone()
         if row is None: raise ValueError('ORDER_NOT_FOUND')
-        return {'generationId': self.generation_id, 'orderId': identity, 'stage': row['stage'],
+        return self._receipt(row, completion)
+
+    def _receipt(self, row, completion):
+        return {'generationId': self.generation_id, 'orderId': row['order_id'], 'stage': row['stage'],
             'paymentAsset': row['asset'], 'paymentAmount': row['payment'], 'solsAmount': row['sols'],
             'destinationInnerHash': row['destination'], 'expiresAt': row['expires_at'],
             'operationId': row['operation_id'], 'errorCode': row['error_code'],
@@ -197,8 +201,14 @@ class GenerationSolsOrderBook:
     def waiting(self,limit=32):
         if type(limit) is not int or not 1<=limit<=512:raise ValueError('ORDER_LIST_LIMIT_INVALID')
         with self.db() as db:
-            rows=db.execute("SELECT order_id FROM sols_orders WHERE stage='WAITING_FOR_MATCH' AND operation_id IS NULL ORDER BY received_at,order_id LIMIT ?",(limit,)).fetchall()
-        return tuple(self.status(row[0]) for row in rows)
+            # One snapshot, no offer blobs and no per-order database reopens.
+            rows = db.execute(
+                "SELECT order_id, stage, asset, payment, sols, destination, expires_at, "
+                "operation_id, error_code, last_checked_at FROM sols_orders "
+                "WHERE stage='WAITING_FOR_MATCH' AND operation_id IS NULL "
+                "ORDER BY received_at, order_id LIMIT ?", (limit,)
+            ).fetchall()
+        return tuple(self._receipt(row, None) for row in rows)
 
     def linked_operation(self,identities,journal):
         """Recover saved execution before any pricing, building or signing."""
@@ -267,6 +277,8 @@ class GenerationSolsOrderBook:
 
     async def check_inputs(self, identity, *, provider, journal, now):
         saved = self.status(identity)
+        if saved['stage'] in _TERMINAL_ORDER_STAGES:
+            return saved
         # An authoritative confirmed exact bundle wins over a competing wallet
         # cancellation. A generic spent flag is never proof of a successful fill.
         operation=journal.status(saved['operationId']) if saved['operationId'] else None
@@ -289,11 +301,14 @@ class GenerationSolsOrderBook:
             if stage == 'WAITING_FOR_MATCH' and saved['expiresAt'] is not None and saved['expiresAt'] <= now:
                 stage, error = 'EXPIRED', 'ORDER_EXPIRED'
         with self.db(write=True) as db:
-            # FILLED is monotonic, and a concurrently saved operation must not
-            # be erased by a stale read or network response.
-            db.execute('UPDATE sols_orders SET stage=?,error_code=?,last_checked_at=? WHERE order_id=? '
-                "AND stage!='FILLED' AND operation_id IS ?", (stage, error, now, identity, saved['operationId']))
-            if stage=='FILLED' and operation:
+            # A late RPC result must never requeue a removed/expired order or
+            # overwrite a newer operation. Confirmations use the same guard.
+            changed = db.execute(
+                'UPDATE sols_orders SET stage=?,error_code=?,last_checked_at=? '
+                'WHERE order_id=? AND stage=? AND operation_id IS ?',
+                (stage, error, now, identity, saved['stage'], saved['operationId']),
+            ).rowcount
+            if changed and stage=='FILLED' and operation:
                 if not operation.get('transactionId') or not operation.get('confirmedHeight'):
                     raise ValueError('ORDER_CONFIRMATION_EVIDENCE_MISSING')
                 db.execute('INSERT OR IGNORE INTO sols_order_completions VALUES (?,?,?)',
@@ -338,6 +353,17 @@ class GenerationSolsOrderBook:
             for buyer, order, change in zip(document['buyers'], settlement.batch.orders, settlement.buyer_change, strict=True):
                 buyer['changeAmount'] = str(change)
                 buyer['netPaymentAmount'] = str(order.payment_amount - change)
+        if self.network == 'mainnet' and settlement.batch.payment_asset is not None:
+            from .sols_delivery_receipt import delivery_rows, hx
+            document['solsDeliveryAsset'] = hx(self.sols_asset)
+            document['solsPaymentAsset'] = hx(settlement.batch.payment_asset)
+            if (document['paymentDecimals'] != 3 or any(change < 0 for change in settlement.buyer_change)
+                    or sum(int(b['netPaymentAmount']) for b in document['buyers'])
+                       != sum(r.total_payment for r in settlement.routings)):
+                raise ValueError('SOLS_NET_CHARGE_MISMATCH')
+            proofs = delivery_rows(settlement, self.sols_asset)
+            for buyer, proof in zip(document['buyers'], proofs, strict=True):
+                buyer.update(proof)
         digest='0x'+sha256(canonical(document).encode()).hexdigest()
         # Hold the order-book write claim through the local journal commit.
         # A concurrent matcher cannot prepare another operation for these
