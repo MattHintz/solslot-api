@@ -24,7 +24,7 @@ from tests.test_generation_sols_orders import DEST, GEN, SOLS, h, offer
 from tests.test_validator_app import _settings
 
 
-def test_mainnet_book_accepts_mainnet_signature_and_rejects_the_same_offer_from_testnet(tmp_path):
+def test_mainnet_domain_rejects_testnet_and_launch_book_rejects_even_signed_native_tenders(tmp_path):
     test_offer = offer()
     spends = test_offer._bundle.coin_spends
     key = calculate_synthetic_secret_key(AugSchemeMPL.key_gen(b'S'*32), DEFAULT_HIDDEN_PUZZLE_HASH)
@@ -42,10 +42,13 @@ def test_mainnet_book_accepts_mainnet_signature_and_rejects_the_same_offer_from_
     path = str(tmp_path/'order.sqlite3')
     book = GenerationSolsOrderBook(path, GEN, SOLS, signature_data=domain, network='mainnet')
     with pytest.raises(ValueError, match='ORDER_SIGNATURE_INVALID'):
-        book.place(test_offer, payment_asset=None, destination=DEST, now=1000)
+        verify_order_signature(test_offer, additional_data=domain)
     with pytest.raises(ValueError, match='ORDER_SIGNATURE_INVALID'):
         verify_order_signature(mainnet_offer)
-    assert book.place(mainnet_offer, payment_asset=None, destination=DEST, now=1000)['stage'] == 'WAITING_FOR_MATCH'
+    verify_order_signature(mainnet_offer, additional_data=domain)
+    with pytest.raises(ValueError, match='SOLS_ASSET_NOT_SELECTED'):
+        book.place(mainnet_offer, payment_asset=None, destination=DEST, now=1000)
+    assert not book.waiting()
     with pytest.raises(GenerationStorageError):
         GenerationSolsOrderBook(path, GEN, SOLS)
 

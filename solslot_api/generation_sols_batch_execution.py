@@ -162,10 +162,17 @@ async def resolve_batch(claim,*,settings,anchor,provider,clock=time.time,signatu
     allowed=active_batch_cats(settings, pool, records['ROUTE'])
     approved=frozenset(allowed)
     if settings.network == 'mainnet':
+        from .sunnymeade_value import require_one
+        require_one(claim.primary_coin_ids)
+        from .sunnymeade_sols import active_valuation, eligible_edition, check_source
+        from .sunnymeade_close import check_history
+        check_history(sh)
+        mark = active_valuation(pool, statute, records['COLLECTION'], evidence.governance.state, now)
+        if claim.expires_at > mark.valid_until or price.round.network != 'mainnet':
+            raise ValueError('SOLS_BATCH_WINDOW_CHANGED')
         from .generation_sols_batch_assets import MAINNET_SOLS_TENDERS
-        if (price.round.network != 'mainnet'
-                or any(b.payment_asset not in MAINNET_SOLS_TENDERS for b in claim.buyers)):
-            raise ValueError('BATCH_PAYMENT_ASSET_PRICE_OR_ROUTE_CHANGED')
+        if any(b.payment_asset not in MAINNET_SOLS_TENDERS for b in claim.buyers):
+            raise ValueError('SOLS_ASSET_NOT_SELECTED')
     orders=[];inputs=[]
     for buyer in claim.buyers:
         asset=bytes32.from_hexstr(buyer.payment_asset) if buyer.payment_asset else None
@@ -180,6 +187,8 @@ async def resolve_batch(claim,*,settings,anchor,provider,clock=time.time,signatu
     wanted={bytes32.from_hexstr(v) for v in claim.primary_coin_ids};items=[];lineages=[]
     for transition in mh.transitions:
         if transition.edition is None:continue
+        if settings.network == 'mainnet' and not eligible_edition(transition.edition, pool):
+            continue
         for original in transition.before.inventories(transition.edition):
             # Source selection uses the initial coin or a returned available
             # successor. Missing/sold/reserved sources cannot be selected.
@@ -193,6 +202,11 @@ async def resolve_batch(claim,*,settings,anchor,provider,clock=time.time,signatu
     for transition in ph.transitions:
         if transition.inventory is not None:inventory=transition.inventory
     pool.economics.validate(inventory)
+    if settings.network == 'mainnet':
+        from .sunnymeade_reserve_guard import require_collected_inventory
+        require_collected_inventory(evidence.governance.state, inventory)
+        for item in items:
+            check_source(item.terms, mark, pool, inventory)
     config=pool.config()
     custody=reserve_inner(generation=pool.generation,registry_id=pool.registry_id,pool_id=pool.launcher_id,
         component_id=pool.component_id,pool_kernel_version=config.kernel_version)

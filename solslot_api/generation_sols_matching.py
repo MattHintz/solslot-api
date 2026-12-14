@@ -64,3 +64,13 @@ def suggest_matches(orders,inventory,price,*,limit=4):
         if len(selected) == 32:
             break
     return result
+
+
+def next_primary_match(waiting, inventory, prices):
+    """One shared pool tip. Prefer the earliest completable candidate across assets."""
+    by_id = {order['orderId']: i for i, order in enumerate(waiting)}
+    possible = [match for price in prices.values()
+                for match in suggest_matches(waiting, inventory[:1], price, limit=1)]
+    if not possible:
+        return []
+    return [min(possible, key=lambda item: max(by_id[i] for i in item['orderIds']))]

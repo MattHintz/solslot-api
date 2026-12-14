@@ -1578,6 +1578,8 @@ class Settings(BaseSettings):
     # Only a separately approved, verified generation deployment may enable
     # native operation dispatch. Preparation/status never imply this consent.
     generation_sols_batch_enabled: bool=False
+    sunnymeade_joint_receipt_path: Optional[str] = None
+    sunnymeade_joint_verifier_hex: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     generation_sols_batch_cat_policy: BatchCatPolicy | None = None
     generation_sols_orders_db_path: str='./state/generation-sols-orders.sqlite3'
     generation_execution_enabled: bool = False

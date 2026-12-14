@@ -84,6 +84,9 @@ def active_batch_cats(settings, pool, routes):
         from chia.types.blockchain_format.program import Program
         from solslot_puzzles.protocol_statutes_v1 import BridgeRoute
 
+        from .sunnymeade_issuance.mint_preflight import GENERATION
+        if settings.deployment_generation_id != GENERATION:
+            return {}
         # A local settlement CAT is distinct from the EVM deposit or bridge
         # receipt. Reject shadow routes sharing either the route ID or asset.
         records = tuple(routes)
