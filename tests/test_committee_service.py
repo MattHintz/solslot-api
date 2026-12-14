@@ -57,6 +57,19 @@ def test_registration_remains_read_only(tmp_path,writer,reader):
         with proxy._db(write=True):pass
 
 
+def test_committee_operation_reader_never_adopts_batch_authority(tmp_path):
+    generation = configured().deployment_generation_id
+    customer = GenerationOperationJournal(str(tmp_path/'registration.db'), generation, network='mainnet')
+    reader = service.Operations(customer.path, generation)
+    reader._check_mainnet_kind('CREATE_CUSTOMER_VAULT')
+    with pytest.raises(ValueError, match='only a vault registration'):
+        reader._check_mainnet_kind('PRIMARY_SOLS_BATCH')
+    batch = GenerationOperationJournal(str(tmp_path/'batch.db'), generation, network='mainnet', sols_batch=True)
+    with pytest.raises(ValueError):
+        with service.Operations(batch.path, generation)._db():
+            pytest.fail('committee reader accepted the payment journal')
+
+
 def test_registry_has_no_migration_or_write_access(tmp_path):
     from solslot_api.generation_storage import generation_path
     from solslot_api.state import VaultRegistry, VaultRecord

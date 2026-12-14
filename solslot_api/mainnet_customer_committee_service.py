@@ -108,7 +108,8 @@ class Registration(Existing, GenerationCustomerStore):
 
 
 class Operations(Existing, GenerationOperationJournal):
-    pass
+    """Existing opens only the customer journal, without running writer initialization."""
+    sols_batch = False
 
 
 def create_app():
