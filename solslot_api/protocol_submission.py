@@ -89,10 +89,20 @@ class ProtocolBundleSubmitter:
         faucet: Faucet,
         policy: ProtocolFeePolicy,
         funding_store=None,
+        mainnet_sols_batch: bool = False,
     ) -> None:
         self.provider = provider
         self.faucet = faucet
         self.policy = policy
+        if type(mainnet_sols_batch) is not bool:
+            raise ValueError('Invalid SOLS funding selector')
+        batch_generation = getattr(funding_store, 'mainnet_sols_generation', None)
+        if mainnet_sols_batch != (batch_generation is not None):
+            raise ValueError('Mainnet SOLS funding and dispatch must have the same role')
+        if mainnet_sols_batch and (faucet.network != 'mainnet' or not policy.native_admission_enabled
+                                   or not policy.enabled or policy.native_admission_network != 'mainnet'):
+            raise ValueError('Mainnet batch dispatch requires native admission and durable funding')
+        self.mainnet_sols_batch = mainnet_sols_batch
         self._lock = asyncio.Lock()
         self._fee_coin_reservation_sources: list[
             Callable[[], Iterable[str | bytes]]
@@ -224,12 +234,16 @@ class ProtocolBundleSubmitter:
         primary record, no mempool spend, and a stable synced chain tip.
         """
         from .protocol_admission import admission_conditions, primary_admission_state
-        if (await self.provider.get_network_info_primary()).get('network_name') != 'testnet11':
-            raise ProtocolSubmissionError('Expiry reconciliation requires the primary Testnet11 node')
+        from .generation_coin_evidence import primary_network_matches
+        network = 'mainnet' if self.mainnet_sols_batch else 'testnet11'
+        if (network != self.faucet.network or network != self.policy.native_admission_network
+                or not primary_network_matches(await self.provider.get_network_info_primary(), network)):
+            raise ProtocolSubmissionError('Expiry reconciliation requires the configured primary Chia network')
         response = await self.provider.get_fee_estimate(target_times=[self.policy.target_seconds],
             spend_bundle=bundle.to_json_dict(), require_primary=True)
         height, _, _, peak_time = primary_admission_state(response)
-        conditions = admission_conditions(bundle, height, self.faucet.network)
+        conditions = admission_conditions(bundle, height, network, reviewed_network=self.policy.native_admission_network,
+                                          mainnet_sols_batch=self.mainnet_sols_batch)
         expiry = conditions.before_seconds_absolute
         if expiry is None or peak_time < int(expiry):
             raise ProtocolSubmissionError('Saved transaction is not proven expired on chain; its inputs remain reserved')
@@ -530,7 +544,8 @@ class ProtocolBundleSubmitter:
             if network == 'mainnet' and not primary_network_matches(await self.provider.get_network_info_primary(), network):
                 raise ProtocolSubmissionError('The primary node does not match the reviewed Mainnet genesis')
             height, used, capacity, peak_time = primary_admission_state(response)
-            conditions = admission_conditions(bundle, height, network, reviewed_network=self.policy.native_admission_network)
+            conditions = admission_conditions(bundle, height, network, reviewed_network=self.policy.native_admission_network,
+                                              mainnet_sols_batch=self.mainnet_sols_batch)
             require_absolute_admission(conditions, height=height, peak_time=peak_time)
             await require_relative_admission(conditions, bundle, provider=self.provider, height=height,
                                              peak_time=peak_time, network=network)

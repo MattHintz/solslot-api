@@ -377,15 +377,23 @@ def receipt(app,settings,order,state,requested=True):
 
 
 def historical(request,settings,vault,collection,purchase,owner):
+    return historical_for_owner(request,settings,vault,collection,purchase,owner.vault_record.auth_type,bytes(owner.vault_record.owner_pubkey))
+
+
+def historical_for_owner(request,settings,vault,collection,purchase,auth_type,public_key):
     if not Path(settings.payment_purchase_db_path).is_file():
         raise HTTPException(404,'Vault card order unavailable')
     store=VaultCardStore(settings.payment_purchase_db_path)
     order=store.get(purchase)
     if (not order or (vault,collection,settings.network,settings.stripe_mode,settings.stripe_account_id,
-                      settings.deployment_generation_id,owner.vault_record.auth_type,'0x'+bytes(owner.vault_record.owner_pubkey).hex())
+                      settings.deployment_generation_id,auth_type,'0x'+public_key.hex())
             !=(order.vault_launcher_id,order.collection_id,order.network,order.mode,order.account_id,
                order.generation_id,order.owner_auth_type,order.owner_key)):
         raise HTTPException(404,'Vault card order unavailable')
+    if settings.network=='mainnet':
+        if order.generation_anchor_hash!=settings.generation_chain_anchor_hash:
+            raise HTTPException(404,'Vault card order unavailable')
+        order.check()
     state=card_status(request.app,settings,order)
     if not state:
         if store.dispatch(purchase):

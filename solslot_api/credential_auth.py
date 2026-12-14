@@ -101,6 +101,7 @@ class VerifiedVaultSession:
 
 
 VAULT_SESSION_COOKIE = "solslot_vault_session_v2"
+MAINNET_BUYER_COOKIE = "solslot_mainnet_owner_session_v1"
 VAULT_SESSION_AUDIENCE = "solslot-credential-v2"
 VAULT_SESSION_ISSUER = "solslot-api"
 
@@ -155,13 +156,18 @@ def vault_session_fingerprint(session_id: str) -> str | None:
     return "0x" + hashlib.sha256(json.dumps(session_id, separators=(",", ":")).encode()).hexdigest()
 
 
-def verify_vault_session(
+def read_vault_session_claims(
     settings: Settings,
     request: Request,
     vault_launcher_id: str | None,
     *, allow_recovery: bool = False,
-) -> VerifiedVaultSession:
-    token = request.cookies.get(VAULT_SESSION_COOKIE)
+) -> dict[str, Any]:
+    """Verify signed proof and its scope before doing any vault or order lookup."""
+    buyer = getattr(settings, "mainnet_card_reconciliation_only", False)
+    if buyer and vault_launcher_id is None:
+        raise HTTPException(403, detail="A card receipt requires the selected vault.")
+    cookie = MAINNET_BUYER_COOKIE if buyer else VAULT_SESSION_COOKIE
+    token = request.cookies.get(cookie)
     authorization = request.headers.get("authorization", "")
     if not token and authorization.startswith("Bearer "):
         token = authorization.removeprefix("Bearer ").strip()
@@ -210,6 +216,18 @@ def verify_vault_session(
     scope = claims.get('scope', 'vault')
     if scope not in ('vault', 'relay_recovery') or (scope == 'relay_recovery' and not allow_recovery):
         raise HTTPException(status_code=403, detail='This session can only check retained relay receipts. Reconnect when writes are available.')
+    return claims
+
+
+def verify_vault_session(
+    settings: Settings,
+    request: Request,
+    vault_launcher_id: str | None,
+    *, allow_recovery: bool = False,
+) -> VerifiedVaultSession:
+    claims = read_vault_session_claims(settings, request, vault_launcher_id, allow_recovery=allow_recovery)
+    vault = claims["vaultLauncherId"]
+    scope = claims.get('scope', 'vault')
     record = require_vault_record(vault)
     expected_owner = (
         record.owner_evm_address.lower()
@@ -409,6 +427,13 @@ def issue_owner_challenge(
     vault = normalize_hex32(vault_launcher_id, "vaultLauncherId")
     _require_credential_action(settings, request.action, vault,current_customer_session=current_customer_session)
     record = require_vault_record(vault)
+    ledger = (get_current_customer_session_ledger(settings)
+              if current_customer_session and request.action == "session_login"
+              else get_credential_ledger(settings))
+    return _issue_bound_challenge(settings, vault, request, record, ledger)
+
+
+def _issue_bound_challenge(settings,vault,request,record,ledger):
     if record.auth_type == AUTH_TYPE_SECP256K1 and record.owner_evm_address:
         auth_type: Literal["evm", "chia_bls"] = "evm"
     elif record.auth_type == AUTH_TYPE_BLS:
@@ -420,9 +445,6 @@ def issue_owner_challenge(
         )
     payload_hash = credential_payload_hash(request.action, vault, request.payload)
     try:
-        ledger = (get_current_customer_session_ledger(settings)
-                  if current_customer_session and request.action == "session_login"
-                  else get_credential_ledger(settings))
         challenge = ledger.issue_owner_challenge(
             vault_launcher_id=vault,
             action=request.action,
@@ -462,10 +484,14 @@ def verify_owner_auth(
     vault = normalize_hex32(vault_launcher_id, "vaultLauncherId")
     _require_credential_action(settings, action, vault,current_customer_session=current_customer_session)
     record = require_vault_record(vault)
-    payload_hash = credential_payload_hash(action, vault, payload)
     ledger = (get_current_customer_session_ledger(settings)
               if current_customer_session and action == "session_login"
               else get_credential_ledger(settings))
+    return _verify_bound_challenge(settings, vault, action, payload, owner_auth, record, ledger)
+
+
+def _verify_bound_challenge(settings,vault,action,payload,owner_auth,record,ledger):
+    payload_hash = credential_payload_hash(action, vault, payload)
     challenge = ledger.get_owner_challenge(owner_auth.challengeId)
     if challenge is None:
         raise HTTPException(status_code=409, detail="Owner challenge is unknown or consumed.")

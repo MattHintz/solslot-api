@@ -162,23 +162,32 @@ def load_generation_read_anchor(settings, *, include_mainnet=False) -> Generatio
 
 
 class GenerationIndexStore:
-    def __init__(self,path,generation_id,anchor_hash,*,network='testnet11'):
+    def __init__(self,path,generation_id,anchor_hash,*,network='testnet11',sols_batch=False):
         from .generation_context import generation_bytes
         generation_bytes(generation_id);generation_bytes(anchor_hash)
-        if network not in ('testnet11', 'mainnet'):
-            raise ValueError('unsupported generation index network')
         self.network = network
+        self.sols_batch = sols_batch
         self.generation_id,self.anchor_hash=generation_id,anchor_hash
-        self.path=self.initialize_storage(path,generation_id,network=network)
+        self.path=self.initialize_storage(path,generation_id,network=network,sols_batch=sols_batch)
 
     @staticmethod
-    def initialize_storage(path,generation_id,*,network='testnet11'):
+    def _storage_role(network, sols_batch):
+        if network not in ('testnet11', 'mainnet'):
+            raise ValueError('unsupported generation index network')
+        if type(sols_batch) is not bool or (sols_batch and network != 'mainnet'):
+            raise ValueError('SOLS batch index requires an explicit Mainnet profile')
+        if sols_batch:
+            return dict(generation_network=network, sols_batch_role='index')
+        return dict(generation_network=network, allow_mainnet=network == 'mainnet')
+
+    @staticmethod
+    def initialize_storage(path,generation_id,*,network='testnet11',sols_batch=False):
         from .generation_context import generation_bytes
         generation_bytes(generation_id)
+        role = GenerationIndexStore._storage_role(network, sols_batch)
         path=generation_path(path,generation_id)
         Path(path).parent.mkdir(parents=True,exist_ok=True,mode=0o700)
-        with closing(connect_generation_sqlite(path,timeout=5,generation_id=generation_id,
-                generation_network=network,allow_mainnet=True)) as con,con:
+        with closing(connect_generation_sqlite(path,timeout=5,generation_id=generation_id,**role)) as con,con:
             con.execute('CREATE TABLE IF NOT EXISTS generation_index_cache ('
                 'anchor_hash TEXT PRIMARY KEY,payload TEXT,checked_at INTEGER,last_attempt_at INTEGER NOT NULL,'
                 'error_code TEXT)')
@@ -186,7 +195,7 @@ class GenerationIndexStore:
 
     def _connect(self):
         return connect_generation_sqlite(self.path,timeout=5,generation_id=self.generation_id,
-                                         generation_network=self.network,allow_mainnet=True)
+                                         **self._storage_role(self.network, self.sols_batch))
 
     def save(self,payload,now):
         if payload.get('generationId')!=self.generation_id or payload.get('network')!=self.network or payload.get('checkedAt')!=now:

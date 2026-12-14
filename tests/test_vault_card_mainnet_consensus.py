@@ -214,6 +214,27 @@ def test_offline_mainnet_inventory_and_card_receipt(version,qty,price):
         amount=1,label='vault deed') for i in items]
     payouts=_batch_settlement_outputs(coin,tuple(items),final,graph,
         result_puzzle_hash=receipt.result_authorization_puzzle_hash)
+    if qty == 2:
+        from solslot_api.stripe_delivery_worker import mainnet_card_outputs, StripeDeliveryManualReview
+        order = SimpleNamespace(network='mainnet', mode='live', batch=purchase_batch_to_json(batch),
+            original_coin_ids=tuple(hex_id(i.transition.spend.coin.name()) for i in items),
+            reserved_coin_ids=tuple(hex_id(i.deed_coin.name()) for i in items),
+            primary_proceeds_puzzle_hash=hex_id(digest('primary proceeds')))
+        op = SimpleNamespace(purchase_id=hex_id(batch.purchase_id), receipt_hash=hex_id(receipt.receipt_hash),
+                             receipt_coin_id=hex_id(coin.name()), signer_indices=(0, 1))
+        def outputs():
+            return mainnet_card_outputs(order, batch, receipt_terms, op, final)
+        assert outputs() == (tuple(hex_id(c.name()) for c in received), tuple(hex_id(c.name()) for c in payouts))
+        op.signer_indices = (1, 2)
+        with pytest.raises(StripeDeliveryManualReview, match='receipt or signers'):
+            outputs()
+        op.signer_indices = (0, 1)
+        order.reserved_coin_ids = order.reserved_coin_ids[::-1]
+        with pytest.raises(StripeDeliveryManualReview, match='reserved deed'):
+            outputs()
+        order.original_coin_ids = order.original_coin_ids[::-1]
+        with pytest.raises(StripeDeliveryManualReview, match='launcher changed'):
+            outputs()
     assert all(p.puzzle_hash==digest('primary proceeds') and p.amount==1 for p in payouts)
     assert len({c.name() for c in (*received,*payouts)})==2*qty
     assert not set(c.name() for c in (*received,*payouts)).intersection(c.name() for c in final.removals())

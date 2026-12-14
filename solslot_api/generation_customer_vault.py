@@ -16,7 +16,7 @@ from chia_rs.sized_ints import uint64
 from solslot_puzzles.generation_vault import vault_inner
 from solslot_puzzles.vault_driver import DEFAULT_IDENTITY_ATTEST_ROOT,one_leaf_merkle_root
 from .vault_chain_evidence import read_vault_coin
-from .generation_coin_evidence import primary_network_matches
+from .native_admin_identity import check_primary_network
 from .generation_registry_evidence import _spend
 
 MAX_CURRENT_VAULT_HISTORY=512
@@ -55,11 +55,10 @@ class CurrentCustomerVault:
             'bridgeCoinId':h(self.bridge_coin_id) if self.bridge_coin_id else None,'stampHeight':self.stamp_height}
 
 
-async def trace_current_customer_vault(*,bindings,launcher,owner_pubkey,auth_type,initial_coin,provider):
+async def trace_current_customer_vault(*,bindings,launcher,owner_pubkey,auth_type,initial_coin,provider,network=None):
     """Internal primitive: caller first proves this registration's creation."""
-    bindings.validate()
-    if not primary_network_matches(await provider.get_network_info_primary(), bindings.network):
-        raise ValueError('CURRENT_CUSTOMER_VAULT_NETWORK_CHANGED')
+    bindings.validate(network)
+    await check_primary_network(provider, bindings.network)
     if not isinstance(launcher,bytes32) or initial_coin.parent_coin_info!=launcher:
         raise ValueError('CURRENT_CUSTOMER_VAULT_ORIGIN_CHANGED')
     def inner(root):
@@ -138,7 +137,7 @@ async def resolve_registered_customer_vault(identity,*,store,journal,settings,in
         owner_pubkey=owner,auth_type=auth,initial_coin=initial,provider=provider)
 
 
-async def resolve_native_identity_vault(*,bindings,launcher,provider):
+async def resolve_native_identity_vault(*,bindings,launcher,provider,network=None):
     """Independent validator proof; imports no API registry or saved receipt.
 
     A stamped vault reveals its original native custody preimage on chain.
@@ -147,14 +146,13 @@ async def resolve_native_identity_vault(*,bindings,launcher,provider):
     signed current registration; this is not a historical-vault import path.
     """
     from chia.wallet.puzzles.singleton_top_layer_v1_1 import SINGLETON_LAUNCHER_HASH
-    bindings.validate()
+    bindings.validate(network)
     if not isinstance(launcher,bytes32) or launcher==bytes32.zeros:
         raise ValueError('CURRENT_ID_NATIVE_VAULT_LAUNCHER_INVALID')
     async def read(value):
         return read_vault_coin(await provider.get_coin_record_by_name_primary(h(value)),value)
     async with asyncio.timeout(30):
-        if not primary_network_matches(await provider.get_network_info_primary(), bindings.network):
-            raise ValueError('CURRENT_ID_NATIVE_VAULT_NETWORK_CHANGED')
+        await check_primary_network(provider, bindings.network)
         origin=await read(launcher)
         if origin.coin.puzzle_hash!=SINGLETON_LAUNCHER_HASH or origin.coin.amount!=1 or not origin.spent_height:
             raise ValueError('CURRENT_ID_NATIVE_VAULT_ORIGIN_UNCONFIRMED')
@@ -181,7 +179,7 @@ async def resolve_native_identity_vault(*,bindings,launcher,provider):
         if bytes(revealed.puzzle_reveal)!=bytes(puzzle_for_singleton(launcher,expected)):
             raise ValueError('CURRENT_ID_NATIVE_VAULT_BINDINGS_CHANGED')
         result=await trace_current_customer_vault(bindings=bindings,launcher=launcher,owner_pubkey=owner,
-            auth_type=auth,initial_coin=initial.coin,provider=provider)
+            auth_type=auth,initial_coin=initial.coin,provider=provider,network=bindings.network)
         if not result.identity_verified or await read(launcher)!=origin:
             raise ValueError('CURRENT_ID_NATIVE_VAULT_PROOF_UNAVAILABLE')
         return result

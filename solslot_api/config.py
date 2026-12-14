@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Literal, Optional
 
 from pydantic import Field, field_validator, model_validator
+from .generation_sols_batch_assets import BatchCatPolicy
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .service_urls import (
@@ -750,7 +751,7 @@ def validate_server_hardening_at_startup(settings: "Settings") -> None:
 
     expected_evm_chain_id = 1 if settings.network == "mainnet" else 11155111
     expected_evm_chain_ids = {expected_evm_chain_id}
-    if settings.mainnet_founder_enrollment_only or settings.mainnet_confirmed_admin_only:
+    if settings.mainnet_founder_enrollment_only or settings.mainnet_confirmed_admin_only or settings.mainnet_card_reconciliation_only:
         expected_evm_chain_ids = {8453}  # Base was selected for the mainnet administrator sign-in.
     permit_metadata = (settings.enrollment_permit_release_identity,
         settings.enrollment_permit_issuer_key_ref, settings.enrollment_permit_identity_client_id)
@@ -1039,6 +1040,12 @@ class Settings(BaseSettings):
     mainnet_committee_only: bool = False
     committee_votes_enabled: bool = False
     committee_ballots_db_path: str = "./state/committee-holder.sqlite3"
+    mainnet_card_reconciliation_only: bool = False
+    mainnet_card_owner_receipts_enabled: bool = False
+    mainnet_card_buyer_intake_only: bool = False
+    mainnet_card_hosted_checkout_only: bool = False
+    mainnet_card_refund_only: bool = False
+    mainnet_card_stripe_destination_id: str = ""
     mainnet_founder_enrollment_only: bool = False
     mainnet_founder_allocation_path: str | None = None
     mainnet_founder_allocation_hash: str | None = Field(default=None, pattern=r"^0x[0-9a-f]{64}$")
@@ -1571,6 +1578,7 @@ class Settings(BaseSettings):
     # Only a separately approved, verified generation deployment may enable
     # native operation dispatch. Preparation/status never imply this consent.
     generation_sols_batch_enabled: bool=False
+    generation_sols_batch_cat_policy: BatchCatPolicy | None = None
     generation_sols_orders_db_path: str='./state/generation-sols-orders.sqlite3'
     generation_execution_enabled: bool = False
     generation_customer_enabled: bool = False
@@ -1748,6 +1756,12 @@ class Settings(BaseSettings):
                 or (self.generation_customer_purchase_funding_enabled
                     and not self.generation_customer_purchase_fee_signer_key_path)):
             raise ValueError('current checkout requires exact Testnet custody and finite policy files')
+        # Card reconciliation and each native customer or administration
+        # profile have independent credential, network and launch boundaries.
+        if sum((self.mainnet_founder_enrollment_only, self.mainnet_confirmed_admin_only,
+                self.mainnet_customer_registration_only, self.mainnet_customer_identity_only,
+                self.mainnet_committee_only, self.mainnet_card_reconciliation_only)) > 1:
+            raise ValueError('Mainnet service profiles require separate processes')
         if self.mainnet_founder_allocation_path or self.mainnet_founder_allocation_hash:
             if (not self.mainnet_founder_enrollment_only or not self.mainnet_founder_allocation_path
                     or not Path(self.mainnet_founder_allocation_path).is_absolute() or not self.mainnet_founder_allocation_hash):
@@ -1757,6 +1771,11 @@ class Settings(BaseSettings):
             validate_founder_profile(self)
         if self.mainnet_valuation_holder_reviews_enabled and not (self.mainnet_confirmed_admin_only and self.generation_valuation_request_digest):
             raise ValueError('Holder reviews require the selected Mainnet valuation publication')
+        if (self.mainnet_card_owner_receipts_enabled or self.mainnet_card_buyer_intake_only or self.mainnet_card_hosted_checkout_only or self.mainnet_card_refund_only) and not self.mainnet_card_reconciliation_only:
+            raise ValueError("Mainnet order receipt requires the verified card reconciliation profile")
+        if self.mainnet_card_reconciliation_only:
+            from .mainnet_card_reconciliation import validate_profile
+            validate_profile(self)
         if self.mainnet_confirmed_admin_only:
             from .mainnet_confirmed_admin import validate_profile
             validate_profile(self)
@@ -1791,7 +1810,8 @@ class Settings(BaseSettings):
         generation_bytes(self.deployment_generation_id)
         if self.network != 'testnet11' and not (
                 self.mainnet_founder_enrollment_only or self.mainnet_confirmed_admin_only
-                or self.mainnet_customer_registration_only or self.mainnet_customer_identity_only or self.mainnet_committee_only):
+                or self.mainnet_customer_registration_only or self.mainnet_customer_identity_only
+                or self.mainnet_committee_only or self.mainnet_card_reconciliation_only):
             raise ValueError('replacement generations require Chia Testnet11')
         # Explicit owned outputs only. Do not rewrite source evidence, keys,
         # private documents, recovery locations or the read-only old archive.

@@ -42,6 +42,10 @@ def session_params(order,origin,now):
         raise ValueError("Invalid card checkout origin or order")
     from .vault_card_field import authorization as field
     page = "/checkout/eastmoreland-test-card" if getattr(order, "release_id", None) == field.RELEASE else "/checkout/card-return"
+    if order.network == "mainnet":
+        require(order.mode == "live" and getattr(order, "release_id", None) != field.RELEASE,
+                "Mainnet receipt requires a live order")
+        page = "/checkout/mainnet/receipt"
     ref=origin+page+"?"+urlencode(dict(vault=order.vault_launcher_id,collection=order.collection_id,purchase=order.purchase_id))
     if getattr(order, 'payment_expires_at', None) is not None and now >= card_intake_deadline(order.expires_at, order.payment_expires_at):
         raise ValueError("Card intake is closed")

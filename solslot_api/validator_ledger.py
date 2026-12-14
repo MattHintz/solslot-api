@@ -25,17 +25,21 @@ class ValidatorLedgerConflict(RuntimeError):
 
 
 class ValidatorLedger(BaseLifecycleLedgerMixin, BaseInventoryHoldLedgerMixin, InventoryPaymentHoldLedgerMixin):
-    def __init__(self, path: str | Path, timeout: float = 10.0, *, generation_id=None, network='testnet11') -> None:
+    def __init__(self, path: str | Path, timeout: float = 10.0, *, generation_id=None,
+                 network='testnet11', _connector=None) -> None:
+        if _connector is not None and (generation_id is not None or network != 'testnet11'):
+            raise ValueError('Validator ledger requires a single storage binding')
         self.path = str(path) if path == ":memory:" else str(Path(path))
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = connect_generation_sqlite(
-            self.path,
-            timeout=timeout, generation_id=generation_id, generation_network=network,
-            identity_role='validator' if network == 'mainnet' else None,
-            isolation_level=None,
-            check_same_thread=False,
-        )
+        options = dict(timeout=timeout, isolation_level=None, check_same_thread=False)
+        if _connector is not None:
+            # Card and SOLS connectors bind their own roles and generations.
+            self._conn = _connector(self.path, **options)
+        else:
+            self._conn = connect_generation_sqlite(
+                self.path, generation_id=generation_id, generation_network=network,
+                identity_role='validator' if network == 'mainnet' else None, **options)
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.RLock()
         self._configure()
