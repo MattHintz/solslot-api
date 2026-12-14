@@ -17,6 +17,16 @@ account='acct_Synthetic'
 state=SolsEconomicState(False,0,0,0,0,1,1)
 asset=sorted(MAINNET_SOLS_TENDERS)[0]
 
+def persist_fixture(orders, entries, *, economy, operation, receipts):
+    # Only unit tests may seed an isolated SQLite database from synthetic rows.
+    from solslot_api.sols_stripe.contracts import register_rows, digest
+    from solslot_api.sols_stripe.orders import _insert_registration
+    rows = register_rows(orders.profile, entries, economy, operation, receipts)
+    with orders._db() as db:
+        body = digest(dict(rows=rows, review=operation['review'], receipts=receipts))
+        return _insert_registration(db, rows, body)
+
+
 def setup(tmp_path,fee=0,register=True,asset=asset):
     db=tmp_path/'orders.db'
     budgets=[Budget(h('ach'),'ach',50500),Budget(h('card'),'card',25250+fee,fee,fee,fee,'credit',fee>0)]
@@ -47,7 +57,7 @@ def setup(tmp_path,fee=0,register=True,asset=asset):
     profile=Profile(account,h('release'),frozenset({entries[1].terms.fingerprint}) if fee else frozenset())
     journal=StripeOrders(db,profile)
     kwargs=dict(economy=state,operation=op,receipts=receipts)
-    if register: assert journal._persist_confirmed(entries,**kwargs)
+    if register: assert persist_fixture(journal,entries,**kwargs)
     return NS(db=db,orders=journal,entries=entries,profile=profile,args=kwargs,key=token_bytes(32))
 
 def event(f,i=0,kind='payment_intent.succeeded',eid='E1',refund=0,now=1000):
@@ -99,7 +109,7 @@ def test_restart_and_dispute(tmp_path,i,kind):
     oid,s,b,c=facts(f,i)
     notice=event(f,i,kind)
     j=f.orders
-    assert not j._persist_confirmed(f.entries,**f.args)
+    assert not persist_fixture(j,f.entries,**f.args)
     with pytest.raises(ValueError):j.settle(oid,**s)
     assert j.observe(oid,**notice)
     assert j.status(oid)['deliveredAtomic']==0
@@ -125,13 +135,13 @@ def test_restart_and_dispute(tmp_path,i,kind):
 def test_changed_batch(tmp_path,fault):
     f=setup(tmp_path,register=False)
     f.args['operation']['review'][fault]=h('different')
-    with pytest.raises(ValueError):f.orders._persist_confirmed(f.entries,**f.args)
+    with pytest.raises(ValueError):persist_fixture(f.orders,f.entries,**f.args)
 
 @pytest.mark.parametrize('field',['destinationInnerHash','deliveredSolsCoinIds','orderId','paymentAmount','minimumSolsAmount'])
 def test_changed_buyer(tmp_path,field):
     f=setup(tmp_path,register=False)
     f.args['operation']['review']['buyers'][1][field]=[h('wrong')] if field.endswith('Ids') else h('wrong')
-    with pytest.raises(ValueError):f.orders._persist_confirmed(f.entries,**f.args)
+    with pytest.raises(ValueError):persist_fixture(f.orders,f.entries,**f.args)
 
 def test_fee(tmp_path):
     f=setup(tmp_path,fee=250,register=False)
@@ -140,11 +150,11 @@ def test_fee(tmp_path):
     assert c.quantity==87087 and a.quantity==174174
     _,baseline=split(state,[replace(a.budget,gross=50250),Budget(h('credit'),'card',25500,funding_type='credit')])
     assert baseline[1]['sols_mojos']>c.quantity
-    with pytest.raises(ValueError):StripeOrders(f.db,Profile(account,h('release')))._persist_confirmed(f.entries,**f.args)
+    with pytest.raises(ValueError):persist_fixture(StripeOrders(f.db,Profile(account,h('release'))),f.entries,**f.args)
     for change in [dict(funding_type='debit'),dict(funding_type='prepaid'),dict(disclosed_and_accepted=False),
                    dict(approved_limit=50),dict(cost_limit=100),dict(method='ach')]:
         with pytest.raises(ValueError):replace(c.budget,**change).net()
-    assert f.orders._persist_confirmed(f.entries,**f.args)
+    assert persist_fixture(f.orders,f.entries,**f.args)
     oid,s,b,c=facts(f,1)
     assert f.orders.observe(oid,**event(f,1))
     assert f.orders.settle(oid,**s)
@@ -179,7 +189,7 @@ def test_coin_matches_existing_receipt_and_threads(tmp_path):
     t=f.entries[0].terms
     assert t.held==hx(Coin(bytes32.from_hexstr(t.hold_parent),puzzle(SOLS,bytes32.from_hexstr(t.hold_inner)),t.quantity).name())
     with ThreadPoolExecutor(8) as workers:
-        assert sum(workers.map(lambda _:f.orders._persist_confirmed(f.entries,**f.args),range(16)))==1
+        assert sum(workers.map(lambda _:persist_fixture(f.orders,f.entries,**f.args),range(16)))==1
 
 @pytest.mark.parametrize('fault',['wrong_mode','wrong_account','wrong_metadata','wrong_session','wrong_charge',
                                   'wrong_method','wrong_intent','altered_event','unsigned','prepaid'])
@@ -281,8 +291,8 @@ def test_registration_is_atomic(tmp_path):
     f=setup(tmp_path,register=False)
     original=f.entries.copy()
     f.entries[1]=replace(f.entries[1],session=f.entries[0].session)
-    with pytest.raises(sqlite3.IntegrityError):f.orders._persist_confirmed(f.entries,**f.args)
-    assert f.orders._persist_confirmed(original,**f.args)
+    with pytest.raises(sqlite3.IntegrityError):persist_fixture(f.orders,f.entries,**f.args)
+    assert persist_fixture(f.orders,original,**f.args)
 
 def test_ach_unsettled_and_later_loss(tmp_path):
     f=setup(tmp_path)
@@ -312,7 +322,7 @@ def test_historical_tender_not_eligible_for_sponsorship(tmp_path):
     historical, = MAINNET_BATCH_CAT_IDS - MAINNET_SOLS_TENDERS
     f = setup(tmp_path, register=False, asset=historical)
     with pytest.raises(ValueError, match='unsupported sponsored tender'):
-        f.orders._persist_confirmed(f.entries, **f.args)
+        persist_fixture(f.orders,f.entries, **f.args)
 
 
 @pytest.mark.parametrize('i', [0, 1])
@@ -480,4 +490,4 @@ def test_matching_buyer_ratios_do_not_replace_native_amount_checks(tmp_path, fau
     else:
         del review['feeAllocations']
     with pytest.raises(ValueError):
-        f.orders._persist_confirmed(f.entries, **f.args)
+        persist_fixture(f.orders,f.entries, **f.args)
