@@ -61,7 +61,11 @@ def validate_profile(s):
         raise ValueError('Confirmed mainnet desk cannot enable another capability')
 
 
-def allowed(method,path, *, batch=False):
+def allowed(method, path, *, batch=False, publication=False):
+    if publication is True and not batch and path.startswith('/admin/generation/sunnymeade/publication'):
+        base = '/admin/generation/sunnymeade/publication'
+        return ((method == 'GET' and path in (base, base+'/progress'))
+                or (method == 'POST' and path in (base+'/prepare', base+'/sign')))
     ballot = r'/admin/generation/consents/0x[0-9a-f]{64}/holder-ballots/'
     if '/holder-ballots/' in path:
         suffix = {'GET': r'(?:holdings|0x[0-9a-f]{64})',
@@ -87,12 +91,16 @@ def allowed(method,path, *, batch=False):
 
 
 class ConfirmedRoutes:
-    def __init__(self,app): self.app=app
+    def __init__(self, app, *, publication=False):
+        self.app = app
+        self.publication = publication is True
     async def __call__(self,scope,receive,send):
         if scope['type']=='websocket':return await send({'type':'websocket.close','code':1008})
         state = scope['app'].state
         batch = getattr(getattr(state, 'settings', None), 'generation_sols_batch_enabled', False)
-        if scope['type']=='http' and not allowed(scope['method'],scope['path'],batch=batch):
+        if scope['type']=='http' and not allowed(
+            scope['method'], scope['path'], batch=batch, publication=self.publication
+        ):
             return await JSONResponse({'detail':'This service only handles confirmed administrator reviews.'},status_code=404)(scope,receive,send)
         await self.app(scope,receive,send)
 
