@@ -31,7 +31,7 @@ class ChainReader(RegistrationCoinset):
         return await super()._post(path, body)
 
 
-def create_app() -> FastAPI:
+def create_app(*, publication_factory=None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app):
         settings = get_settings()
@@ -53,13 +53,22 @@ def create_app() -> FastAPI:
             await verify_node(reader, require_routes=False)
             await provider.start()
             async with activate(app, settings, provider):
-                yield
+                if publication_factory is not None:
+                    from .sunnymeade_issuance.voter_delivery import start_publication
+                    anchor = app.state.generation_index.anchor
+                    app.state.sunnymeade_publication = start_publication(
+                        publication_factory(anchor, provider), anchor, provider
+                    )
+                try:
+                    yield
+                finally:
+                    app.state.sunnymeade_publication = None
         finally:
             await reader.close()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(GenerationAdmissionMiddleware)
-    app.add_middleware(ConfirmedRoutes)
+    app.add_middleware(ConfirmedRoutes, publication=publication_factory is not None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=['solslot.com', '127.0.0.1', 'localhost'])
     app.include_router(authentication)
     app.include_router(consents)
@@ -68,4 +77,7 @@ def create_app() -> FastAPI:
     app.include_router(opening_status)
     from .sunnymeade_readiness import router as sunnymeade_readiness
     app.include_router(sunnymeade_readiness)
+    if publication_factory is not None:
+        from .sunnymeade_seats import router
+        app.include_router(router)
     return app
