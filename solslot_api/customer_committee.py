@@ -1,5 +1,6 @@
 """Mainnet customer voting. No administrative roster, publication or payment capability."""
 import asyncio
+import json
 from dataclasses import dataclass
 from hashlib import sha256
 import sqlite3
@@ -193,12 +194,12 @@ def unchanged(runtime, snap):
 
 def personal(document, snap, require_tip=True):
     # The review response is flat. A retained journal document wraps the same review.
-    proposal = document.get('review', document)['proposal']
+    review = document.get('review', document)
     row, = document['holders']
     context, wallet = row['context'], row['request']
     selected, = document['request']['selected']
     if (document['request']['kind'] != 'CAST_VOTE' or document['request']['feeCapMojos'] != 0
-            or (require_tip and not allowed(proposal))
+            or (require_tip and not _permitted_review(review, snap, document['request']))
             or context['network'] != 'mainnet' or context['generationId'] != snap['generationId']
             or selected['vaultLauncherId'] != snap['vault']['vaultLauncherId']
             or context['vault']['launcherId'] != selected['vaultLauncherId']
@@ -231,7 +232,50 @@ _ROUTE_BILLS = {
 }
 
 
-def allowed(bill):
+# Independently checked public hash, revision, previous values and snapshot.
+# This change affects the valuation lifetime for the entire generation. Any
+# new snapshot, different duration or other change needs a fresh review.
+_NAV_BILL = '{"billHash":"0x2d930f903e3a2eb9df7d7f17f523651a8835f39a2afda656f815565fa98c0f44","kind":"PARAMETERS","parameters":{"componentId":"0xd4edf59c9e1f845753e9212a54e7d2e0c27c820b0f91ba611bc4ebdc4e38286c","launcherId":"0x8fd1818da983137bc71116494819983287f336d1e3b8f5f3a706a23d9da9e159","previousValuesHash":"0x461aa5555f89d92dec2f2933e235025e8d8d556b43dada8f5548751942c25665","revision":1,"values":[2592000,600,100,70,30,86400]}}'
+_NAV_PROPOSAL = '0x10ebf6c186b563e1bfe546db57bb8068380bd05e6e0be9482902143e5f83f0be'
+_NAV_GENERATION = '0x98b865c8e1a28b7f1fa1225826c3efb9e62a33b2282a7998b77eea2ded757b63'
+_NAV_ROOT = '0xdaff1ea30bda611c140002202733c760864d38851e66b16bba845d7c941afb0d'
+
+
+def _valuation_limit(bill, proposal_id):
+    if proposal_id != _NAV_PROPOSAL:
+        return False
+    try:
+        return json.dumps(bill, sort_keys=True, separators=(',', ':'), allow_nan=False) == _NAV_BILL
+    except (ValueError, TypeError):
+        return False
+
+
+def _permitted_proposal(row, generation):
+    bill = row['proposal']
+    if not allowed(bill, row.get('proposalId')):
+        return False
+    if bill['kind'] != 'PARAMETERS':
+        return True
+    return (generation == _NAV_GENERATION
+            and all(type(row.get(k)) is int for k in ('votingSeconds', 'eligibleSupply', 'requiredVotes'))
+            and row.get('proposalNonce') == 1 and type(row['proposalNonce']) is int
+            and row.get('snapshotRoot') == _NAV_ROOT and row.get('votingSeconds') == 259200
+            and row.get('eligibleSupply') == 30000 and row.get('requiredVotes') == 15000)
+
+
+def _permitted_review(row, snap, request):
+    if not _permitted_proposal(row, snap['generationId']):
+        return False
+    if row['proposal']['kind'] != 'PARAMETERS':
+        return True
+    return (row.get('network') == 'mainnet' and row.get('generationId') == _NAV_GENERATION
+            and request == row.get('request') and request.get('proposalId') == _NAV_PROPOSAL
+            and request.get('generationId') == _NAV_GENERATION and type(request.get('feeCapMojos')) is int)
+
+
+def allowed(bill, proposal_id=None):
+    if bill['kind'] == 'PARAMETERS':
+        return _valuation_limit(bill, proposal_id)
     if bill['kind'] == 'MINT_MAINNET_EDITION':
         return True
     if bill['kind'] != 'STATUTES':
@@ -256,7 +300,7 @@ async def dashboard(context=Depends(authenticated)):
     result = view(chain, custody.owner, int(runtime.clock()))
     active = result['active']
     if active:
-        active['supported'] = allowed(active['proposal'])
+        active['supported'] = _permitted_proposal(active, snap['generationId'])
         pending = board.journal.pending_for(inputs(chain)['governance'])
         active['busy'] = bool(pending and pending['expires'] > result['checkedAt'])
     unchanged(runtime, snap)
@@ -271,7 +315,11 @@ async def review(selection: Selection, context=Depends(authenticated)):
         raise HTTPException(503)
     chain = await read_chain(runtime)
     active = chain.governance.state.active
-    if not active or not active.opened_at or not allowed(public_bill(active.bill)):
+    if (not active or not active.opened_at or h(active.proposal_id) != selection.proposalId
+            or not _permitted_proposal(dict(proposal=public_bill(active.bill), proposalId=selection.proposalId,
+                proposalNonce=chain.governance.state.nonce - 1, snapshotRoot=h(active.snapshot.hash),
+                votingSeconds=active.voting_seconds, eligibleSupply=active.snapshot.eligible,
+                requiredVotes=active.required_votes), snap['generationId'])):
         raise HTTPException(409)
     pending = board.journal.pending_for(inputs(chain)['governance'])
     if pending and pending['expires'] > int(runtime.clock()):
