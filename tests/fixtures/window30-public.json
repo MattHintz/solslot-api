@@ -1,0 +1,26 @@
+{
+  "bill": {
+    "kind": "PARAMETERS",
+    "billHash": "0x2d930f903e3a2eb9df7d7f17f523651a8835f39a2afda656f815565fa98c0f44",
+    "parameters": {
+      "componentId": "0xd4edf59c9e1f845753e9212a54e7d2e0c27c820b0f91ba611bc4ebdc4e38286c",
+      "launcherId": "0x8fd1818da983137bc71116494819983287f336d1e3b8f5f3a706a23d9da9e159",
+      "revision": 1,
+      "previousValuesHash": "0x461aa5555f89d92dec2f2933e235025e8d8d556b43dada8f5548751942c25665",
+      "values": [
+        2592000,
+        600,
+        100,
+        70,
+        30,
+        86400
+      ]
+    }
+  },
+  "projectedProposalId": "0x10ebf6c186b563e1bfe546db57bb8068380bd05e6e0be9482902143e5f83f0be",
+  "generationId": "0x98b865c8e1a28b7f1fa1225826c3efb9e62a33b2282a7998b77eea2ded757b63",
+  "snapshotRoot": "0xdaff1ea30bda611c140002202733c760864d38851e66b16bba845d7c941afb0d",
+  "comparisonOnly": true,
+  "canSign": false,
+  "canOpen": false
+}
