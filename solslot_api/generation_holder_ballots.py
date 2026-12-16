@@ -216,6 +216,9 @@ def _context_record(record):return {'coin':_coin(record.coin),'confirmedHeight':
 
 def _publication_bill(document,chain,*,now=None):
     request=ConsentRequest.model_validate(document['request']);proposal=document['review']['proposal']
+    from . import committee_agenda as agenda
+    if chain.network=='mainnet' and agenda.requested(request):
+        return agenda.checked_opening(request, chain, document['review'], now)
     if request.proposal_kind=='UPGRADE':return Program.to([b'UPGRADE',proposal['registryNonce'],request.upgrade.plan().program()])
     if request.proposal_kind=='PARAMETERS':
         p=request.parameters;return Program.to([b'PARAMETERS',bytes32.from_hexstr(p.component_id),bytes32.from_hexstr(p.launcher_id),

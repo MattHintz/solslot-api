@@ -55,6 +55,8 @@ class MintConsentTimeout(TimeoutError):
 def h(value): return '0x'+value.hex()
 
 
+from . import committee_agenda as agenda
+
 class ConsentRequest(Model):
     generation_id:Hash=Field(alias='generationId')
     request_key:str=Field(alias='requestKey',pattern=r'^[a-zA-Z0-9_:-]{1,128}$')
@@ -62,7 +64,7 @@ class ConsentRequest(Model):
     coadministrator_slot:int=Field(alias='coadministratorSlot',strict=True,ge=1,le=2)
     expected_inputs:ExpectedInputs=Field(alias='expectedInputs')
     fee_cap_mojos:int=Field(alias='feeCapMojos',strict=True,ge=0,le=sponsor.MAX_REVIEW_INTEGER)
-    proposal_kind:Literal['UPGRADE','PARAMETERS','STATUTES','REOPEN','MINT_TEST_ONLY','FUND_REDEMPTION']|None=Field(default=None,alias='proposalKind')
+    proposal_kind:Literal['UPGRADE','PARAMETERS','STATUTES','REOPEN','MINT_TEST_ONLY','FUND_REDEMPTION','GRANT']|None=Field(default=None,alias='proposalKind')
     mint_review_id:Hash|None=Field(default=None,alias='mintReviewId')
     voting_seconds: int | None = Field(default=None, alias='votingSeconds', strict=True,
         ge=DEFAULT_MAINNET_VOTING_SECONDS, le=MAX_VOTING_SECONDS, exclude_if=lambda value: value is None)
@@ -70,6 +72,7 @@ class ConsentRequest(Model):
     parameters:ParameterIntent|None=None
     statutes:StatuteIntent|None=None
     redemption:RedemptionIntent|None=None
+    grant:dict|None=Field(default=None,exclude_if=lambda value: value is None)
     scope:int|None=Field(default=None,strict=True,ge=1,le=31)
 
     @model_validator(mode='after')
@@ -78,6 +81,13 @@ class ConsentRequest(Model):
             sponsor.require_publication(self)
         if (self.proposal_kind is not None)!=(self.kind=='PUBLICATION_APPROVAL'):
             raise ValueError('publication requires an explicit typed proposal')
+        if (self.grant is not None)!=(self.proposal_kind=='GRANT'):
+            raise ValueError('Grant only applies to an exact reserve allocation')
+        if self.grant is not None:
+            try:
+                agenda.publication(self)
+            except (TypeError, KeyError, AttributeError, OverflowError) as exc:
+                raise ValueError('Invalid allocation') from exc
         if bool(self.upgrade)!=(self.proposal_kind=='UPGRADE'):
             raise ValueError('upgrade intent is only valid for code publication')
         if bool(self.parameters)!=(self.proposal_kind=='PARAMETERS'):
@@ -389,7 +399,7 @@ async def prepare_consent(request,*,anchor,provider,store,clock=time.time,settin
             for name in ('registry','governance','holdings'):
                 if h(getattr(chain,name).current.coin.name())!=getattr(request.expected_inputs,name):
                     raise ValueError('confirmed chain inputs changed before review')
-            mint_source=None;mint_records=();redemption_records=()
+            mint_source=None;mint_records=();redemption_records=();grant_records=()
             if request.proposal_kind=='MINT_TEST_ONLY':
                 phase('RECHECKING_SEALED_BATCH')
                 mint_source,edition,mint_records=await revalidate_mint_review(request.mint_review_id,
@@ -423,6 +433,10 @@ async def prepare_consent(request,*,anchor,provider,store,clock=time.time,settin
                             or h(Program.to(list(history.state.values)).get_tree_hash())!=p.previous_values_hash):
                         raise ValueError('parameter intent differs from the current authority')
                     bill=history.state.bill(p.values)
+                elif request.proposal_kind=='GRANT':
+                    if chain.network!='mainnet':
+                        raise ValueError('Mainnet grant only')
+                    bill,grant_records=await agenda.check_reserve(request,chain,provider)
                 elif request.proposal_kind=='STATUTES':
                     bill=reviewed_statutes_bill(request,chain,now=int(clock()))
                 elif request.proposal_kind=='MINT_TEST_ONLY':
@@ -477,7 +491,7 @@ async def prepare_consent(request,*,anchor,provider,store,clock=time.time,settin
                 if duration is not None:
                     review['votingSeconds'] = duration
             if mint_source:review['mintSource']=mint_source
-            records=(*chain.current_records,*admins.current_records,*mint_records,*redemption_records[:1])
+            records=(*chain.current_records,*admins.current_records,*mint_records,*redemption_records[:1],*grant_records)
             def raw_record(record):
                 return {'coin':record.coin.to_json_dict(),'confirmed_block_index':record.confirmed_height,
                     'spent_block_index':record.spent_height,'spent':bool(record.spent_height)}

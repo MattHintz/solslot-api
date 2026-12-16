@@ -41,6 +41,7 @@ async def build_valuation_operation(publication, action, ballot, *, anchor, prov
         raise ValueError('Open and cast require the exact holder package; maintenance uses the confirmed proposal')
     consent = consents.document(publication)
     body = ConsentRequest.model_validate(consent['request'])
+    from . import committee_agenda as agenda
     review = consent['review']
     if sponsor is not None:
         sponsorship.require_publication(body)
@@ -52,7 +53,8 @@ async def build_valuation_operation(publication, action, ballot, *, anchor, prov
             or body.digest != pinned_digest or review['requestDigest'] != pinned_digest
             or bytes32.from_hexstr(consents.generation_id) != anchor.issuance.generation
             or body.generation_id != consents.generation_id or body.kind != 'PUBLICATION_APPROVAL'
-            or body.proposal_kind != 'STATUTES' or not body.statutes or body.statutes.record_kind != 'COLLECTION'
+            or not ((body.proposal_kind == 'STATUTES' and body.statutes and body.statutes.record_kind == 'COLLECTION')
+                    or agenda.selected(body, review))
             or (body.fee_cap_mojos != required_fee and not
                 (action != 'open' and sponsor is None and body.digest == sponsorship.PUBLICATION_DIGEST))):
         raise ValueError('The selected Mainnet collection review does not match the configured zero-fee publication')
