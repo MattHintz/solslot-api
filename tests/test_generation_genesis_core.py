@@ -38,7 +38,7 @@ def standard_spend(faucet, coin, conditions):
 
 
 @pytest_asyncio.fixture
-async def core(request):
+async def core(request, tmp_path):
     from solslot_api.generation_preparation import MainnetGenerationPreparation
     from solslot_puzzles.eip712_helpers import genesis_challenge_for_network
     network = getattr(request,'param','testnet11')
@@ -47,7 +47,11 @@ async def core(request):
     native_keys = {slot:AugSchemeMPL.key_gen(bytes([71+slot])*32) for slot in native_slots}
     faucet = Faucet.from_seed_hex('04'*32, network)
     constants = DEFAULT_CONSTANTS.replace(AGG_SIG_ME_ADDITIONAL_DATA=faucet.agg_sig_me_data)
-    async with SpendSim.managed(None, defaults=constants) as sim:
+    # Native owner receipt tests refresh the index while mining. A shared
+    # in-memory SQLite reader can block the next coin_record write. Give
+    # each such simulator a private file so its WAL reader can coexist.
+    database = tmp_path / "native-spends.sqlite" if native_slots else None
+    async with SpendSim.managed(database, defaults=constants) as sim:
         client, acs = SimClient(sim), Program.to(1)
         for _ in range(6): await sim.farm_block(acs.get_tree_hash())
         origins = [r.coin for r in await client.get_coin_records_by_puzzle_hash(acs.get_tree_hash())]
