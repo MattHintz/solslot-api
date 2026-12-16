@@ -263,6 +263,8 @@ def test_projected_route_bills_bind_both_local_assets(asset, revision, previous,
     bill = proposal(revision)
     assert bill['billHash'] == bill_hash and allowed(bill)
     assert not allowed(proposal(revision + 1))
+    assert allowed(proposal(revision + 2))
+    assert not allowed(proposal(revision + 3))
     for i in range(7):
         other = deepcopy(bill)
         other['statutes']['record'][i] = '0x'+'77'*32 if i < 5 else 0

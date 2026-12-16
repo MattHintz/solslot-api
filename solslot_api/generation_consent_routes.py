@@ -53,7 +53,7 @@ def list_consents(request:Request,settings:Annotated[Settings,Depends(get_settin
 
 @router.post('/prepare')
 async def prepare_review(body:ConsentRequest,request:Request,settings:Annotated[Settings,Depends(get_settings)]):
-    if settings.network=='mainnet' and settings.generation_valuation_request_digest:
+    if settings.network=='mainnet' and (settings.generation_valuation_request_digest or body.proposal_kind=='GRANT'):
         raise HTTPException(403,detail={'code':'USE_PINNED_VALUATION_REVIEW'})
     return await _prepare_saved(body,request,settings)
 
@@ -78,6 +78,17 @@ async def prepare_collection_valuation(body:ConsentRequest,request:Request,
     exact_network = settings.network == 'testnet11' or (
         settings.network == 'mainnet' and getattr(settings, 'mainnet_confirmed_admin_only', False) is True
     )
+    from . import committee_agenda as agenda
+    if settings.network=='mainnet' and agenda.requested(body):
+        if (not exact_network or settings.deployment_generation_id!=body.generation_id
+                or settings.generation_valuation_request_digest!=body.digest
+                or claims.generation_id!=body.generation_id or claims.authority_slot not in (0,body.coadministrator_slot)):
+            raise HTTPException(403,detail={'code':'COMMITTEE_REVIEW_NOT_ENABLED'})
+        try:
+            agenda.publication(body)
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise HTTPException(403,detail={'code':'COMMITTEE_REVIEW_NOT_ENABLED'}) from exc
+        return await _prepare_saved(body,request,settings)
     if (not exact_network or body.kind!='PUBLICATION_APPROVAL' or body.generation_id!=settings.deployment_generation_id
             or body.digest!=settings.generation_valuation_request_digest or body.statutes is None
             or body.statutes.record_kind!='COLLECTION' or body.proposal_kind!='STATUTES'):

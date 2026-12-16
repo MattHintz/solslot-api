@@ -82,9 +82,13 @@ async def sponsor_status(store, identity, body, document, chain, provider, clock
     review = document['review']
     if type(duration) is not int or duration <= 0 or duration != review['votingSeconds']:
         raise ValueError('Reviewed voting duration changed')
-    if now + duration >= body.statutes.replacement().valid_until:
+    from . import committee_agenda as agenda
+    if agenda.requested(body):
+        bill = agenda.checked_opening(body, chain, review, now)
+    elif now + duration >= body.statutes.replacement().valid_until:
         return 'OPENING_BLOCKED', None, approval, now
-    bill = reviewed_statutes_bill(body, chain, now=now)
+    else:
+        bill = reviewed_statutes_bill(body, chain, now=now)
     proposal = governance.proposal_id(bill, tree, voting_seconds=duration)
     if public_bill(bill) != review['proposal'] or h(proposal) != review['proposalId']:
         raise ValueError('Reviewed bill or opening snapshot changed')
@@ -136,9 +140,11 @@ def pinned_publication(state, identity, settings, claims):
         raise ValueError('Invalid storage binding')
     document = store.document(identity)
     body = ConsentRequest.model_validate(document['request'])
+    from . import committee_agenda as agenda
     if (body.digest != settings.generation_valuation_request_digest or body.generation_id != store.generation_id
-            or body.kind != 'PUBLICATION_APPROVAL' or body.proposal_kind != 'STATUTES'
-            or body.statutes is None or body.statutes.record_kind != 'COLLECTION'
+            or body.kind != 'PUBLICATION_APPROVAL' or not
+            ((body.proposal_kind == 'STATUTES' and body.statutes and body.statutes.record_kind == 'COLLECTION')
+             or agenda.selected(body, document['review']))
             or document['review']['requestDigest'] != body.digest or document['review']['network'] != 'mainnet'):
         raise disabled
     return store, index.anchor, provider, document, body

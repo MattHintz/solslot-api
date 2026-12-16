@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from solslot_puzzles.generation_vault import vault_inner
 from solslot_puzzles.holdings import HoldingKind
 
+from . import committee_agenda as agenda
 from .config import get_settings
 from .credential_auth import VAULT_SESSION_COOKIE, verify_vault_session
 from .generation_chain_evidence import current_evidence_unchanged, public_bill, resolve_generation_chain
@@ -220,18 +221,6 @@ async def read_chain(runtime):
     return await resolve_generation_chain(runtime.index.anchor, provider=runtime.provider)
 
 
-# Exact projected local CAT amendments. A different revision or order needs a
-# fresh review. These hashes never activate checkout, relay funds or publish a bill.
-_ROUTE_BILLS = {
-    '0x82528e3feefdf43e7dbcbe427eca440b2e3f0db96095057a42c198fe50c644f8':  # Base USDC
-        '0xfa4a180ac326e67ea289b869e3448256f6af05721f7cf934cb9901baa6b7a99d',
-    '0xd469cc9aa77e7f5bca4959854fb56d006e032a0ab329776acbd75845a0a26aad':  # Ethereum USDC
-        '0xbbb51b246fbec1da1305be31dcf17151ccd0b8231a1ec306d7ce9f5b8c742b9e',
-    '0xd3b70f019b6cb87efd4dd69b8e690575346494db0d61c9e62a3f60aab7a2bb3b':  # Ethereum USDT
-        '0x634f9f0de1a6c39a2189948b8e61b6852fbf774f73b0e36e143e841c49a0798c',
-}
-
-
 # Independently checked public hash, revision, previous values and snapshot.
 # This change affects the valuation lifetime for the entire generation. Any
 # new snapshot, different duration or other change needs a fresh review.
@@ -254,6 +243,8 @@ def _permitted_proposal(row, generation):
     bill = row['proposal']
     if not allowed(bill, row.get('proposalId')):
         return False
+    if agenda.targeted(bill):
+        return agenda.scoped(row, generation)
     if bill['kind'] != 'PARAMETERS':
         return True
     return (generation == _NAV_GENERATION
@@ -266,6 +257,10 @@ def _permitted_proposal(row, generation):
 def _permitted_review(row, snap, request):
     if not _permitted_proposal(row, snap['generationId']):
         return False
+    if agenda.targeted(row['proposal']):
+        return (row.get('network') == 'mainnet' and row.get('generationId') == snap['generationId']
+                and request == row.get('request') and request.get('proposalId') == row['proposalId']
+                and request.get('generationId') == snap['generationId'] and type(request.get('feeCapMojos')) is int)
     if row['proposal']['kind'] != 'PARAMETERS':
         return True
     return (row.get('network') == 'mainnet' and row.get('generationId') == _NAV_GENERATION
@@ -276,6 +271,8 @@ def _permitted_review(row, snap, request):
 def allowed(bill, proposal_id=None):
     if bill['kind'] == 'PARAMETERS':
         return _valuation_limit(bill, proposal_id)
+    if bill['kind'] == 'GRANT':
+        return agenda.reviewed(bill)
     if bill['kind'] == 'MINT_MAINNET_EDITION':
         return True
     if bill['kind'] != 'STATUTES':
@@ -283,14 +280,7 @@ def allowed(bill, proposal_id=None):
     s = bill['statutes']
     if s['recordKind'] == 'COLLECTION':
         return True
-    # public_bill() decodes the exact confirmed chain program and computes its tree hash.
-    asset = _ROUTE_BILLS.get(bill['billHash'])
-    if not asset or s['recordKind'] != 'ROUTE':
-        return False
-    generation = '0x98b865c8e1a28b7f1fa1225826c3efb9e62a33b2282a7998b77eea2ded757b63'
-    key = h(Program.to([b'SOLSLOT_SUNNYMEADE_LOCAL_CAT_V1', bytes32.from_hexstr(generation),
-                        bytes32.from_hexstr(asset)]).get_tree_hash())
-    return s['key'] == key and s['record'] == [key, generation, generation, asset, asset, 3, 1]
+    return agenda.reviewed(bill)
 
 
 @router.get('')
@@ -300,7 +290,8 @@ async def dashboard(context=Depends(authenticated)):
     result = view(chain, custody.owner, int(runtime.clock()))
     active = result['active']
     if active:
-        active['supported'] = _permitted_proposal(active, snap['generationId'])
+        active['supported'] = (_permitted_proposal(active, snap['generationId'])
+                               and (not agenda.targeted(active['proposal']) or agenda.current(chain, active['proposal'])))
         pending = board.journal.pending_for(inputs(chain)['governance'])
         active['busy'] = bool(pending and pending['expires'] > result['checkedAt'])
     unchanged(runtime, snap)
@@ -321,6 +312,9 @@ async def review(selection: Selection, context=Depends(authenticated)):
                 votingSeconds=active.voting_seconds, eligibleSupply=active.snapshot.eligible,
                 requiredVotes=active.required_votes), snap['generationId'])):
         raise HTTPException(409)
+    candidate = public_bill(active.bill)
+    if agenda.targeted(candidate) and not agenda.current(chain, candidate):
+        raise HTTPException(409)
     pending = board.journal.pending_for(inputs(chain)['governance'])
     if pending and pending['expires'] > int(runtime.clock()):
         raise HTTPException(409)
@@ -338,6 +332,16 @@ async def review(selection: Selection, context=Depends(authenticated)):
     return result
 
 
+async def check_current_review(runtime, doc):
+    p = doc['review']['proposal']
+    if agenda.targeted(p):
+        chain = await read_chain(runtime)
+        active = chain.governance.state.active
+        if (not active or h(active.proposal_id) != doc['review']['proposalId']
+                or public_bill(active.bill) != p or not agenda.current(chain, p)):
+            raise HTTPException(409)
+
+
 @router.get('/reviews/{package}')
 async def recheck(package: Identity, context=Depends(authenticated)):
     board, runtime, snap, _ = context
@@ -345,6 +349,7 @@ async def recheck(package: Identity, context=Depends(authenticated)):
     personal(doc, snap)
     if not board.accepting or board.journal.saved(package):
         raise HTTPException(409)
+    await check_current_review(runtime, doc)
     await ballot_inputs_unchanged(doc, runtime.provider)
     result = board.journal.status(package, int(runtime.clock()))
     if result['stage'] != 'AWAITING_HOLDER_SIGNATURES':
@@ -402,6 +407,7 @@ async def support(body: Support, context=Depends(authenticated)):
     if not board.accepting:
         raise HTTPException(503)
     personal(doc, snap)
+    await check_current_review(runtime, doc)
     await sign_holder_ballot(package, coin, bytes.fromhex(body.signature[2:]), provider=provider,
                              store=store, clock=runtime.clock)
     op = await build_holder_operation(package, anchor=runtime.index.anchor, provider=provider,
