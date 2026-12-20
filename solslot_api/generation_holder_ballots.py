@@ -392,6 +392,34 @@ async def assemble_holder_ballot(identity,*,anchor,provider,store,consents,journ
     return journal.status(operation_id)
 
 
+async def _checked_mainnet_vote_chain(anchor, provider, index):
+    """CAST_VOTE only. Never authorize from a stored summary or a stale process."""
+    from .generation_chain_evidence import GenerationChainEvidence
+    from .generation_index import GenerationIndexReconciler, GenerationIndexStore
+
+    if (anchor.network != 'mainnet' or not isinstance(index, GenerationIndexReconciler)
+            or index.anchor is not anchor or index.provider is not provider
+            or not isinstance(index.store, GenerationIndexStore) or index.verified is not True):
+        return None
+    chain = index.evidence
+    if (not isinstance(chain, GenerationChainEvidence) or chain.network != 'mainnet'
+            or chain.registry.state.generation != anchor.issuance.generation):
+        return None
+
+    def current():
+        now = int(time.time())
+        state = index.store.status(now, verified_in_process=index.verified)
+        return (index.verified is True and index.evidence is chain and index.anchor is anchor
+                and index.provider is provider and state['network'] == 'mainnet'
+                and state['generationId'] == '0x' + anchor.issuance.generation.hex()
+                and state['status'] == 'READY' and type(state['lastCheckedAt']) is int
+                and 0 <= now - state['lastCheckedAt'] <= 30)
+
+    if current() and await current_evidence_unchanged(chain, provider=provider) and current():
+        return chain
+    return None
+
+
 async def build_holder_operation(identity,*,anchor,provider,store,consents,index=None,clock=time.time):
     """Rebuild the exact signed holder operation from a saved review and fresh native evidence."""
     doc=store.document(identity);request=HolderBallotRequest.model_validate(doc['request'])
@@ -405,7 +433,10 @@ async def build_holder_operation(identity,*,anchor,provider,store,consents,index
     from .generation_mint_checks import checked_mint_chain_cache
     async with asyncio.timeout(40):
         await ballot_inputs_unchanged(doc,provider)
-        chain=await checked_mint_chain_cache(anchor,provider=provider,index=index)
+        if request.kind == 'CAST_VOTE' and anchor.network == 'mainnet':
+            chain = await _checked_mainnet_vote_chain(anchor, provider, index)
+        else:
+            chain = await checked_mint_chain_cache(anchor,provider=provider,index=index)
         if chain is None:chain=await resolve_generation_chain(anchor,provider=provider)
         gov,reg=chain.governance.state,chain.registry.state;tree,seq=chain.holdings.state
         govtip=chain.governance.verified_tip(reg.governance_id,gov.inner());regtip=chain.registry.verified_tip(reg.launcher_id,reg.inner())

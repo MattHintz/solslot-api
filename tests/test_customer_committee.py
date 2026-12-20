@@ -454,6 +454,11 @@ async def test_non_admin_one_sgt_vote(core,tmp_path,monkeypatch,scheme):
         assert (await browser.post(base+'/support',json=authorize(c.native_keys[2]))).status_code==409
         print('Customer session, origin, owner verification, snapshot eligibility, disabled state, replay and wrong signer passed.')
         url=base+'/receipts/'+one['packageId']
+        resume=dict(packageId=one['packageId'],action='RESUME_SIGNED_VOTE')
+        assert (await browser.post(base+'/support',json=resume)).status_code==409
+        for bad in (dict(resume,fee=1),dict(resume,action=True),dict(resume,action='SEND'),dict(resume,signature=authorize(outsider)['signature'])):
+            assert (await browser.post(base+'/support',json=bad)).status_code==422
+        assert (await read())['active']['signedReviews']==[]
         pushes=[]
         async def preflight(bundle,provider,target):
             assert sum(v.amount for v in bundle.removals())==sum(v.amount for v in bundle.additions())
@@ -483,8 +488,114 @@ async def test_non_admin_one_sgt_vote(core,tmp_path,monkeypatch,scheme):
         blocked=await browser.post(base+'/support',json=authorize(outsider))
         assert blocked.status_code==409 and blocked.json()['detail']=='ZERO_FEE_PREFLIGHT_UNAVAILABLE',blocked.text
         assert (await read(url))['stage']=='SIGNED' and not pushes
+        original=board.journal.signatures(one['packageId'])
+        assert len(original)==1
+        board.journal=cc.HolderJournal(path,generation)
+        summary=(await read())['active']['signedReviews']
+        assert summary==[dict(packageId=one['packageId'],coinId=h(extra_coin),amount=1,
+                              proposalId=h(proposal),expiresAt=one['expiresAt'])]
+        # A compatible, signed intent can be rediscovered on a different tab, never for a changed vault.
+        stored=board.journal.document(one['packageId'])
+        stored_snapshot=runtime.current_vault_snapshot(h(launcher))
+        expected=stored['request']['expectedInputs']
+        current={k:expected[k] for k in ('registry','governance','holdings')}
+        eligible=(await read())['active']
+        holding=eligible['holdings'][0]
+        assert cc.compatible(stored,eligible,current,stored_snapshot,holding,now())
+        wrong_vault={**stored_snapshot,'vault':{**stored_snapshot['vault'],'currentCoinId':h(bytes(32))}}
+        assert not cc.compatible(stored,eligible,current,wrong_vault,holding,now())
+        assert not cc.compatible(stored,eligible,dict(current,governance=h(bytes(32))),stored_snapshot,holding,now())
+        assert not cc.compatible(stored,dict(eligible,proposalNonce=5000),current,stored_snapshot,holding,now())
+        assert not cc.compatible(stored,eligible,current,dict(stored_snapshot,ownerPublicKey='0x00'),holding,now())
+        with monkeypatch.context() as m:
+            async def congested():
+                return {'blockchain_state':{'mempool_cost':100_000_000_000,'mempool_max_total_cost':110_000_000_000,
+                                             'sync':{'synced':True,'sync_mode':False}}}
+            m.setattr(c.provider,'get_blockchain_state_primary',congested)
+            held_vote=(await read())['active']
+            assert held_vote['zeroFeeHold'] and held_vote['signedReviews']==summary
+        signed=await read(base+'/reviews/'+one['packageId'])
+        assert signed['stage']=='SIGNED' and 'signature' not in signed['signatures'][0]
+        assert not pushes and board.journal.signatures(one['packageId'])==original
+        board.accepting=False
+        assert (await browser.post(base+'/support',json=resume)).status_code==503
+        board.accepting=True
+        with monkeypatch.context() as m:
+            m.setattr(runtime,'clock',lambda: one['expiresAt'])
+            assert (await browser.post(base+'/support',json=resume)).status_code==409
+        async def quote_down(*args):raise cc.ChiaProviderError('test relay unavailable')
+        monkeypatch.setattr(cc,'check_zero_fee',quote_down)
+        held=await browser.post(base+'/support',json=resume)
+        assert held.status_code==503 and held.json()['detail']=='VOTE_ADMISSION_UNAVAILABLE',held.text
+        assert (await read(url))['stage']=='SIGNED' and not pushes
+        async def no_sign(*args,**kwargs):raise AssertionError('Must use the original signature')
+        monkeypatch.setattr(cc,'sign_holder_ballot',no_sign)
+        import asyncio
+        entered=asyncio.Event()
+        release=asyncio.Event()
+        # Use verified Mainnet process evidence, retaining native reads. An unrelated,
+        # invalidated, stale or replaced proof must never become assembly authority.
+        import time as wall
+        from solslot_api import generation_holder_ballots as gb
+        from solslot_api.generation_index import GenerationIndexReconciler, GenerationIndexStore
+        proof = await resolve_generation_chain(built.anchor, provider=c.provider)
+        index_store = GenerationIndexStore(str(tmp_path/'vote-index.db'), generation,
+                                           '0x'+'17'*32, network='mainnet')
+        idx = GenerationIndexReconciler(built.anchor, index_store, c.provider)
+        idx.evidence = proof
+        async def cached(index=idx, provider=c.provider):
+            return await gb._checked_mainnet_vote_chain(built.anchor, provider, index)
+        def mark(offset):
+            checked_at = int(wall.time())+offset
+            index_store.save(proof.public_status(checked_at),checked_at)
+        mark(-60)
+        assert await cached() is None
+        idx.verified = True
+        assert await cached() is None
+        mark(0)
+        assert await cached(index=runtime.index) is None
+        assert await cached(provider=object()) is None
+        assert await cached() is proof
+        with monkeypatch.context() as drift:
+            async def changed(*args,**kwargs):
+                return False
+            drift.setattr(gb,'current_evidence_unchanged',changed)
+            assert await cached() is None
+            async def replaced(*args,**kwargs):
+                idx.evidence = None
+                return True
+            drift.setattr(gb,'current_evidence_unchanged',replaced)
+            assert await cached() is None
+        idx.evidence = proof
+        runtime.index = idx
+        original_build=cc.build_holder_operation
+        calls=0
+        async def transient(*args,**kwargs):
+            nonlocal calls
+            calls+=1
+            if calls==1:
+                entered.set()
+                await release.wait()
+                raise TimeoutError('Interrupted before reserve')
+            assert kwargs['index'] is idx
+            mark(0)
+            with monkeypatch.context() as guard:
+                async def unnecessary(*args,**kwargs):
+                    raise AssertionError('A current, verified chain should avoid historical replay')
+                guard.setattr(gb,'resolve_generation_chain',unnecessary)
+                return await original_build(*args,**kwargs)
+        monkeypatch.setattr(cc,'build_holder_operation',transient)
         monkeypatch.setattr(cc,'check_zero_fee',preflight)
-        voted=await browser.post(base+'/support',json=authorize(outsider))
+        recovering=asyncio.create_task(browser.post(base+'/support',json=resume))
+        await asyncio.wait_for(entered.wait(),30)
+        other=await browser.post(base+'/support',json=resume)
+        assert other.status_code==409 and other.json()['detail']=='VOTE_IN_PROGRESS'
+        release.set()
+        voted=await recovering
+        assert calls==2 and board.journal.signatures(one['packageId'])==original and not board.preparing
+        assert (await browser.post(base+'/support',json=resume)).json()['stage']=='SUBMITTED'
+        assert (await read())['active']['signedReviews']==[]
+        assert len(pushes)==1
         assert voted.status_code==200 and voted.json()['stage']=='UNCERTAIN',voted.text
         assert (await read())['active']['yesWeight']==20000
         board.journal=cc.HolderJournal(path,generation)
@@ -498,6 +609,8 @@ async def test_non_admin_one_sgt_vote(core,tmp_path,monkeypatch,scheme):
         assert after['active']['counted']==1 and after['active']['yesWeight']==20001
         assert after['active']['holdings']==[] and after['active']['votingClosesAt']==birth+259200
         counted=await read(url)
+        assert (await browser.post(base+'/support',json=resume)).json()['stage']=='COUNTED'
+        assert len(pushes)==1
         assert counted['stage']=='COUNTED' and counted['receipt']==after['receipts'][0]
         assert (await c.client.push_tx(pushes[0]))[0]!=MempoolInclusionStatus.SUCCESS
         print('Signed, held for fee, lost response, restart, exact spend, replay refusal and 20000 -> 20001 confirmed.')

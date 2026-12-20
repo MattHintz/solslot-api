@@ -1,9 +1,10 @@
 """Mainnet customer voting. No administrative roster, publication or payment capability."""
 import asyncio
 import json
-from dataclasses import dataclass
-from hashlib import sha256
 import sqlite3
+from dataclasses import dataclass, field
+from hashlib import sha256
+from typing import Literal
 
 from chia.types.blockchain_format.program import Program
 from chia_rs import SpendBundle
@@ -26,7 +27,8 @@ from .generation_holder_ballots import (GenerationBallotStore, HolderBallotReque
 from .generation_holder_evidence import HolderCustodyAnchor, preparation_custody_anchors
 from .generation_storage import admit_retained_bytes
 from .mainnet_registration_csrf import MainnetRegistrationCsrf
-from .mainnet_valuation_export import check_zero_fee
+from .committee_admission import check_zero_fee
+from .chia_provider import ChiaProviderError
 from .protocol_submission import ProtocolSubmissionError
 
 router = APIRouter(prefix='/customer/vaults/{launcher}/committee')
@@ -43,6 +45,13 @@ class Support(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     packageId: Hash
     signature: str = Field(pattern=r'^0x(?:[a-fA-F0-9]{128}|[a-fA-F0-9]{130}|[a-fA-F0-9]{192})$')
+
+
+class Resume(BaseModel):
+    """Explicit owner intent. Never mix a saved review with a replacement signature."""
+    model_config = ConfigDict(extra='forbid', strict=True)
+    packageId: Hash
+    action: Literal['RESUME_SIGNED_VOTE']
 
 
 class HolderJournal(GenerationBallotStore):
@@ -80,6 +89,16 @@ class HolderJournal(GenerationBallotStore):
             return db.execute('SELECT package,expires FROM committee_dispatch WHERE governance=?',
                               (governance,)).fetchone()
 
+    def signed_for(self, coin, now):
+        # Only request IDs for this opening holding. No key, signature or document in the response.
+        with self._db() as db:
+            return [r[0] for r in db.execute("""
+                SELECT s.package_id FROM generation_ballot_signatures s
+                JOIN generation_ballot_reviews r ON r.package_id=s.package_id
+                LEFT JOIN committee_dispatch d ON d.package=s.package_id
+                WHERE s.coin_id=? AND r.created_at>? AND r.created_at<=? AND d.package IS NULL
+                ORDER BY s.signed_at DESC,s.package_id LIMIT 8""", (coin, now-86400, now))]
+
     def release_expired(self, governance, package, now):
         # Retain the original entry and its bytes after positive proof of expiry.
         with self._db(write=True) as db:
@@ -92,6 +111,8 @@ class Committee:
     preparation: object
     journal: HolderJournal
     accepting: bool = False
+    # Coalesce live requests. The durable uniqueness constraints remain authoritative.
+    preparing: set[str] = field(default_factory=set, init=False, repr=False)
 
 
 def custody_for(snapshot, anchor, preparation):
@@ -283,6 +304,56 @@ def allowed(bill, proposal_id=None):
     return agenda.reviewed(bill)
 
 
+def compatible(doc, active, current, snap, holding, now):
+    req, review = doc['request'], doc['review']
+    if (req['proposalId'] != active['proposalId'] or review['proposalId'] != active['proposalId']
+            or review['proposal'] != active['proposal'] or req != review['request']
+            or review['selectedWeight'] != holding['amount']
+            or any(review[k] != active[k] for k in ('snapshotRoot', 'votingSeconds', 'votingClosesAt',
+                                                    'eligibleSupply', 'requiredVotes', 'proposalNonce'))
+            or not doc['createdAt'] <= now < doc['expiresAt'] <= active['votingClosesAt']
+            or any(req['expectedInputs'][k] != v for k, v in current.items())):
+        return False
+    try:
+        return personal(doc, snap) == holding['coinId']
+    except HTTPException:
+        return False
+
+
+def recoverable(board, active, current, snap, now):
+    """Owner-scoped references only, including reviews saved by the previous site."""
+    store = board.journal
+    for holding in active['holdings']:
+        for key in store.signed_for(holding['coinId'], now):
+            doc = store.document(key)
+            if not compatible(doc, active, current, snap, holding, now):
+                continue
+            # Revalidate the original signature with the same verification as a new submission.
+            if store.status(key, now)['stage'] == 'READY':
+                yield dict(packageId=key, coinId=holding['coinId'], amount=holding['amount'],
+                           proposalId=active['proposalId'], expiresAt=doc['expiresAt'])
+                break
+
+
+async def relay_crowded(provider):
+    # Match the private relay's headroom rule. Chain state reports cost and transaction
+    # count separately. Unknown headroom grants nothing. The exact quote is still mandatory.
+    try:
+        async with asyncio.timeout(2):
+            result = await provider.get_blockchain_state_primary()
+        state = result['blockchain_state']
+        if not isinstance(state, dict):
+            return None
+        used, capacity = state.get('mempool_cost'), state.get('mempool_max_total_cost')
+        if (type(used) is int and type(capacity) is int and 0 <= used <= capacity
+                and capacity >= 11_000_000_000 and state['sync']['synced'] is True
+                and state['sync']['sync_mode'] is False):
+            return capacity - used < 11_000_000_000
+    except (ChiaProviderError, TimeoutError, httpx.HTTPError, OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
 @router.get('')
 async def dashboard(context=Depends(authenticated)):
     board, runtime, snap, custody = context
@@ -293,7 +364,15 @@ async def dashboard(context=Depends(authenticated)):
         active['supported'] = (_permitted_proposal(active, snap['generationId'])
                                and (not agenda.targeted(active['proposal']) or agenda.current(chain, active['proposal'])))
         pending = board.journal.pending_for(inputs(chain)['governance'])
-        active['busy'] = bool(pending and pending['expires'] > result['checkedAt'])
+        current = inputs(chain)
+        active['busy'] = (current['governance'] in board.preparing or
+                          bool(pending and pending['expires'] > result['checkedAt']))
+        active['signedReviews'] = []
+        if active['supported'] and active['stage'] == 'OPEN':
+            active['signedReviews'] = list(recoverable(board, active, current, snap, result['checkedAt']))
+            if board.accepting and active['holdings'] and not active['busy']:
+                if await relay_crowded(runtime.provider):
+                    active['zeroFeeHold'] = True
     unchanged(runtime, snap)
     return dict(**result, generationId=snap['generationId'], vaultLauncherId=h(custody.launcher_id),
                 vaultCoinId=snap['vault']['currentCoinId'], network='mainnet', accepting=board.accepting)
@@ -352,7 +431,9 @@ async def recheck(package: Identity, context=Depends(authenticated)):
     await check_current_review(runtime, doc)
     await ballot_inputs_unchanged(doc, runtime.provider)
     result = board.journal.status(package, int(runtime.clock()))
-    if result['stage'] != 'AWAITING_HOLDER_SIGNATURES':
+    if result['stage'] == 'READY':
+        result = dict(result, stage='SIGNED')
+    elif result['stage'] != 'AWAITING_HOLDER_SIGNATURES':
         raise HTTPException(409)
     unchanged(runtime, snap)
     return result
@@ -395,8 +476,8 @@ async def receipt(package: Identity, context=Depends(authenticated)):
 
 
 @router.post('/support')
-async def support(body: Support, context=Depends(authenticated)):
-    board, runtime, snap, _ = context
+async def support(body: Support | Resume, context=Depends(authenticated)):
+    board, runtime, snap, custody = context
     store, package, provider = board.journal, body.packageId, runtime.provider
     doc = store.document(package)
     coin = personal(doc, snap, require_tip=False)
@@ -407,13 +488,48 @@ async def support(body: Support, context=Depends(authenticated)):
     if not board.accepting:
         raise HTTPException(503)
     personal(doc, snap)
-    await check_current_review(runtime, doc)
-    await sign_holder_ballot(package, coin, bytes.fromhex(body.signature[2:]), provider=provider,
-                             store=store, clock=runtime.clock)
-    op = await build_holder_operation(package, anchor=runtime.index.anchor, provider=provider,
-                                      store=store, consents=None, clock=runtime.clock)
-    bundle = op.bundle()
     governance = doc['request']['expectedInputs']['governance']
+    if governance in board.preparing:
+        raise HTTPException(409, detail='VOTE_IN_PROGRESS')
+    board.preparing.add(governance)
+    try:
+        await check_current_review(runtime, doc)
+        if isinstance(body, Resume):
+            now = int(runtime.clock())
+            if store.status(package, now)['stage'] != 'READY':
+                raise HTTPException(409)
+            chain = await read_chain(runtime)
+            active = view(chain, custody.owner, now)['active']
+            if (not active or active['stage'] != 'OPEN' or not _permitted_proposal(active, snap['generationId'])
+                    or not any(compatible(doc, active, inputs(chain), snap, c, now)
+                               for c in active['holdings'] if c['coinId'] == coin)):
+                raise HTTPException(409)
+        else:
+            await sign_holder_ballot(package, coin, bytes.fromhex(body.signature[2:]), provider=provider,
+                                     store=store, clock=runtime.clock)
+        return await _deliver(board, runtime, snap, doc, package, governance, coin)
+    finally:
+        board.preparing.discard(governance)
+
+
+async def _deliver(board, runtime, snap, doc, package, governance, coin):
+    store, provider = board.journal, runtime.provider
+    # One retry for a transient assembly read only. Never loop over admission, reserve or push.
+    for attempt in range(2):
+        try:
+            op = await build_holder_operation(package, anchor=runtime.index.anchor, provider=provider,
+                                              store=store, consents=None, index=runtime.index, clock=runtime.clock)
+            break
+        except (TimeoutError, httpx.TransportError, ConnectionError) as exc:
+            if attempt or int(runtime.clock()) + 40 >= doc['expiresAt']:
+                raise HTTPException(503, detail='VOTE_ASSEMBLY_UNAVAILABLE') from exc
+            await asyncio.sleep(0.25)
+            unchanged(runtime, snap)
+            if not board.accepting or store.saved(package):
+                raise HTTPException(409)
+        except ChiaProviderError:
+            raise HTTPException(503, detail='VOTE_ASSEMBLY_UNAVAILABLE') from None
+    bundle = op.bundle()
     pending = store.pending_for(governance)
     if pending:
         if pending['expires'] > int(runtime.clock()):
@@ -423,6 +539,10 @@ async def support(body: Support, context=Depends(authenticated)):
             raise HTTPException(409)
     try:
         proof = await check_zero_fee(bundle, provider, 300)
+    except (ChiaProviderError, TimeoutError, httpx.HTTPError, OSError):
+        # The private relay returns the same error for admission refusal and transport loss.
+        # Do not assert a positive fee, authorize a fee, or consume the one-send record.
+        raise HTTPException(503, detail='VOTE_ADMISSION_UNAVAILABLE') from None
     except (ValueError, ProtocolSubmissionError):
         raise HTTPException(409, detail='ZERO_FEE_PREFLIGHT_UNAVAILABLE') from None
     if proof['spendBundleId'] != h(bundle.name()) or proof['feeMojos'] != 0:
@@ -433,7 +553,14 @@ async def support(body: Support, context=Depends(authenticated)):
     unchanged(runtime, snap)
     if not board.accepting:
         raise HTTPException(503)
-    store.reserve(package, governance, bundle, doc['expiresAt'], int(runtime.clock()))
+    if store.status(package, int(runtime.clock()))['stage'] != 'READY':
+        raise HTTPException(409)
+    try:
+        store.reserve(package, governance, bundle, doc['expiresAt'], int(runtime.clock()))
+    except sqlite3.IntegrityError:
+        if store.saved(package):
+            return await observe(board, runtime, snap, package)
+        raise HTTPException(409, detail='VOTE_IN_PROGRESS') from None
     try:
         await provider.push_tx_confirmed_in_primary_mempool(bundle.to_json_dict(), required_coin_id=coin,
             required_spend_bundle_id=h(bundle.name()), timeout_seconds=10, poll_seconds=0.5)
