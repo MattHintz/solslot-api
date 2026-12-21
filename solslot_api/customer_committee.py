@@ -18,6 +18,7 @@ from solslot_puzzles.generation_vault import vault_inner
 from solslot_puzzles.holdings import HoldingKind
 
 from . import committee_agenda as agenda
+from . import holder_fee
 from .config import get_settings
 from .credential_auth import VAULT_SESSION_COOKIE, verify_vault_session
 from .generation_chain_evidence import current_evidence_unchanged, public_bill, resolve_generation_chain
@@ -54,6 +55,15 @@ class Resume(BaseModel):
     action: Literal['RESUME_SIGNED_VOTE']
 
 
+class SponsoredResume(BaseModel):
+    """An explicit submission, tied to the fee displayed with this signed review."""
+    model_config = ConfigDict(extra='forbid', strict=True)
+    packageId: Hash
+    action: Literal['RESUME_SPONSORED_VOTE']
+    offerId: Hash
+    feeMojos: int = Field(ge=holder_fee.FEE, le=holder_fee.FEE)
+
+
 class HolderJournal(GenerationBallotStore):
     """Separate from operator ballots. Keep exact signed bytes before attempting delivery."""
     def __init__(self, path, generation):
@@ -63,13 +73,17 @@ class HolderJournal(GenerationBallotStore):
                 package TEXT PRIMARY KEY, governance TEXT UNIQUE NOT NULL, bundle BLOB NOT NULL,
                 tx TEXT NOT NULL, expires INTEGER NOT NULL, created INTEGER NOT NULL)''')
 
-    def reserve(self, package, governance, bundle, expires, now):
+    def reserve(self, package, governance, bundle, expires, now, *, sponsor=None, original=None):
         raw = bytes(bundle)
         with self._db(write=True) as db:
             if now >= expires or len(raw) > 2_000_000:
                 raise ValueError('Invalid delivery window or size')
             retained = db.execute('SELECT coalesce(sum(length(bundle)+1024),0) FROM committee_dispatch').fetchone()[0]
             admit_retained_bytes(db, retained, len(raw)+1024, self.MAX_RETAINED_BYTES)
+            if sponsor is not None:
+                if sponsor.expires != expires:
+                    raise ValueError('Inconsistent expiry')
+                holder_fee.reserve(db, package, sponsor, original, bundle)
             # Only one send per shared governance coin, even across worker restarts.
             db.execute('INSERT INTO committee_dispatch VALUES (?,?,?,?,?,?)',
                        (package, governance, raw, h(bundle.name()), expires, now))
@@ -330,8 +344,12 @@ def recoverable(board, active, current, snap, now):
                 continue
             # Revalidate the original signature with the same verification as a new submission.
             if store.status(key, now)['stage'] == 'READY':
-                yield dict(packageId=key, coinId=holding['coinId'], amount=holding['amount'],
+                ref = dict(packageId=key, coinId=holding['coinId'], amount=holding['amount'],
                            proposalId=active['proposalId'], expiresAt=doc['expiresAt'])
+                offer = holder_fee.current(key, doc, now)
+                if offer is not None:
+                    ref['externalFee'] = offer.public()
+                yield ref
                 break
 
 
@@ -476,7 +494,7 @@ async def receipt(package: Identity, context=Depends(authenticated)):
 
 
 @router.post('/support')
-async def support(body: Support | Resume, context=Depends(authenticated)):
+async def support(body: Support | Resume | SponsoredResume, context=Depends(authenticated)):
     board, runtime, snap, custody = context
     store, package, provider = board.journal, body.packageId, runtime.provider
     doc = store.document(package)
@@ -494,7 +512,8 @@ async def support(body: Support | Resume, context=Depends(authenticated)):
     board.preparing.add(governance)
     try:
         await check_current_review(runtime, doc)
-        if isinstance(body, Resume):
+        sponsor = None
+        if isinstance(body, (Resume, SponsoredResume)):
             now = int(runtime.clock())
             if store.status(package, now)['stage'] != 'READY':
                 raise HTTPException(409)
@@ -504,15 +523,19 @@ async def support(body: Support | Resume, context=Depends(authenticated)):
                     or not any(compatible(doc, active, inputs(chain), snap, c, now)
                                for c in active['holdings'] if c['coinId'] == coin)):
                 raise HTTPException(409)
+            if isinstance(body, SponsoredResume):
+                sponsor = holder_fee.current(package, doc, now)
+                if sponsor is None or sponsor.identity != body.offerId:
+                    raise HTTPException(409, detail='VOTE_FEE_OFFER_UNAVAILABLE')
         else:
             await sign_holder_ballot(package, coin, bytes.fromhex(body.signature[2:]), provider=provider,
                                      store=store, clock=runtime.clock)
-        return await _deliver(board, runtime, snap, doc, package, governance, coin)
+        return await _deliver(board, runtime, snap, doc, package, governance, coin, sponsor=sponsor)
     finally:
         board.preparing.discard(governance)
 
 
-async def _deliver(board, runtime, snap, doc, package, governance, coin):
+async def _deliver(board, runtime, snap, doc, package, governance, coin, *, sponsor=None):
     store, provider = board.journal, runtime.provider
     # One retry for a transient assembly read only. Never loop over admission, reserve or push.
     for attempt in range(2):
@@ -537,15 +560,21 @@ async def _deliver(board, runtime, snap, doc, package, governance, coin):
         old = store.saved(pending['package'])
         if await provider.observe_exact_protocol_bundle(old.to_json_dict()) is not None:
             raise HTTPException(409)
+    original = bundle
     try:
-        proof = await check_zero_fee(bundle, provider, 300)
+        if sponsor is None:
+            proof = await check_zero_fee(bundle, provider, 300)
+        else:
+            bundle, proof = await holder_fee.preflight(original, sponsor, provider)
     except (ChiaProviderError, TimeoutError, httpx.HTTPError, OSError):
         # The private relay returns the same error for admission refusal and transport loss.
         # Do not assert a positive fee, authorize a fee, or consume the one-send record.
         raise HTTPException(503, detail='VOTE_ADMISSION_UNAVAILABLE') from None
     except (ValueError, ProtocolSubmissionError):
-        raise HTTPException(409, detail='ZERO_FEE_PREFLIGHT_UNAVAILABLE') from None
-    if proof['spendBundleId'] != h(bundle.name()) or proof['feeMojos'] != 0:
+        detail = 'ZERO_FEE_PREFLIGHT_UNAVAILABLE' if sponsor is None else 'VOTE_FEE_PREFLIGHT_UNAVAILABLE'
+        raise HTTPException(409, detail=detail) from None
+    expected = 0 if sponsor is None else holder_fee.FEE
+    if proof['spendBundleId'] != h(bundle.name()) or proof['feeMojos'] != expected:
         raise HTTPException(409)
     if pending:
         store.release_expired(governance, pending['package'], proof['quotePeakTimestamp'])
@@ -555,8 +584,11 @@ async def _deliver(board, runtime, snap, doc, package, governance, coin):
         raise HTTPException(503)
     if store.status(package, int(runtime.clock()))['stage'] != 'READY':
         raise HTTPException(409)
+    if sponsor is not None and sponsor != holder_fee.current(package, doc, int(runtime.clock())):
+        raise HTTPException(409, detail='VOTE_FEE_OFFER_UNAVAILABLE')
     try:
-        store.reserve(package, governance, bundle, doc['expiresAt'], int(runtime.clock()))
+        store.reserve(package, governance, bundle, doc['expiresAt'], int(runtime.clock()),
+                      sponsor=sponsor, original=original)
     except sqlite3.IntegrityError:
         if store.saved(package):
             return await observe(board, runtime, snap, package)
