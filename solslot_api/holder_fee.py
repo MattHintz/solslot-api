@@ -124,10 +124,11 @@ def _credential(package, doc, now):
     return parse_offer(file.read_bytes(), pin, package, doc, now)
 
 
-async def preflight(vote, offer, provider):
+async def preflight(vote, offer, provider, *, retry_tip=None):
     combined = offer.attach(vote)
     exact = _CommitteeQuote(combined, provider)
-    proof = await check_network_fee(combined, exact, 300, expected_fee=FEE, max_cost=MAX_COST)
+    proof = await check_network_fee(combined, exact, 300, expected_fee=FEE, max_cost=MAX_COST,
+                                    detect_advance=True, retry_tip=retry_tip)
     exact.validate()
     require(exact.checked and proof['spendBundleId'] == '0x' + combined.name().hex() and proof['feeMojos'] == FEE)
     original = admission_conditions(vote, proof['quoteHeight'], 'mainnet', reviewed_network='mainnet')

@@ -91,7 +91,24 @@ async def build_valuation_operation(publication, action, ballot, *, anchor, prov
     return operation.bundle(), review['proposalId']
 
 
-async def check_network_fee(bundle, provider, target_seconds, *, expected_fee, max_cost=None):
+class QuoteAdvanced(ValueError):
+    """An otherwise valid quotation was superseded by a later peak."""
+
+    def __init__(self, peak):
+        super().__init__('The quoted Mainnet peak advanced during preflight')
+        self.tip = (peak['height'], peak['header_hash'])
+
+
+class QuoteOverCap(ValueError):
+    """The exact quoted fee exceeds the authority for this bundle."""
+
+
+class QuoteInputUnavailable(ValueError):
+    """A spend is pending, unavailable or already consumed."""
+
+
+async def check_network_fee(bundle, provider, target_seconds, *, expected_fee, max_cost=None,
+                            detect_advance=False, retry_tip=None):
     """Send only the native cost and individual coin IDs to the read provider."""
     actual_fee = sum(c.amount for c in bundle.removals()) - sum(c.amount for c in bundle.additions())
     if actual_fee != expected_fee:
@@ -101,6 +118,8 @@ async def check_network_fee(bundle, provider, target_seconds, *, expected_fee, m
     await check_primary_network(provider, 'mainnet')
     peak = synced_peak(await provider.get_blockchain_state_primary())
     height = peak['height']
+    if retry_tip is not None and retry_tip != (height, peak['header_hash']):
+        raise QuoteAdvanced(peak)
     conditions = admission_conditions(bundle, height, 'mainnet', reviewed_network='mainnet')
     cost = int(conditions.cost)
     if max_cost is not None and cost > max_cost:
@@ -120,14 +139,19 @@ async def check_network_fee(bundle, provider, target_seconds, *, expected_fee, m
     if minimum > expected_fee:
         if expected_fee == 0:
             raise ValueError(f'Current fee preflight requires {minimum} mojos for {cost} cost. The approved cap is zero.')
-        raise ValueError(f'Current fee preflight requires {minimum} mojos, above the approved sponsor payment')
+        raise QuoteOverCap(f'Current fee preflight requires {minimum} mojos, above the approved sponsor payment')
     require_absolute_admission(conditions, height=quoted_height, peak_time=timestamp)
     await require_relative_admission(conditions, bundle, provider=provider, height=quoted_height,
                                      peak_time=timestamp, network='mainnet')
     if not await provider._primary_inputs_clear(bundle.to_json_dict()):
-        raise ValueError('A confirmed input is spent, pending, or unavailable')
+        raise QuoteInputUnavailable('A confirmed input is spent, pending, or unavailable')
     await check_primary_network(provider, 'mainnet')
     final_peak = synced_peak(await provider.get_blockchain_state_primary())
+    if detect_advance and final_peak['height'] > quoted_height and quoted_height == height:
+        original = await provider.primary.get_block_record_by_height(height)
+        if (original.get('success') is True and original['block_record']['height'] == height
+                and original['block_record']['header_hash'] == peak['header_hash']):
+            raise QuoteAdvanced(final_peak)
     if final_peak['height'] != quoted_height:
         raise ValueError('The quoted Mainnet peak changed during preflight; check the saved package again')
     if quoted_height == height:

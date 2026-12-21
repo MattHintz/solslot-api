@@ -74,3 +74,43 @@ async def test_paid_opening_enforces_signed_amount_quote_and_cost(fixture):
     f.fee['estimates'] = [6]
     with pytest.raises(ValueError, match='above the approved sponsor payment'):
         await export.check_network_fee(f.bundle, f.node, 300, expected_fee=5, max_cost=1000)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("situation", ["normal", "unrelated", "fork", "rollback", "unavailable", "above"])
+async def test_sponsored_quote_drift_preserves_limits(fixture, situation):
+    f = fixture
+    height = f.fee['peak_height']
+    original = f.state['blockchain_state']['peak']
+    new = {'height': height + 1, 'header_hash': '02' * 32}
+    moved = dict(f.state, blockchain_state=dict(f.state['blockchain_state'], peak=new))
+    f.bundle.removals = lambda: [NS(amount=6)]
+    f.fee['estimates'] = [6 if situation == 'above' else 5]
+    f.node._primary_inputs_clear.return_value = situation != 'unavailable'
+    block = dict(original, header_hash='03' * 32) if situation == 'fork' else original
+    f.node.primary = NS(get_block_record_by_height=AsyncMock(return_value=dict(success=True, block_record=block)))
+    f.node.get_blockchain_state_primary.side_effect = [f.state, f.state, moved, moved]
+    options = dict(expected_fee=5, max_cost=1000, detect_advance=situation != 'unrelated')
+    errors = {'normal': export.QuoteAdvanced, 'unavailable': export.QuoteInputUnavailable,
+              'above': export.QuoteOverCap, 'rollback': export.QuoteAdvanced}
+    with pytest.raises(ValueError) as stopped:
+        await export.check_network_fee(f.bundle, f.node, 300, **options)
+    assert type(stopped.value) is errors.get(situation, ValueError)
+    assert f.node.get_fee_estimate.await_count == 1
+    if situation in ('unrelated', 'unavailable', 'above'):
+        f.node.primary.get_block_record_by_height.assert_not_awaited()
+    if situation not in ('normal', 'rollback'):
+        return
+    tip = stopped.value.tip
+    assert tip == (height + 1, new['header_hash'])
+    if situation == 'rollback':
+        f.node.get_blockchain_state_primary.side_effect = [f.state, f.state]
+        with pytest.raises(export.QuoteAdvanced):
+            await export.check_network_fee(f.bundle, f.node, 300, retry_tip=tip, **options)
+        assert f.node.get_fee_estimate.await_count == 1
+    else:
+        f.node.get_blockchain_state_primary.side_effect = [moved] * 4
+        f.fee['peak_height'] = height + 1
+        result = await export.check_network_fee(f.bundle, f.node, 300, retry_tip=tip, **options)
+        assert result['feeMojos'] == 5 and result['quoteHeight'] == height + 1
+        assert f.node.get_fee_estimate.await_count == 2
