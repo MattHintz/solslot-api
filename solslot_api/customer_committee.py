@@ -1,6 +1,7 @@
 """Mainnet customer voting. No administrative roster, publication or payment capability."""
 import asyncio
 import json
+import logging
 import sqlite3
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -19,6 +20,7 @@ from solslot_puzzles.holdings import HoldingKind
 
 from . import committee_agenda as agenda
 from . import holder_fee
+from .mainnet_valuation_export import QuoteAdvanced, QuoteInputUnavailable, QuoteOverCap
 from .config import get_settings
 from .credential_auth import VAULT_SESSION_COOKIE, verify_vault_session
 from .generation_chain_evidence import current_evidence_unchanged, public_bill, resolve_generation_chain
@@ -493,6 +495,17 @@ async def receipt(package: Identity, context=Depends(authenticated)):
     return result
 
 
+# Record the failure class only. Never log a request, identifier, exception,
+# network response, wallet, signature or sponsor document.
+_support_log = logging.getLogger(__name__)
+_support_reasons = frozenset({
+    'VOTE_ASSEMBLY_UNAVAILABLE', 'VOTE_FEE_OFFER_UNAVAILABLE', 'VOTE_ADMISSION_UNAVAILABLE',
+    'VOTE_NETWORK_MOVED', 'VOTE_NETWORK_PRICE', 'VOTE_INPUT_UNAVAILABLE',
+    'VOTE_FEE_PREFLIGHT_UNAVAILABLE', 'VOTE_IN_PROGRESS', 'VOTE_REVIEW_CHANGED',
+    'VOTE_REVIEW_UNAVAILABLE',
+})
+
+
 @router.post('/support')
 async def support(body: Support | Resume | SponsoredResume, context=Depends(authenticated)):
     board, runtime, snap, custody = context
@@ -516,13 +529,13 @@ async def support(body: Support | Resume | SponsoredResume, context=Depends(auth
         if isinstance(body, (Resume, SponsoredResume)):
             now = int(runtime.clock())
             if store.status(package, now)['stage'] != 'READY':
-                raise HTTPException(409)
+                raise HTTPException(409, detail='VOTE_REVIEW_UNAVAILABLE')
             chain = await read_chain(runtime)
             active = view(chain, custody.owner, now)['active']
             if (not active or active['stage'] != 'OPEN' or not _permitted_proposal(active, snap['generationId'])
                     or not any(compatible(doc, active, inputs(chain), snap, c, now)
                                for c in active['holdings'] if c['coinId'] == coin)):
-                raise HTTPException(409)
+                raise HTTPException(409, detail='VOTE_REVIEW_CHANGED')
             if isinstance(body, SponsoredResume):
                 sponsor = holder_fee.current(package, doc, now)
                 if sponsor is None or sponsor.identity != body.offerId:
@@ -531,13 +544,19 @@ async def support(body: Support | Resume | SponsoredResume, context=Depends(auth
             await sign_holder_ballot(package, coin, bytes.fromhex(body.signature[2:]), provider=provider,
                                      store=store, clock=runtime.clock)
         return await _deliver(board, runtime, snap, doc, package, governance, coin, sponsor=sponsor)
+    except HTTPException as exc:
+        if isinstance(body, SponsoredResume):
+            reason = exc.detail if type(exc.detail) is str and exc.detail in _support_reasons else 'VOTE_RECHECK'
+            _support_log.warning('Sponsor review held %s', reason)
+        raise
     finally:
         board.preparing.discard(governance)
 
 
 async def _deliver(board, runtime, snap, doc, package, governance, coin, *, sponsor=None):
     store, provider = board.journal, runtime.provider
-    # One retry for a transient assembly read only. Never loop over admission, reserve or push.
+    primary = provider.primary if sponsor is not None else None
+    # Only transient reads can repeat. No retry around reservation or push.
     for attempt in range(2):
         try:
             op = await build_holder_operation(package, anchor=runtime.index.anchor, provider=provider,
@@ -565,7 +584,27 @@ async def _deliver(board, runtime, snap, doc, package, governance, coin, *, spon
         if sponsor is None:
             proof = await check_zero_fee(bundle, provider, 300)
         else:
-            bundle, proof = await holder_fee.preflight(original, sponsor, provider)
+            try:
+                bundle, proof = await holder_fee.preflight(original, sponsor, provider)
+            except QuoteAdvanced as movement:
+                # A single fresh quote inside this holder's click. No new spend or authorization.
+                # All post-quote checks below still apply to the single returned result.
+                await ballot_inputs_unchanged(doc, provider)
+                unchanged(runtime, snap)
+                now = int(runtime.clock())
+                if (not board.accepting or board.journal is not store or runtime.provider is not provider
+                        or provider.primary is not primary or store.saved(package)
+                        or store.pending_for(governance) or pending
+                        or now + 40 >= doc['expiresAt'] or store.status(package, now)['stage'] != 'READY'
+                        or sponsor != holder_fee.current(package, doc, now)):
+                    raise HTTPException(409, detail='VOTE_NETWORK_MOVED') from None
+                bundle, proof = await holder_fee.preflight(original, sponsor, provider, retry_tip=movement.tip)
+    except (QuoteAdvanced, QuoteInputUnavailable, QuoteOverCap) as exc:
+        if sponsor is None:
+            raise HTTPException(409, detail='ZERO_FEE_PREFLIGHT_UNAVAILABLE') from None
+        reason = ('VOTE_NETWORK_MOVED' if isinstance(exc, QuoteAdvanced) else
+                  'VOTE_NETWORK_PRICE' if isinstance(exc, QuoteOverCap) else 'VOTE_INPUT_UNAVAILABLE')
+        raise HTTPException(409, detail=reason) from None
     except (ChiaProviderError, TimeoutError, httpx.HTTPError, OSError):
         # The private relay returns the same error for admission refusal and transport loss.
         # Do not assert a positive fee, authorize a fee, or consume the one-send record.
@@ -584,6 +623,9 @@ async def _deliver(board, runtime, snap, doc, package, governance, coin, *, spon
         raise HTTPException(503)
     if store.status(package, int(runtime.clock()))['stage'] != 'READY':
         raise HTTPException(409)
+    if sponsor is not None and (board.journal is not store or runtime.provider is not provider
+                                or provider.primary is not primary):
+        raise HTTPException(409, detail='VOTE_ADMISSION_UNAVAILABLE')
     if sponsor is not None and sponsor != holder_fee.current(package, doc, int(runtime.clock())):
         raise HTTPException(409, detail='VOTE_FEE_OFFER_UNAVAILABLE')
     try:
