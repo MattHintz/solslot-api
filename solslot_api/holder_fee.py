@@ -15,7 +15,8 @@ from chia_rs import AugSchemeMPL, G1Element, SpendBundle
 from chia_rs.sized_bytes import bytes32
 
 from .committee_admission import _CommitteeQuote
-from .mainnet_valuation_export import check_network_fee
+from .mainnet_valuation_export import check_network_fee, QuoteAdvanced, QuoteInputUnavailable, QuoteOverCap
+from .protocol_submission import ProtocolSubmissionError
 from .protocol_admission import admission_conditions
 
 FEE = 7_000_000_000
@@ -124,16 +125,34 @@ def _credential(package, doc, now):
     return parse_offer(file.read_bytes(), pin, package, doc, now)
 
 
+class FeeReviewHeld(ValueError):
+    """Coarse pre-dispatch location. Never carry signatures, inputs or error text."""
+
+    def __init__(self, stage):
+        self.stage = stage if stage in ('link', 'node', 'check', 'original') else 'verification'
+        super().__init__('Sponsor verification incomplete')
+
+
 async def preflight(vote, offer, provider, *, retry_tip=None):
-    combined = offer.attach(vote)
-    exact = _CommitteeQuote(combined, provider)
-    proof = await check_network_fee(combined, exact, 300, expected_fee=FEE, max_cost=MAX_COST,
-                                    detect_advance=True, retry_tip=retry_tip)
-    exact.validate()
-    require(exact.checked and proof['spendBundleId'] == '0x' + combined.name().hex() and proof['feeMojos'] == FEE)
-    original = admission_conditions(vote, proof['quoteHeight'], 'mainnet', reviewed_network='mainnet')
-    require(not original.reserve_fee and original.removal_amount == original.addition_amount)
-    return combined, proof
+    stage = 'link'
+    try:
+        combined = offer.attach(vote)
+        stage = 'node'
+        exact = _CommitteeQuote(combined, provider)
+        stage = 'check'
+        proof = await check_network_fee(combined, exact, 300, expected_fee=FEE, max_cost=MAX_COST,
+                                        detect_advance=True, retry_tip=retry_tip)
+        stage = 'node'
+        exact.validate()
+        require(exact.checked and proof['spendBundleId'] == '0x' + combined.name().hex() and proof['feeMojos'] == FEE)
+        stage = 'original'
+        original = admission_conditions(vote, proof['quoteHeight'], 'mainnet', reviewed_network='mainnet')
+        require(not original.reserve_fee and original.removal_amount == original.addition_amount)
+        return combined, proof
+    except (QuoteAdvanced, QuoteInputUnavailable, QuoteOverCap):
+        raise
+    except (ValueError, ProtocolSubmissionError):
+        raise FeeReviewHeld(stage) from None
 
 
 def reserve(db, package, offer, vote, combined):
