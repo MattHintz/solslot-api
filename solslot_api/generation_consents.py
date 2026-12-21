@@ -445,7 +445,7 @@ async def prepare_consent(request,*,anchor,provider,store,clock=time.time,settin
                     from solslot_puzzles.generation_redemptions import redemption_bill
                     from .generation_redemption_evidence import verified_redemption_source
                     if registry.pause_mask&8:raise ValueError('new redemption funding is paused')
-                    source,redemption_records=await verified_redemption_source(request.redemption,governance=gov,provider=provider)
+                    source,redemption_records=await verified_redemption_source(request.redemption,governance=gov,provider=provider,evidence=chain)
                     bill=redemption_bill(gov,source,request.redemption.plan(),bytes32.from_hexstr(request.redemption.deed_launcher_puzzle_hash))
                 else:
                     if registry.reopening or request.scope&registry.pause_mask!=request.scope:
@@ -510,6 +510,9 @@ async def prepare_consent(request,*,anchor,provider,store,clock=time.time,settin
             phase('RECHECKING_INPUTS')
             if not await current_evidence_unchanged(chain,provider=provider):raise ValueError('chain changed during preparation')
             await consent_inputs_unchanged(document,provider)
+            if redemption_records:
+                from .generation_redemption_evidence import redemption_inputs_unchanged
+                await redemption_inputs_unchanged(redemption_records, provider)
             phase('SAVING_REVIEW')
             identity=store.save(request,document,now)
             return store.status(identity,now)

@@ -221,3 +221,26 @@ async def test_exact_mainnet_timeout_dispatch_or_fail_before_push(run, redirect_
     assert (await advance_inventory_timeout(**options))["state"] == "RELEASED"
     assert (await advance_inventory_timeout(**options))["state"] == "RELEASED"
     assert len(pushes) == 4
+
+
+@pytest.mark.asyncio
+async def test_redemption_rejects_live_reservation_and_returned_inventory(run):
+    from solslot_api.generation_coin_evidence import read_confirmed_coin
+    from solslot_api.generation_redemption_placement import require_placement
+
+    async def read(identity):
+        return read_confirmed_coin(run.node.records[hx(identity)], identity)
+
+    async def spend(identity, height):
+        return run.node.spends[identity, height]
+
+    provider = NS(get_puzzle_and_solution_primary=spend)
+    tr, release = run.reserves[-1], run.returns[-1]
+    item = NS(coin=tr.spend.coin, terms=run.terms, inner=make_inventory_available_inner(run.terms))
+    with pytest.raises(ValueError, match='pending deed reservation'):
+        await require_placement(item, provider, read)
+    run.node.records[hx(tr.reserved_coin.name())] = record(tr.reserved_coin, 101, 104)
+    run.node.records[hx(release.next_coin.name())] = record(release.next_coin, 104)
+    run.node.spends[(hx(tr.reserved_coin.name()), 104)] = release.spend.to_json_dict()
+    with pytest.raises(ValueError, match='unsold inventory'):
+        await require_placement(item, provider, read)
