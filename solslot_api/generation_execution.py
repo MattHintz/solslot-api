@@ -345,7 +345,7 @@ async def prepare_maintenance(body:MaintenanceRequest,*,anchor,provider,journal,
             from solslot_puzzles.generation_redemptions import fund_redemption
             from .generation_redemption_evidence import verified_redemption_source
             intent=body.redemption
-            source,redemption_records=await verified_redemption_source(intent,governance=gov,provider=provider)
+            source,redemption_records=await verified_redemption_source(intent,governance=gov,provider=provider,evidence=evidence)
             operation=fund_redemption(gov,gov_tip,reg,reg_tip,bytes32.from_hexstr(body.proposal_id),
                 source,intent.plan(),bytes32.from_hexstr(intent.deed_launcher_puzzle_hash)).operation
         elif body.kind=='CLOSE_REWARD_EPOCH':
