@@ -152,6 +152,26 @@ async def check_network_fee(bundle, provider, target_seconds, *, expected_fee, m
         if (original.get('success') is True and original['block_record']['height'] == height
                 and original['block_record']['header_hash'] == peak['header_hash']):
             raise QuoteAdvanced(final_peak)
+    if (detect_advance and expected_fee > 0 and retry_tip is None and
+            height + 1 == quoted_height and quoted_height + 1 == final_peak['height']):
+        # A new block arrived before the quote and a second during the input
+        # checks. Discard the quote. Only a contiguous pair on the same primary
+        # can enter the existing single reread in the holder's current action.
+        original = await provider.primary.get_block_record_by_height(height)
+        middle = await provider.primary.get_block_record_by_height(quoted_height)
+        first = original.get('block_record')
+        second = middle.get('block_record')
+        if (original.get('success') is True and middle.get('success') is True
+                and isinstance(first, dict) and isinstance(second, dict)
+                and type(first.get('height')) is int and first['height'] == height
+                and type(second.get('height')) is int and second['height'] == quoted_height
+                and first.get('header_hash') == peak['header_hash'] == second.get('prev_hash')
+                and isinstance(second.get('header_hash'), str)
+                and re.fullmatch(r'(?:0x)?[0-9a-fA-F]{64}', second['header_hash'])
+                and second['header_hash'] == final_peak.get('prev_hash')
+                and len({bytes32.from_hexstr(v) for v in
+                         (peak['header_hash'], second['header_hash'], final_peak['header_hash'])}) == 3):
+            raise QuoteAdvanced(final_peak)
     if final_peak['height'] != quoted_height:
         raise ValueError('The quoted Mainnet peak changed during preflight; check the saved package again')
     if quoted_height == height:

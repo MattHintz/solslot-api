@@ -609,8 +609,12 @@ async def _deliver(board, runtime, snap, doc, package, governance, coin, *, spon
         # The private relay returns the same error for admission refusal and transport loss.
         # Do not assert a positive fee, authorize a fee, or consume the one-send record.
         raise HTTPException(503, detail='VOTE_ADMISSION_UNAVAILABLE') from None
-    except (ValueError, ProtocolSubmissionError):
+    except (ValueError, ProtocolSubmissionError) as exc:
         detail = 'ZERO_FEE_PREFLIGHT_UNAVAILABLE' if sponsor is None else 'VOTE_FEE_PREFLIGHT_UNAVAILABLE'
+        # Preserve the 409 detail for older clients. No wallet IDs or diagnostics
+        # in the header. This never changes the status of an ambiguous send.
+        if sponsor is not None and isinstance(exc, holder_fee.FeeReviewHeld):
+            raise HTTPException(409, detail=detail, headers={'X-Solslot-Vote-Check': exc.stage}) from None
         raise HTTPException(409, detail=detail) from None
     expected = 0 if sponsor is None else holder_fee.FEE
     if proof['spendBundleId'] != h(bundle.name()) or proof['feeMojos'] != expected:
