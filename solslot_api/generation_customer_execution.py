@@ -58,7 +58,10 @@ def validate_customer_bundle(bundle, review):
             or review['registrationId']!=identity or review['requestKey']!=request_key(identity)
             or review['identityVerified'] is not False or review['requiresFreshIdCheck'] is not True
             or type(review['authorizedAt']) is not int or not 0<review['authorizedAt']<consent.expires_at
-            or type(review['feeCapMojos']) is not int or not 0<=review['feeCapMojos']<=1_000_000_000):
+            or type(review['feeCapMojos']) is not int
+            or not (0 <= review['feeCapMojos'] <= 1_000_000_000
+                    or (consent.message()['network'] == 'mainnet'
+                        and review['feeCapMojos'] == 100_000_000_000))):
         raise ValueError('customer review changes its generation, consent or admission boundary')
     owner_hex=review['ownerPublicKey']
     if not isinstance(owner_hex,str) or not owner_hex.startswith('0x'):

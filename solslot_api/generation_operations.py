@@ -136,7 +136,11 @@ class GenerationOperationJournal:
         if ('0x' + operation.generation.hex() != self.generation_id or operation.kind not in KINDS
                 or not isinstance(request_key, str) or not 1 <= len(request_key) <= 128
                 or any(not (c.isascii() and (c.isalnum() or c in '-_:')) for c in request_key)
-                or type(fee_cap) is not int or not 0 <= fee_cap <= 1_000_000_000
+                or type(fee_cap) is not int
+                or not (0 <= fee_cap <= 1_000_000_000
+                        or (self.network == 'mainnet' and not self.sols_batch
+                            and operation.kind == 'CREATE_CUSTOMER_VAULT'
+                            and fee_cap == 100_000_000_000))
                 or type(now) is not int or now <= 0):
             raise ValueError('operation requires exact generation, bounded request key and reviewed fee cap')
         self._check_mainnet_kind(operation.kind)

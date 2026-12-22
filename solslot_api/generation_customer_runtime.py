@@ -63,7 +63,11 @@ class CustomerCreationPolicy:
                 or type(self.maximum_fee_parent_mojos) is not int
                 or not 1<=self.maximum_fee_parent_mojos<=(10_000_000_000_000 if self.public else 1_000_000_000_000)
                 or type(self.maximum_parent_mojos) is not int or not 1<=self.maximum_parent_mojos<=1_000_000_000_000
-                or type(self.fee_cap_mojos) is not int or not 1<=self.fee_cap_mojos<=1_000_000_000
+                or type(self.fee_cap_mojos) is not int
+                or not (1 <= self.fee_cap_mojos <= 1_000_000_000
+                        or (self.public and self.network == 'mainnet'
+                            and self.fee_cap_mojos == 100_000_000_000
+                            and self.maximum_fee_parent_mojos >= self.fee_cap_mojos))
                 or type(self.issued_at) is not int or self.issued_at>now
                 or (not self.public and (type(self.expires_at) is not int
                     or not now<self.expires_at<=self.issued_at+172800))):
