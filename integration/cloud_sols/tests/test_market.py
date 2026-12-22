@@ -151,3 +151,41 @@ async def test_api_receipt(tmp_path, monkeypatch, asset):
             headers={"X-Solslot-Order-Receipt": receipt},
         )
         assert status.status_code == 200
+
+
+async def test_separate_base_profile(tmp_path, monkeypatch):
+    from solslot_api.cloud_sols.market import BASE_PROFILE, BASE_USDC, published_quotes
+
+    app, now, _ = await setup(tmp_path, monkeypatch)
+    doc = await published_book(app).source()
+    original = published_quotes(doc, now)
+    assert len(original) == 3
+    cat = doc["catalog"]
+    ref = cat["deedReference"]
+    doc["paymentProfile"] = BASE_PROFILE
+    with pytest.raises(ValueError):
+        published_quotes(doc, now)
+    cat["approvedPaymentAssets"] = [{"assetId": BASE_USDC, "decimals": 3}]
+    with pytest.raises(ValueError):
+        published_quotes(doc, now)
+    ref["paymentAtomicByAsset"] = {BASE_USDC: ref["paymentAtomicByAsset"][BASE_USDC]}
+    (quote,) = published_quotes(doc, now)
+    assert quote.asset == BASE_USDC and quote.snapshot != original[0].snapshot
+
+    async def base_book():
+        return doc
+
+    with pytest.raises(ValueError):
+        await Market(None, base_book).recheck(original[0])
+    for marker in ("unapproved", None, "joint-v1"):
+        with pytest.raises(ValueError):
+            published_quotes(dict(doc, paymentProfile=marker), now)
+    doc.pop("paymentProfile")
+    with pytest.raises(ValueError):
+        published_quotes(doc, now)
+    doc["paymentProfile"] = BASE_PROFILE
+    other = next(k for k in TOKENS if k != BASE_USDC)
+    cat["approvedPaymentAssets"][0]["assetId"] = other
+    ref["paymentAtomicByAsset"] = {other: str(quote.paid)}
+    with pytest.raises(ValueError):
+        published_quotes(doc, now)

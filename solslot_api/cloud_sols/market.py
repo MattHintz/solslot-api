@@ -19,8 +19,10 @@ from solslot_api.sunnymeade_value import SUBTOTAL_MINOR
 from . import oauth
 from .vault import MAINNET, binary, require
 
+BASE_USDC = "0xfa4a180ac326e67ea289b869e3448256f6af05721f7cf934cb9901baa6b7a99d"
+BASE_PROFILE = "base-usdc-v1"
 TOKENS = {
-    "0xfa4a180ac326e67ea289b869e3448256f6af05721f7cf934cb9901baa6b7a99d": "Base USDC",
+    BASE_USDC: "Base USDC",
     "0xbbb51b246fbec1da1305be31dcf17151ccd0b8231a1ec306d7ce9f5b8c742b9e": "Ethereum USDC",
     "0x634f9f0de1a6c39a2189948b8e61b6852fbf774f73b0e36e143e841c49a0798c": "Ethereum USDT",
 }
@@ -120,10 +122,17 @@ def published_quotes(doc, now):
         and now < end <= checked + 46
         and cat["nativePaymentReady"] is False
     )
+    # Only the order service can select the separately attested Base release.
+    # Missing tenders in a joint release must keep checkout closed.
+    if "paymentProfile" in doc:
+        require(doc["paymentProfile"] == BASE_PROFILE)
+        tenders = (BASE_USDC,)
+    else:
+        tenders = tuple(TOKENS)
     assets = cat["approvedPaymentAssets"]
     require(
-        len(assets) == 3
-        and {r["assetId"] for r in assets if r["decimals"] == 3} == TOKENS.keys()
+        len(assets) == len(tenders)
+        and {r["assetId"] for r in assets if r["decimals"] == 3} == set(tenders)
     )
     inv = cat["inventory"]
     require(
@@ -138,11 +147,11 @@ def published_quotes(doc, now):
     ref = cat["deedReference"]
     amounts = ref["paymentAtomicByAsset"]
     require(
-        amounts.keys() == TOKENS.keys() and ref["rateBasis"] in ("INITIAL", "RESERVE")
+        amounts.keys() == set(tenders) and ref["rateBasis"] in ("INITIAL", "RESERVE")
     )
     snapshot = hashlib.sha256(
         json.dumps(
-            [GENERATION, inv, ref], sort_keys=True, separators=(",", ":")
+            [GENERATION, tenders, inv, ref], sort_keys=True, separators=(",", ":")
         ).encode()
     ).hexdigest()
     return tuple(
@@ -153,7 +162,7 @@ def published_quotes(doc, now):
             end,
             snapshot,
         )
-        for asset in TOKENS
+        for asset in tenders
     )
 
 

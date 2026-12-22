@@ -4,6 +4,10 @@ This is a private Mainnet release candidate. A customer chooses a Chia vault and
 
 Direct SOLS purchases do not require a native Solslot vault or Private ID. Native vault ownership, recovery, enrollment, governance, sponsor services and SmartDeed eligibility are unchanged. A hosted authorization grants no authority to submit a native vault spend. Never import a Testnet grant, spending limit or vault selection into Mainnet.
 
+## Payment profiles
+
+The unmarked joint market requires the full reviewed set of Base USDC, Ethereum USDC and Ethereum USDT on Chia. The separate Base release must explicitly publish `paymentProfile=base-usdc-v1` and quote only the exact Base USDC asset. The Cloud Wallet worker relies on the order service for release selection and admission. It never chooses a profile from missing prices or wallet balances. Switching profiles invalidates pending quotes. Unsupported profiles remain closed. The order service and settlement admission changes for a Base release belong to the separate launch package.
+
 ## Validate the candidate
 
 Use the matching protocol, API and website revisions in the release comparison. The API pins Chia 2.7.4. Keep the cargo target and browser build in private Linux storage outside the repository. Reuse installed web dependencies only after comparing lockfiles. The synthetic fixture has no real wallet keys or live coins. Keep the entire integration directory out of deployment artifacts.

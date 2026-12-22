@@ -73,6 +73,7 @@ async def main(require_market=False):
         snapshot["network"] == "mainnet"
         and snapshot["generationId"] == oauth.GENERATION
     )
+    report["paymentProfile"] = snapshot.get("paymentProfile", "joint-v1")
     report["ordersEnabled"] = snapshot["enabled"] is True
     report["solsAssetAdvertised"] = bool(snapshot.get("solsAssetId"))
     report["catalog"] = bool(snapshot.get("catalog"))
@@ -110,7 +111,12 @@ async def main(require_market=False):
     report["marketReadyForRehearsal"] = all(
         (
             report["ordersEnabled"],
-            report["liveQuotes"] == len(market.TOKENS),
+            report["liveQuotes"]
+            == (
+                1
+                if report["paymentProfile"] == market.BASE_PROFILE
+                else len(market.TOKENS)
+            ),
             report["solsAssetAdvertised"],
             report["candidateAvailable"],
             report["identityRequiredForSols"] is False,
