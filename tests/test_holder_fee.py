@@ -95,3 +95,72 @@ def test_invalid_spends_rejected_even_if_pinned(case):
     raw, pin = build(rows)
     with pytest.raises(ValueError):
         fee.parse_offer(raw+b' ', pin, ident(7), doc, TEST_END-1)
+
+
+@pytest.mark.asyncio
+async def test_persistent_priority_pins_first_valid_grant(case,tmp_path,monkeypatch):
+    """A later grant can serve one explicit queue intent, never replace its pinned sponsor."""
+    from types import SimpleNamespace as NS
+    from unittest.mock import AsyncMock
+    from solslot_api import customer_committee as cc
+    from solslot_api.committee_delivery import Delivery
+    from fastapi import HTTPException
+    doc, rows, build = case
+    doc['request']['selected']=[{'vaultLauncherId':ident(11)}]
+    package, coin, gov = ident(7), ident(3), ident(2)
+    now = [TEST_END-300]
+    clock = lambda: now[0]
+    store = cc.HolderJournal(str(tmp_path/'holder.db'),ident(15))
+    board = NS(journal=store, accepting=True, preparation=None, preparing=set(), delivery=Delivery(store))
+    runtime = NS(clock=clock, index=NS(anchor=None))
+    monkeypatch.setattr(store,'document',lambda key:doc)
+    monkeypatch.setattr(store,'status',lambda *a:{'stage':'READY'})
+    monkeypatch.setattr(cc,'personal',lambda *a:coin)
+    monkeypatch.setattr(cc,'fresh_snapshot',AsyncMock(return_value=dict(generationId=ident(15))))
+    monkeypatch.setattr(cc,'unchanged',lambda *a:None)
+    monkeypatch.setattr(cc,'custody_for',lambda *a:NS(owner='synthetic'))
+    monkeypatch.setattr(cc,'view',lambda *a:dict(active=dict(stage='OPEN',holdings=[dict(coinId=coin)])))
+    monkeypatch.setattr(cc,'inputs',lambda *a:{})
+    monkeypatch.setattr(cc,'read_chain',AsyncMock())
+    monkeypatch.setattr(cc,'check_current_review',AsyncMock())
+    monkeypatch.setattr(cc,'compatible',lambda *a:True)
+    monkeypatch.setattr(cc,'_permitted_proposal',lambda *a:True)
+    attempts=[]
+    async def preflight(*a,**kw):
+        attempts.append(kw['sponsor'])
+        if len(attempts)<=2:
+            raise HTTPException(409,detail='VOTE_NETWORK_PRICE')
+    monkeypatch.setattr(cc,'_deliver',preflight)
+    monkeypatch.delenv('SOLSLOT_HOLDER_FEE_SHA256', raising=False)
+    with store._db(write=True) as db:
+        db.execute('INSERT INTO generation_ballot_reviews VALUES(?,?,?,?,?)',
+                   (package,'fixture','fixture',json.dumps(doc),now[0]))
+        db.execute('INSERT INTO generation_ballot_signatures VALUES(?,?,?,?)',(package,coin,'0x00',now[0]))
+        db.execute('''INSERT INTO committee_delivery(package,coin,governance,signature,accepted,deadline,due,automatic)
+                   VALUES(?,?,?,?,?,?,?,1)''',(package,coin,gov,b'\x00',now[0],TEST_END,now[0]))
+    assert await board.delivery.tick(board,runtime) and attempts==[None]
+    now[0]+=20
+    raw,pin=build(rows)
+    path=tmp_path/fee.GRANT
+    path.write_bytes(raw)
+    path.chmod(0o400)
+    monkeypatch.setenv('CREDENTIALS_DIRECTORY',str(tmp_path))
+    monkeypatch.setenv('SOLSLOT_HOLDER_FEE_SHA256',pin)
+    offer=fee.current(package,doc,clock())
+    assert offer and await board.delivery.tick(board,runtime)
+    assert attempts==[None,offer] and board.delivery.get(package)['offer']==offer.identity
+    board.delivery=Delivery(store)
+    # Same valid payment, differently serialized and repinned. The original identity wins.
+    new=raw+b' '
+    path.chmod(0o600)
+    path.write_bytes(new)
+    path.chmod(0o400)
+    monkeypatch.setenv('SOLSLOT_HOLDER_FEE_SHA256',sha256(new).hexdigest())
+    now[0]+=20
+    assert fee.current(package,doc,clock()).identity!=offer.identity
+    assert await board.delivery.tick(board,runtime) and attempts==[None,offer]
+    waiting=board.delivery.get(package)
+    assert waiting['state']=='waiting' and waiting['offer']==offer.identity
+    now[0]=TEST_END
+    assert await board.delivery.tick(board,runtime)
+    assert board.delivery.get(package)['state']=='expired' and len(attempts)==2 and not store.saved(package)

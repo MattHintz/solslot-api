@@ -50,6 +50,12 @@ class Support(BaseModel):
     signature: str = Field(pattern=r'^0x(?:[a-fA-F0-9]{128}|[a-fA-F0-9]{130}|[a-fA-F0-9]{192})$')
 
 
+class QueueVote(Support):
+    """Holder chooses automatic submission with no debit, including a separately approved sponsor."""
+    action: Literal['SUBMIT_WHEN_READY']
+    maximumExternalFeeMojos: int = Field(ge=holder_fee.FEE, le=holder_fee.FEE)
+
+
 class SaveOnly(Support):
     """Authenticate and retain the owner signature. Never submit from this request."""
     action: Literal['SAVE_SIGNED_VOTE']
@@ -80,11 +86,17 @@ class HolderJournal(GenerationBallotStore):
                 package TEXT PRIMARY KEY, governance TEXT UNIQUE NOT NULL, bundle BLOB NOT NULL,
                 tx TEXT NOT NULL, expires INTEGER NOT NULL, created INTEGER NOT NULL)''')
 
-    def reserve(self, package, governance, bundle, expires, now, *, sponsor=None, original=None):
+    def reserve(self, package, governance, bundle, expires, now, *, sponsor=None, original=None, delivery_lease=None):
         raw = bytes(bundle)
         with self._db(write=True) as db:
             if now >= expires or len(raw) > 2_000_000:
                 raise ValueError('Invalid delivery window or size')
+            if delivery_lease is not None:
+                intent = db.execute("""SELECT * FROM committee_delivery WHERE package=? AND governance=?
+                    AND state='waiting' AND lease=? AND deadline=? AND due>?""",
+                    (package, governance, delivery_lease, expires, now)).fetchone()
+                if not intent or intent['offer'] != (sponsor.identity if sponsor else None):
+                    raise ValueError('Delivery lease or sponsor changed')
             retained = db.execute('SELECT coalesce(sum(length(bundle)+1024),0) FROM committee_dispatch').fetchone()[0]
             admit_retained_bytes(db, retained, len(raw)+1024, self.MAX_RETAINED_BYTES)
             if sponsor is not None:
@@ -132,6 +144,7 @@ class Committee:
     preparation: object
     journal: HolderJournal
     accepting: bool = False
+    delivery: object | None = None
     # Coalesce live requests. The durable uniqueness constraints remain authoritative.
     preparing: set[str] = field(default_factory=set, init=False, repr=False)
 
@@ -210,6 +223,15 @@ async def authenticated(launcher: Identity, request: Request, settings=Depends(g
     board = request.app.state.committee
     if not board or board.journal.generation_id != settings.deployment_generation_id:
         raise HTTPException(503)
+    snap = await fresh_snapshot(runtime, launcher)
+    if (snap['owner'].lower() != owner.owner_key.lower() or snap['authType'] != owner.auth_type
+            or snap['vault']['vaultLauncherId'] != launcher):
+        raise HTTPException(403)
+    custody = custody_for(snap, runtime.index.anchor, board.preparation)
+    return board, runtime, snap, custody
+
+
+async def fresh_snapshot(runtime, launcher):
     if (founder := runtime.genesis_launcher(launcher)):
         await runtime.genesis_vaults.observe(runtime, founder)
     else:
@@ -221,12 +243,7 @@ async def authenticated(launcher: Identity, request: Request, settings=Depends(g
             # Only refresh this session's confirmed custody. No purchase or ID requirement.
             identity, _ = runtime.store.registered_vault(launcher)
             await runtime.observe_current_vault(identity)
-    snap = runtime.current_vault_snapshot(launcher)
-    if (snap['owner'].lower() != owner.owner_key.lower() or snap['authType'] != owner.auth_type
-            or snap['vault']['vaultLauncherId'] != launcher):
-        raise HTTPException(403)
-    custody = custody_for(snap, runtime.index.anchor, board.preparation)
-    return board, runtime, snap, custody
+    return runtime.current_vault_snapshot(launcher)
 
 
 def unchanged(runtime, snap):
@@ -393,6 +410,12 @@ async def dashboard(context=Depends(authenticated)):
         active['busy'] = (current['governance'] in board.preparing or
                           bool(pending and pending['expires'] > result['checkedAt']))
         active['signedReviews'] = []
+        if board.delivery and board.accepting:
+            active['automaticDelivery'] = True
+            queued = board.delivery.for_owner(active, current, snap, result['checkedAt'])
+            if queued:
+                active['deliveryPending'] = queued
+                active['busy'] = True
         if active['supported'] and active['stage'] == 'OPEN':
             active['signedReviews'] = list(recoverable(board, active, current, snap, result['checkedAt']))
             if board.accepting and active['holdings'] and not active['busy']:
@@ -473,6 +496,11 @@ async def observe(board, runtime, snap, package):
     response = dict(packageId=package, proposalId=doc['request']['proposalId'], coinId=original,
                     amount=doc['review']['selectedWeight'], expiresAt=doc['expiresAt'])
     if not bundle:
+        if board.delivery and (job := board.delivery.get(package)):
+            if int(runtime.clock()) >= job['deadline']:
+                return dict(**response, stage='EXPIRED')
+            if job['state'] == 'waiting':
+                return dict(**response, stage='UNCERTAIN', delivery='QUEUED')
         stage = store.status(package, int(runtime.clock()))['stage']
         return dict(**response, stage='SIGNED' if stage == 'READY' else stage)
     observed = await runtime.provider.observe_exact_protocol_bundle(bundle.to_json_dict())
@@ -513,7 +541,7 @@ _support_reasons = frozenset({
 
 
 @router.post('/support')
-async def support(body: SaveOnly | Support | Resume | SponsoredResume, context=Depends(authenticated)):
+async def support(body: SaveOnly | QueueVote | Support | Resume | SponsoredResume, context=Depends(authenticated)):
     board, runtime, snap, custody = context
     store, package, provider = board.journal, body.packageId, runtime.provider
     doc = store.document(package)
@@ -526,6 +554,12 @@ async def support(body: SaveOnly | Support | Resume | SponsoredResume, context=D
         raise HTTPException(503)
     personal(doc, snap)
     governance = doc['request']['expectedInputs']['governance']
+    if isinstance(body, QueueVote) and not board.delivery:
+        raise HTTPException(503)
+    if board.delivery and not isinstance(body, SaveOnly):
+        return board.delivery.accept(board, runtime, snap, body)
+    if board.delivery and board.delivery.get(package):
+        raise HTTPException(409, detail='VOTE_IN_PROGRESS')
     if governance in board.preparing:
         raise HTTPException(409, detail='VOTE_IN_PROGRESS')
     board.preparing.add(governance)
@@ -579,7 +613,7 @@ async def support(body: SaveOnly | Support | Resume | SponsoredResume, context=D
         board.preparing.discard(governance)
 
 
-async def _deliver(board, runtime, snap, doc, package, governance, coin, *, sponsor=None):
+async def _deliver(board, runtime, snap, doc, package, governance, coin, *, sponsor=None, delivery_lease=None):
     store, provider = board.journal, runtime.provider
     primary = provider.primary if sponsor is not None else None
     # Only transient reads can repeat. No retry around reservation or push.
@@ -660,7 +694,7 @@ async def _deliver(board, runtime, snap, doc, package, governance, coin, *, spon
         raise HTTPException(409, detail='VOTE_FEE_OFFER_UNAVAILABLE')
     try:
         store.reserve(package, governance, bundle, doc['expiresAt'], int(runtime.clock()),
-                      sponsor=sponsor, original=original)
+                      sponsor=sponsor, original=original, delivery_lease=delivery_lease)
     except sqlite3.IntegrityError:
         if store.saved(package):
             return await observe(board, runtime, snap, package)

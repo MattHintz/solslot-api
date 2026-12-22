@@ -36,8 +36,12 @@ def bls_message(key,text):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('core',[('mainnet',(2,))],indirect=True)
 
-@pytest.mark.parametrize('scheme',['chia_bls','evm'])
+@pytest.mark.parametrize('scheme',['chia_bls','evm','chia_bls_durable','evm_durable','chia_bls_auto','evm_auto'])
 async def test_non_admin_one_sgt_vote(core,tmp_path,monkeypatch,scheme):
+    automatic=scheme.endswith('_auto')
+    scheme=scheme.removesuffix('_auto')
+    durable = scheme.endswith('_durable')
+    scheme = scheme.removesuffix('_durable')
     c=core
     async def synced():return {'blockchain_state':{'sync':{'synced':True,'sync_mode':False}}}
     c.provider.get_blockchain_state_primary=synced
@@ -485,6 +489,37 @@ async def test_non_admin_one_sgt_vote(core,tmp_path,monkeypatch,scheme):
         monkeypatch.setattr(c.provider,'push_tx_confirmed_in_primary_mempool',push,raising=False)
         monkeypatch.setattr(c.provider,'observe_exact_protocol_bundle',observe,raising=False)
         monkeypatch.setattr(cc,'check_zero_fee',refuse)
+        if automatic:
+            from solslot_api.committee_delivery import Delivery
+            board.delivery=Delivery(board.journal)
+            intent=dict(authorize(outsider),action='SUBMIT_WHEN_READY',maximumExternalFeeMojos=7_000_000_000)
+            assert (await read())['active']['automaticDelivery']
+            for change in [dict(maximumExternalFeeMojos=1),dict(offerId=h(proposal)),dict(action='SAVE_SIGNED_VOTE')]:
+                assert (await browser.post(base+'/support',json=intent | change)).status_code==422
+            assert (await browser.post(base+'/support',json=intent | authorize(c.native_keys[2]))).status_code==409
+            assert not await board.delivery.tick(board,runtime)
+            for _ in range(2):
+                accepted=await browser.post(base+'/support',json=intent)
+                assert accepted.status_code==200 and accepted.json()['delivery']=='QUEUED',accepted.text
+            assert not pushes and not board.journal.signatures(one['packageId'])
+            assert (await read())['active']['deliveryPending']['packageId']==one['packageId']
+            await board.delivery.tick(board,runtime)
+            assert not pushes and len(board.journal.signatures(one['packageId']))==1
+            assert (await read(url))['stage']=='UNCERTAIN'
+            assert (await browser.post(base+'/support',json=resume)).status_code==409
+            board.journal=cc.HolderJournal(path,generation)
+            board.delivery=Delivery(board.journal)
+            c.sim.pass_time(uint64(6))
+            monkeypatch.setattr(cc,'check_zero_fee',preflight)
+            assert await board.delivery.tick(board,runtime)
+            assert len(pushes)==1 and (await read(url))['stage']=='SUBMITTED'
+            await c.sim.farm_block()
+            snap=await refresh()
+            c.sim.pass_time(uint64(8))
+            assert await board.delivery.tick(board,runtime)
+            assert board.delivery.get(one['packageId'])['state']=='counted'
+            assert (await read(url))['stage']=='COUNTED' and len(pushes)==1
+            return
         # Busy relay: the holder can save a signature without ever entering delivery.
         save = dict(authorize(outsider), action='SAVE_SIGNED_VOTE')
         assert (await read())['active']['canSaveSignature'] is True
@@ -613,12 +648,30 @@ async def test_non_admin_one_sgt_vote(core,tmp_path,monkeypatch,scheme):
                 return await original_build(*args,**kwargs)
         monkeypatch.setattr(cc,'build_holder_operation',transient)
         monkeypatch.setattr(cc,'check_zero_fee',preflight)
-        recovering=asyncio.create_task(browser.post(base+'/support',json=resume))
-        await asyncio.wait_for(entered.wait(),30)
-        other=await browser.post(base+'/support',json=resume)
-        assert other.status_code==409 and other.json()['detail']=='VOTE_IN_PROGRESS'
-        release.set()
-        voted=await recovering
+        if durable:
+            from solslot_api.committee_delivery import Delivery
+            board.delivery = Delivery(board.journal)
+            assert not await board.delivery.tick(board, runtime)  # prior save alone
+            voted = await browser.post(base+'/support',json=resume)
+            assert voted.status_code == 200 and voted.json()['delivery'] == 'QUEUED', voted.text
+            assert (await read(url))['stage'] == 'UNCERTAIN' and not pushes
+            board.journal=cc.HolderJournal(path,generation)
+            board.delivery = Delivery(board.journal)
+            recovering = asyncio.create_task(board.delivery.tick(board, runtime))
+            await asyncio.wait_for(entered.wait(), 90)
+            other = await browser.post(base+'/support',json=resume)
+            assert other.json()['delivery']=='QUEUED' and not pushes, other.text
+            assert not await Delivery(board.journal).tick(board, runtime)
+            release.set()
+            assert await recovering
+            assert board.delivery.get(one['packageId'])['state']=='observing'
+        else:
+            recovering=asyncio.create_task(browser.post(base+'/support',json=resume))
+            await asyncio.wait_for(entered.wait(),30)
+            other=await browser.post(base+'/support',json=resume)
+            assert other.status_code==409 and other.json()['detail']=='VOTE_IN_PROGRESS'
+            release.set()
+            voted=await recovering
         assert calls==2 and board.journal.signatures(one['packageId'])==original and not board.preparing
         assert (await browser.post(base+'/support',json=resume)).json()['stage']=='SUBMITTED'
         assert (await read())['active']['signedReviews']==[]
@@ -638,6 +691,11 @@ async def test_non_admin_one_sgt_vote(core,tmp_path,monkeypatch,scheme):
         counted=await read(url)
         assert (await browser.post(base+'/support',json=resume)).json()['stage']=='COUNTED'
         assert len(pushes)==1
+        if durable:
+            board.delivery = Delivery(board.journal)
+            c.sim.pass_time(uint64(4))  # pass the persisted observation delay
+            assert await board.delivery.tick(board, runtime)
+            assert board.delivery.get(one['packageId'])['state'] == 'counted'
         assert counted['stage']=='COUNTED' and counted['receipt']==after['receipts'][0]
         assert (await c.client.push_tx(pushes[0]))[0]!=MempoolInclusionStatus.SUCCESS
         print('Signed, held for fee, lost response, restart, exact spend, replay refusal and 20000 -> 20001 confirmed.')
