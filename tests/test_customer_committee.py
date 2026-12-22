@@ -485,7 +485,34 @@ async def test_non_admin_one_sgt_vote(core,tmp_path,monkeypatch,scheme):
         monkeypatch.setattr(c.provider,'push_tx_confirmed_in_primary_mempool',push,raising=False)
         monkeypatch.setattr(c.provider,'observe_exact_protocol_bundle',observe,raising=False)
         monkeypatch.setattr(cc,'check_zero_fee',refuse)
-        blocked=await browser.post(base+'/support',json=authorize(outsider))
+        # Busy relay: the holder can save a signature without ever entering delivery.
+        save = dict(authorize(outsider), action='SAVE_SIGNED_VOTE')
+        assert (await read())['active']['canSaveSignature'] is True
+        with monkeypatch.context() as m:
+            async def congested_now():
+                return {'blockchain_state': {'mempool_max_total_cost': 110_000_000_000,
+                    'mempool_cost': 109_000_000_000, 'sync': {'synced': True, 'sync_mode': False}}}
+            async def forbidden(*args, **kwargs):
+                raise AssertionError('save-only entered delivery')
+            m.setattr(c.provider, 'get_blockchain_state_primary', congested_now)
+            m.setattr(cc, '_deliver', forbidden)
+            assert (await read())['active']['zeroFeeHold'] is True
+            for invalid in (dict(save, feeMojos=0), dict(save, offerId=h(proposal)),
+                            dict(save, action='RESUME_SIGNED_VOTE'), dict(save, action=False)):
+                assert (await browser.post(base+'/support', json=invalid)).status_code == 422
+            assert (await browser.post(base+'/support', json=dict(authorize(c.native_keys[2]),
+                                  action='SAVE_SIGNED_VOTE'))).status_code == 409
+            assert (await read(url))['stage'] == 'AWAITING_HOLDER_SIGNATURES'
+            board.accepting = False
+            assert (await browser.post(base+'/support', json=save)).status_code == 503
+            board.accepting = True
+            for _ in range(2):
+                saved = await browser.post(base+'/support', json=save)
+                assert saved.status_code == 200, saved.text
+                assert saved.json()['stage'] == 'SIGNED' and 'signature' not in saved.json()
+                assert not pushes and not board.journal.saved(one['packageId'])
+            assert (await browser.post(base+'/support',json=authorize(outsider))).status_code == 409
+        blocked=await browser.post(base+'/support',json=resume)
         assert blocked.status_code==409 and blocked.json()['detail']=='ZERO_FEE_PREFLIGHT_UNAVAILABLE',blocked.text
         assert (await read(url))['stage']=='SIGNED' and not pushes
         original=board.journal.signatures(one['packageId'])

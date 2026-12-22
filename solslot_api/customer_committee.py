@@ -50,6 +50,11 @@ class Support(BaseModel):
     signature: str = Field(pattern=r'^0x(?:[a-fA-F0-9]{128}|[a-fA-F0-9]{130}|[a-fA-F0-9]{192})$')
 
 
+class SaveOnly(Support):
+    """Authenticate and retain the owner signature. Never submit from this request."""
+    action: Literal['SAVE_SIGNED_VOTE']
+
+
 class Resume(BaseModel):
     """Explicit owner intent. Never mix a saved review with a replacement signature."""
     model_config = ConfigDict(extra='forbid', strict=True)
@@ -391,6 +396,7 @@ async def dashboard(context=Depends(authenticated)):
         if active['supported'] and active['stage'] == 'OPEN':
             active['signedReviews'] = list(recoverable(board, active, current, snap, result['checkedAt']))
             if board.accepting and active['holdings'] and not active['busy']:
+                active['canSaveSignature'] = True
                 if await relay_crowded(runtime.provider):
                     active['zeroFeeHold'] = True
     unchanged(runtime, snap)
@@ -507,7 +513,7 @@ _support_reasons = frozenset({
 
 
 @router.post('/support')
-async def support(body: Support | Resume | SponsoredResume, context=Depends(authenticated)):
+async def support(body: SaveOnly | Support | Resume | SponsoredResume, context=Depends(authenticated)):
     board, runtime, snap, custody = context
     store, package, provider = board.journal, body.packageId, runtime.provider
     doc = store.document(package)
@@ -526,9 +532,9 @@ async def support(body: Support | Resume | SponsoredResume, context=Depends(auth
     try:
         await check_current_review(runtime, doc)
         sponsor = None
-        if isinstance(body, (Resume, SponsoredResume)):
+        if isinstance(body, (SaveOnly, Resume, SponsoredResume)):
             now = int(runtime.clock())
-            if store.status(package, now)['stage'] != 'READY':
+            if not isinstance(body, SaveOnly) and store.status(package, now)['stage'] != 'READY':
                 raise HTTPException(409, detail='VOTE_REVIEW_UNAVAILABLE')
             chain = await read_chain(runtime)
             active = view(chain, custody.owner, now)['active']
@@ -536,11 +542,31 @@ async def support(body: Support | Resume | SponsoredResume, context=Depends(auth
                     or not any(compatible(doc, active, inputs(chain), snap, c, now)
                                for c in active['holdings'] if c['coinId'] == coin)):
                 raise HTTPException(409, detail='VOTE_REVIEW_CHANGED')
+            if isinstance(body, SaveOnly):
+                # Same owner, terms, inputs, window and signature checks as an ordinary vote.
+                # No quote, fee, reservation or broadcast. A repeat is an idempotent save.
+                pending = store.pending_for(governance)
+                if pending and pending['expires'] > now:
+                    raise HTTPException(409, detail='VOTE_IN_PROGRESS')
+                if any(r['coinId'] == coin and r['packageId'] != package
+                       for r in recoverable(board, active, inputs(chain), snap, now)):
+                    raise HTTPException(409, detail='VOTE_REVIEW_CHANGED')
+                unchanged(runtime, snap)
+                if not board.accepting or board.journal is not store or runtime.provider is not provider:
+                    raise HTTPException(409, detail='VOTE_REVIEW_CHANGED')
+                await sign_holder_ballot(package, coin, bytes.fromhex(body.signature[2:]), provider=provider,
+                                         store=store, clock=runtime.clock)
+                result = await observe(board, runtime, snap, package)
+                unchanged(runtime, snap)
+                return result
             if isinstance(body, SponsoredResume):
                 sponsor = holder_fee.current(package, doc, now)
                 if sponsor is None or sponsor.identity != body.offerId:
                     raise HTTPException(409, detail='VOTE_FEE_OFFER_UNAVAILABLE')
         else:
+            # A previously saved signature can only be submitted via explicit resume.
+            if store.status(package, int(runtime.clock()))['stage'] != 'AWAITING_HOLDER_SIGNATURES':
+                raise HTTPException(409, detail='VOTE_REVIEW_UNAVAILABLE')
             await sign_holder_ballot(package, coin, bytes.fromhex(body.signature[2:]), provider=provider,
                                      store=store, clock=runtime.clock)
         return await _deliver(board, runtime, snap, doc, package, governance, coin, sponsor=sponsor)
