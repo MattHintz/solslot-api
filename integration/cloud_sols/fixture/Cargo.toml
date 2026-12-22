@@ -1,0 +1,21 @@
+[package]
+name = "solslot-cni-mainnet"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+chia-sdk-driver = "=0.39.0"
+chia-sdk-types = "=0.39.0"
+chia-protocol = "=0.54.0"
+chia-puzzle-types = "=0.54.0"
+clvm-utils = "=0.54.0"
+hex = "0.4"
+anyhow = "1"
+
+[dev-dependencies]
+chia-sdk-test = "=0.39.0"
+chia-sha2 = "=0.54.0"
+chia-secp = "=0.54.0"
+chia-traits = "=0.54.0"
+base64 = "0.22"

@@ -126,7 +126,11 @@ async def review_offer(body:ReviewOffer,request:Request,settings:Annotated[Setti
             if (await provider.get_network_info_primary()).get('network_name') != settings.network:raise ValueError('SOLS_NETWORK_CHANGED')
             for coin in external_inputs(offer):await unspent(provider,coin)
             require_payment_route(book, asset, state=request.app.state, settings=settings)
+            # Bind the Mainnet browser confirmation to the actual signed deadline.
+            # Preserve the response shape for orders without an absolute expiry.
+            expiry = offer.absolute_valid_times_ban_relatives().max_time if settings.network == 'mainnet' else None
             return {'generationId':book.generation_id,'orderId':'0x'+order.order_id.hex(),
+                **({'expiresAt': int(expiry)} if expiry is not None else {}),
                 'paymentAsset':'0x'+asset.hex() if asset else None,'paymentAmount':str(order.payment_amount),
                 'solsAmount':str(order.sols_amount),'destination':'0x'+destination.hex(),
                 'destinationAddress':encode_puzzle_hash(destination, 'xch' if settings.network == 'mainnet' else 'txch'),**fees,'identityRequired':False}

@@ -1,0 +1,51 @@
+# Direct SOLS purchases from Chia Cloud Wallet
+
+This is a private Mainnet release candidate. A customer chooses a Chia vault and a verified quote, approves a maker offer in Chia, then chooses whether to list it for matching. The receiving address must be the same vault’s primary address. Only a verified settlement receipt can establish delivery. A signed maker offer may be accepted before expiry, even after a disconnect or a failed listing.
+
+Direct SOLS purchases do not require a native Solslot vault or Private ID. Native vault ownership, recovery, enrollment, governance, sponsor services and SmartDeed eligibility are unchanged. A hosted authorization grants no authority to submit a native vault spend. Never import a Testnet grant, spending limit or vault selection into Mainnet.
+
+## Validate the candidate
+
+Use the matching protocol, API and website revisions in the release comparison. The API pins Chia 2.7.4. Keep the cargo target and browser build in private Linux storage outside the repository. Reuse installed web dependencies only after comparing lockfiles. The synthetic fixture has no real wallet keys or live coins. Keep the entire integration directory out of deployment artifacts.
+
+From the website's slui directory, use the matching Node environment and a fresh Chrome test profile.
+
+```bash
+export NG_CLI_ANALYTICS=false NG_BUILD_MAX_WORKERS=3 CI=1
+node_modules/.bin/ngc --noEmit -p tsconfig.app.json
+node_modules/.bin/ng test --no-progress --watch=false --browsers=ChromeHeadless \
+  --ts-config=tsconfig.cloud.json \
+  --include=src/app/pages/customer-journey/sols-cloud.component.spec.ts \
+  --include=src/app/pages/customer-journey/sols-order.component.spec.ts \
+  --include=src/app/pages/customer-journey/sols-purchase-guide.component.spec.ts \
+  --include=src/app/services/solslot-vault-api.service.spec.ts
+node_modules/.bin/ng build --configuration production --output-path="$WEB_BUILD"
+node scripts/check-security-release-freeze.mjs
+```
+
+From the API root, set PY to the absolute path of the API Python interpreter, PROTOCOL_REPO to the protocol checkout, CARGO_TARGET_DIR to the fixture target, CHROME_BIN to Chrome and NODE_PATH to node_modules with Playwright. The runner uses Linux bubblewrap, OpenSSL, Node and a loopback-only network namespace. Inputs must be visible outside /tmp. The restricted environment runs synthetic sessions and an ephemeral local TLS server with an isolated Chrome profile. It cannot reach Chia or the production host.
+
+```bash
+export SOLS_WEB_BUILD="$WEB_BUILD/browser"
+cargo build --locked --offline --manifest-path integration/cloud_sols/fixture/Cargo.toml --example fixture
+bash integration/cloud_sols/verify.sh api
+bash integration/cloud_sols/verify.sh chrome
+```
+
+The optional network checks read public information. The schema check uses graphql-core and requests. The market check probes the live public surface and feeds its snapshot to a private ASGI instance. Exit 2 indicates unmet market conditions. A zero exit does not establish hosted consent, release authority or settlement.
+
+```bash
+export PYTHONPATH="$PWD:$PROTOCOL_REPO"
+"$PY" -B integration/cloud_sols/schema.py
+"$PY" -B integration/cloud_sols/mainnet_check.py --require-market
+```
+
+## Runtime and rollback
+
+Run the ASGI factory `solslot_api.cloud_sols.app:application` as an isolated service. It registers no routes unless SOLSLOT_CNI_SOLS_GENERATION matches the reviewed generation. Use one worker per isolated origin because PKCE state, access grants and pending requests live in process memory. Never attach signing credentials, a submitter, a shared token store or the production order ledger to this service. A restart ends local sessions. Check existing Chia offers before starting another authorization.
+
+The customer gateway must retain the whole /protocol-api/mainnet/customer/chia-cloud prefix and pass the original host and verified HTTPS scheme. Limit the gateway to the declared methods and paths. Disable callback query, cookie, header and request body logging. Prevent caching and automatic retries. Limit request sizes and rates. Keep the separately bound /sols/batches routes on their existing matcher. Allow only wallet.read, offer.read and offer.create. The Cloud Wallet API and public Coinset data are external dependencies.
+
+Before activation, verify the registered client, consent and approval timing using an authorized hosted rehearsal. Confirm inventory, eligible on-chain routes, market input freshness, operator readiness, receipt reconciliation, a restorable ledger backup, independent review and release approval. This candidate introduces no schema migration. Do not use a production purchase as a smoke test.
+
+To close the route, block new authorizations and offer requests, retain disconnect and receipt access and reconcile all pending orders. Restore the previous site and gateway. Keep a compatible reader until all affected listings have been reconciled. An existing signature, listed offer or confirmed fill cannot be reversed by rolling back software.
