@@ -48,6 +48,7 @@ def configured_current_customer_identity(settings,customers,*,clock=time.time):
             faucet=CurrentIdentityFeeFaucet(faucet,authority,profile,runtime.ledger,clock=clock),
             policy=ProtocolFeePolicy(enabled=True,minimum_mojos=1,
                 maximum_mojos=authority.maximum_stamp_fee_mojos,
+                customer_priority='identity' if profile.network=='mainnet' and getattr(authority,'pool_commitment',None) else None,
                 maximum_funding_coin_mojos=authority.maximum_fee_parent_mojos,
                 # Price this bounded stamp from the primary node's complete spend bundle.
                 native_admission_enabled=True,native_admission_network=profile.network,cost_fee_tiers_enabled=False))
