@@ -1,4 +1,4 @@
-"""Single-worker mainnet OAuth for one CNI vault. Offer creation only.
+"""Single-worker mainnet OAuth for one CNI vault. Separate read-only and offer grants.
 The edge must suppress callback queries and enforce the release boundary.
 No grants persist across restarts. No recovery, transfer or offline permissions.
 """
@@ -27,6 +27,7 @@ ISSUER = PROVIDER + "/api/auth"
 CLIENT = "hpf3m5ie15s0h02yut9540aj"
 GENERATION = "0x98b865c8e1a28b7f1fa1225826c3efb9e62a33b2282a7998b77eea2ded757b63"
 SCOPES = {
+    "login": ("wallet.read",),
     "sols": ("wallet.read", "offer.read", "offer.create"),
 }
 FLOW = "__Host-solslot-cni-sols-flow"
@@ -267,7 +268,7 @@ async def start(request: Request, client_id: str = Depends(client)):
     if len(request.query_params.multi_items()) != 1:
         raise HTTPException(400, headers=HEADERS)
     intent = request.query_params.get("intent")
-    if intent not in SCOPES:
+    if intent not in SCOPES or intent != getattr(request.app.state, "intent", "sols"):
         raise HTTPException(400, headers=HEADERS)
     if not await request.app.state.runtime.ready(intent):
         raise HTTPException(503, detail="Service unavailable", headers=HEADERS)
@@ -501,7 +502,7 @@ async def read_session(request, client_id, chosen):
                     "selected": selected,
                     "account": account,
                     "pending": bool(session.participation),
-                    "intent": "sols",
+                    "intent": "login" if session.scopes == SCOPES["login"] else "sols",
                 },
                 headers=HEADERS,
             )

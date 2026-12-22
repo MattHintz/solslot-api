@@ -17,14 +17,14 @@ import pytest
 import uvicorn
 from starlette.responses import FileResponse, HTMLResponse, Response
 
-from solslot_api.cloud_sols import oauth
+from solslot_api.cloud_sols import login, oauth
 from solslot_api.mainnet_sols_browser import SolsBrowser
 
 pytest_plugins = ["test_flow"]
 
 
 @pytest.mark.parametrize("asset", range(4))
-async def test_browser(h, asset, tmp_path):
+async def test_browser(h, asset, tmp_path, monkeypatch):
     if {n for _, n in socket.if_nameindex()} != {"lo"}:
         pytest.fail(
             "Chrome fixture requires a network namespace containing only loopback"
@@ -40,6 +40,10 @@ async def test_browser(h, asset, tmp_path):
     receipts = 0
     rejections = 0
     h.fault = "waiting"
+    if asset == 3:
+        monkeypatch.setenv("SOLSLOT_CNI_LOGIN_GENERATION", oauth.GENERATION)
+        h.app = login.application()
+        h.fault = ""
 
     async def local(scope, receive, send):
         nonlocal submissions, receipts, rejections, orders
@@ -50,7 +54,9 @@ async def test_browser(h, asset, tmp_path):
         if host == b"api.vault.chia.net" and path == "/api/auth/oauth2/authorize":
             assert method == "GET"
             h.q = parse_qs(scope["query_string"].decode("ascii"))
-            assert h.q["scope"] == [" ".join(oauth.SCOPES["sols"])]
+            assert h.q["scope"] == [
+                " ".join(oauth.SCOPES["login" if asset == 3 else "sols"])
+            ]
             assert h.q["redirect_uri"] == [oauth.CALLBACK]
             assert h.q["client_id"] == [oauth.CLIENT]
             assert h.q["code_challenge_method"] == ["S256"]
@@ -68,7 +74,7 @@ async def test_browser(h, asset, tmp_path):
         elif path.startswith("/protocol-api/mainnet/sols/batches/"):
             inner = path.removeprefix("/protocol-api/mainnet")
             if asset == 3 and inner.endswith("/status"):
-                # A closed market must not ask the user to connect or sign anything.
+                # Only an explicit read-only login is allowed while orders are closed.
                 snapshot = await h.reader.source()
                 snapshot.update(enabled=False, catalog=None, solsAssetId=None)
                 response = Response(json.dumps(snapshot), media_type="application/json")
@@ -162,7 +168,8 @@ async def test_browser(h, asset, tmp_path):
         async with asyncio.timeout(65):
             assert await proc.wait() == 0
         if asset == 3:
-            assert seen == [] and h.tokens == h.signed == submissions == 0
+            assert ("GET", "callback") in seen and ("POST", "disconnect") in seen
+            assert h.tokens == h.revoked == 1 and h.signed == submissions == 0
             assert not h.book.waiting()
             return
         assert ("GET", "callback") in seen

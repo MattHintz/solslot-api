@@ -12,7 +12,7 @@ from chia_rs.sized_ints import uint64
 from sdk import make_offer, vault
 from test_market import published_book
 
-from solslot_api.cloud_sols import market, oauth
+from solslot_api.cloud_sols import login, market, oauth
 from solslot_api.cloud_sols import vault as vault_api
 from solslot_api.cloud_sols.app import Runtime, create
 from solslot_api.mainnet_sols_browser import SESSION as BINDING
@@ -111,7 +111,7 @@ class Host:
                     {"id": k, "state": "READY", "name": "Fixture"} for k in self.names
                 ]
             }
-        elif q == vault_api.SELECT:
+        elif q in (vault_api.SELECT, login.PRIMARY):
             prefix = "txch" if self.fault == "network" else "xch"
             r = {
                 "wallet": {
@@ -539,3 +539,50 @@ async def test_signature_to_recorded_offer(h):
     result = (await h.act("release", ticket=confirm["ticket"])).json()
     assert result["step"] == "ready_to_list" and result["orderId"] == confirm["orderId"]
     assert not h.book.waiting() and h.signed == 1
+
+
+async def test_login_without_market(h, monkeypatch):
+    monkeypatch.setenv("SOLSLOT_CNI_LOGIN_GENERATION", oauth.GENERATION)
+    app = login.application()
+    h.book.save_catalog(h.book.catalog() | {"ready": False})
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        headers={"origin": oauth.ORIGIN},
+        base_url=oauth.ORIGIN,
+    ) as b:
+        h.browser = b
+        assert (await b.get(P + "/availability")).json() == {
+            "network": "mainnet",
+            "login": True,
+            "open": False,
+        }
+        assert (await b.post(P + "/start?intent=sols", json={})).status_code == 400
+        assert await h.login("login") == "chia-connected"
+        assert h.q["scope"] == ["wallet.read"]
+        s = (await b.get(P + "/session")).json()
+        assert s["intent"] == "login" and s["connected"] and s["selected"] == h.v.wallet
+        assert s["account"] == {"address": encode_puzzle_hash(h.v.primary, "xch")}
+        assert (await h.act("quotes")).status_code == 404
+        assert (await b.post(P + "/disconnect", json={})).json()["revoked"]
+        assert (await b.get(P + "/session")).json() == {"connected": False}
+        assert not h.signed and not h.book.waiting() and h.revoked == 1
+
+
+async def test_login_scope_and_origin(h, monkeypatch):
+    monkeypatch.setenv("SOLSLOT_CNI_LOGIN_GENERATION", oauth.GENERATION)
+    h.fault = "scope"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=login.application()),
+        headers={"origin": oauth.ORIGIN},
+        base_url=oauth.ORIGIN,
+    ) as b:
+        h.browser = b
+        for origin in ("https://staging.solslot.com", "https://untrusted.invalid"):
+            assert (
+                await b.post(
+                    P + "/start?intent=login", json={}, headers={"origin": origin}
+                )
+            ).status_code == 403
+        assert await h.login("login") != "chia-connected"
+        assert not (await b.get(P + "/session")).json()["connected"]
+        assert h.revoked == 1 and not h.signed

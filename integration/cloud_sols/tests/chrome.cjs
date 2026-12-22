@@ -33,8 +33,21 @@ async function test() {
     await click('Necessary only');
     if (choice === '3') {
       await page.getByText('Mainnet orders are paused.',{exact:true}).waitFor();
-      assert.equal(await page.getByRole('button',{name:'Chia Cloud Wallet'}).count(),0);
-      console.log('Closed market blocked purchases before login');
+      assert.equal(await page.getByRole('button',{name:'Chia Cloud Wallet',exact:true}).count(),0);
+      await click('Sign in with Chia Cloud Wallet');
+      const allow = page.getByRole('link', {name:'Allow fixture wallet'});
+      await allow.waitFor();
+      assert.equal(new URL(page.url()).origin, wallet);
+      await allow.click();
+      const connected = page.getByText('Connected to Chia Cloud Wallet',{exact:true});
+      await connected.waitFor();
+      await page.reload({waitUntil:'domcontentloaded'});
+      await connected.waitFor();
+      await page.getByText('Mainnet orders are paused.',{exact:true}).waitFor();
+      assert.equal(await page.getByRole('button',{name:'View SOLS quotes'}).count(),0);
+      await click('Disconnect Cloud Wallet');
+      await page.getByRole('button',{name:'Sign in with Chia Cloud Wallet'}).waitFor();
+      console.log('Read-only login, reload and disconnect while purchases stay closed');
       return;
     }
     await click('Chia Cloud Wallet');
