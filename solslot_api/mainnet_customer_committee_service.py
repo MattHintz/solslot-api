@@ -149,6 +149,11 @@ def create_app():
                 registry=ReadRegistry(shared[2], generation), genesis_vaults=GenesisCustomerVaults(prep))
             app.state.committee = Committee(prep, HolderJournal(owned[1], generation), settings.committee_votes_enabled)
             tasks.append(asyncio.create_task(index.run()))
+            if settings.committee_votes_enabled:
+                from .committee_delivery import Delivery
+                board = app.state.committee
+                board.delivery = Delivery(board.journal)
+                tasks.append(asyncio.create_task(board.delivery.run(board, app.state.generation_customers)))
             yield
         finally:
             app.state.committee = app.state.generation_customers = None
