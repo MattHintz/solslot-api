@@ -129,6 +129,7 @@ def configured_generation_customers(settings,*,index,provider,journal,registry,c
                 maximum_mojos=policy.fee_cap_mojos,
                 maximum_funding_coin_mojos=policy.maximum_fee_parent_mojos,native_admission_enabled=True,
                 native_admission_network=policy.network,
+                customer_priority='registration' if public is not None and policy.network=='mainnet' else None,
                 cost_fee_tiers_enabled=bool(getattr(settings,'protocol_fee_cost_tiers_enabled',False))))
         return GenerationCustomerRuntime(settings=settings,index=index,provider=provider,store=store,
             journal=journal,registry=registry,faucet=faucet,policy=policy,submitter=sender,clock=clock,public_funding=public,genesis_vaults=genesis_vaults)

@@ -56,6 +56,31 @@ class ProtocolFeePolicy:
     native_admission_enabled: bool = False
     cost_fee_tiers_enabled: bool = False
     native_admission_network: str = 'testnet11'
+    # Internal policy set only by the two existing Mainnet sponsor factories.
+    customer_priority: str | None = None
+
+
+def customer_priority_fee(required: int, *, lane: str, cost: int, used: int,
+                          capacity: int, maximum: int, available: int) -> int:
+    # Optional urgency premium for a new, fully priced customer bundle.
+    if (lane not in ('registration', 'identity') or
+            any(type(v) is not int for v in (required, cost, used, capacity, maximum, available)) or
+            not 0 < cost <= 11_000_000_000 or not 0 <= used <= capacity or capacity < 1 or
+            not 0 < required <= maximum or available < 0 or
+            maximum > (1_000_000_000 if lane == 'registration' else 2_000_000_000)):
+        raise ProtocolSubmissionError('Customer fee scope or required fee is invalid')
+    # Cost units, not a number of transactions. No extra bid at >= two
+    # blocks of free space. Keep a small guard band as a block fills up.
+    free = capacity - used
+    if free >= 22_000_000_000:
+        return required
+    percent = 20 if free < 11_000_000_000 else 10
+    # Never clip a required fee, change an input, or consume a change output
+    # for an optional premium. The existing coin selection still handles
+    # insufficient capacity for the required amount.
+    room = min(maximum, available - 1)
+    return max(required, min(required + required * percent // 100, room))
+
 
 
 @dataclass(frozen=True)
@@ -519,7 +544,7 @@ class ProtocolBundleSubmitter:
             raise ProtocolSubmissionError("issuance backing requires protocol announcement commitments")
         return tuple(conditions)
 
-    async def _estimate_fee(self, bundle: SpendBundle) -> int:
+    async def _estimate_fee(self, bundle: SpendBundle, *, fresh_capacity: int | None = None) -> int:
         try:
             response = await self.provider.get_fee_estimate(
                 target_times=[self.policy.target_seconds],
@@ -588,6 +613,19 @@ class ProtocolBundleSubmitter:
                 "Approvals are retained. Wait and check again; no transaction was sent.",
                 code='FEE_CAP_EXCEEDED',
             )
+        if fresh_capacity is not None:
+            lane = self.policy.customer_priority
+            if (not self.policy.enabled or not self.policy.native_admission_enabled
+                    or self.policy.native_admission_network != 'mainnet' or self.faucet.network != 'mainnet'
+                    or getattr(self, 'mainnet_sols_batch', False) or self.policy.maximum_backing_mojos != 0
+                    or self.policy.estimate_buffer_bps != 10_000
+                    or (lane, self.policy.target_seconds) not in (('registration', 300), ('identity', 60))):
+                raise ProtocolSubmissionError('Customer priority requires the matching Mainnet service')
+            required = fee
+            fee = customer_priority_fee(required, lane=lane, cost=cost, used=used, capacity=capacity,
+                                        maximum=self.policy.maximum_mojos, available=fresh_capacity)
+            logger.info('customer_priority lane=%s required=%d bid=%d cap=%d free_cost=%d',
+                        lane, required, fee, self.policy.maximum_mojos, capacity - used)
         return fee
 
     async def _select_fee_coin(
@@ -707,6 +745,16 @@ class ProtocolBundleSubmitter:
         backing_conditions: tuple[Program, ...] = (),
         protocol_fee_mojos: int = 0,
     ) -> tuple[SpendBundle, int, Coin]:
+        if self.policy.customer_priority is not None:
+            # Every sponsored spend must stay bound to the customer inputs.
+            # Binding conditions are distinct from issuance backing.
+            lane = self.policy.customer_priority
+            if (backing_mojos or not backing_conditions or selection_purpose is not None
+                    or (lane, protocol_fee_mojos) not in (('registration', 0), ('identity', 1))
+                    or (lane == 'registration' and getattr(self.faucet, 'public_funding', None) is None)
+                    or (lane == 'identity' and not getattr(getattr(self.faucet, 'authority', None),
+                                                           'pool_commitment', None))):
+                raise ProtocolSubmissionError('Ineligible use of customer priority')
         fee = preliminary_fee
         for _ in range(3):
             sponsor_fee = fee - protocol_fee_mojos
@@ -728,7 +776,12 @@ class ProtocolBundleSubmitter:
                     ),
                 ]
             )
-            estimated = await self._estimate_fee(aggregate)
+            if self.policy.customer_priority is None:
+                estimated = await self._estimate_fee(aggregate)
+            else:
+                # Only apply urgency while preparing a fresh funded bundle.
+                estimated = await self._estimate_fee(
+                    aggregate, fresh_capacity=int(fee_coin.amount) + protocol_fee_mojos)
             next_fee = max(fee, estimated)
             if next_fee == fee:
                 net_fee = sum(int(c.amount) for c in aggregate.removals()) - sum(
