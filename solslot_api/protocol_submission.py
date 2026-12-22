@@ -67,7 +67,9 @@ def customer_priority_fee(required: int, *, lane: str, cost: int, used: int,
             any(type(v) is not int for v in (required, cost, used, capacity, maximum, available)) or
             not 0 < cost <= 11_000_000_000 or not 0 <= used <= capacity or capacity < 1 or
             not 0 < required <= maximum or available < 0 or
-            maximum > (1_000_000_000 if lane == 'registration' else 2_000_000_000)):
+            (lane == 'identity' and maximum > 2_000_000_000)
+            or (lane == 'registration' and maximum > 1_000_000_000
+                and maximum != 100_000_000_000)):
         raise ProtocolSubmissionError('Customer fee scope or required fee is invalid')
     # Cost units, not a number of transactions. No extra bid at >= two
     # blocks of free space. Keep a small guard band as a block fills up.
