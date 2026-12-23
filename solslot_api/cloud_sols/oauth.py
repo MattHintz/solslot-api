@@ -32,6 +32,7 @@ SCOPES = {
 }
 FLOW = "__Host-solslot-cni-sols-flow"
 SESSION = "__Host-solslot-cni-sols-session"
+CHECK_RESULT = "__Host-solslot-compatibility"
 HEADERS = {
     "Cache-Control": "private, no-store",
     "Referrer-Policy": "no-referrer",
@@ -53,6 +54,7 @@ class Flow:
     expires: float
     client: str
     scopes: tuple[str, ...]
+    compatibility: bool = False
 
 
 @dataclass(repr=False)
@@ -89,6 +91,7 @@ class Store:
         self.flows: dict[bytes, Flow] = {}
         self.sessions: dict[bytes, Session] = {}
         self.exchanges: set[bytes] = set()
+        self.check_results: dict = {}
 
     def cancel(self, key: bytes) -> None:
         self.flows.pop(key, None)
@@ -109,6 +112,9 @@ def client(request: Request) -> str:
         or gate(request) is not True
     ):
         raise HTTPException(404, headers=HEADERS)
+    if getattr(request.state, "compatibility", None) is not None:
+        # Set only by the Mainnet login gate for a strict document request.
+        return CLIENT
     if request.method == "POST":
         if (
             request.headers.getlist("origin") != [ORIGIN]
@@ -161,7 +167,7 @@ def remember(response: Response, name, records, item):
         max_age=int(ttl),
         secure=True,
         httponly=True,
-        samesite="lax" if name == FLOW else "strict",
+        samesite="lax" if name in {FLOW, CHECK_RESULT} else "strict",
         path="/",
     )
     return key
@@ -173,7 +179,7 @@ def clear(response, name):
         secure=True,
         httponly=True,
         path="/",
-        samesite="lax" if name == FLOW else "strict",
+        samesite="lax" if name in {FLOW, CHECK_RESULT} else "strict",
     )
 
 
@@ -266,22 +272,32 @@ async def start(request: Request, client_id: str = Depends(client)):
         or len(db.sessions) >= MAX_SESSIONS
     ):
         raise HTTPException(429, headers=HEADERS)
+    check = getattr(request.state, "compatibility", None)
+    if check and await request.body() != b"review=permissions":
+        raise HTTPException(400, headers=HEADERS)
     if cookie_key(request, SESSION) in db.sessions:
+        if check:
+            return check.finish(db, "busy")
         raise HTTPException(409, headers=HEADERS)
     if len(request.query_params.multi_items()) != 1:
         raise HTTPException(400, headers=HEADERS)
     intent = request.query_params.get("intent")
+    if check:
+        if intent != "compatibility" or request.app.state.intent != "login":
+            raise HTTPException(400, headers=HEADERS)
+        intent = "login"
     if intent not in SCOPES or intent != getattr(request.app.state, "intent", "sols"):
         raise HTTPException(400, headers=HEADERS)
     if not await request.app.state.runtime.ready(intent):
         raise HTTPException(503, detail="Service unavailable", headers=HEADERS)
-    scopes = SCOPES[intent]
+    scopes = check.PERMISSIONS if check else SCOPES[intent]
     flow = Flow(
         secrets.token_urlsafe(32),
         secrets.token_urlsafe(48),
         time.monotonic() + FLOW_TTL,
         client_id,
         scopes,
+        compatibility=bool(check),
     )
     destination = (
         ISSUER
@@ -300,7 +316,11 @@ async def start(request: Request, client_id: str = Depends(client)):
             }
         )
     )
-    response = JSONResponse({"authorize": destination}, headers=HEADERS)
+    response = (
+        RedirectResponse(destination, status_code=303, headers=HEADERS)
+        if check
+        else JSONResponse({"authorize": destination}, headers=HEADERS)
+    )
     remember(response, FLOW, db.flows, flow)
     return response
 
@@ -336,18 +356,31 @@ async def callback(request: Request, client_id: str = Depends(client)):
     db.flows.pop(key)
     if cookie_key(request, SESSION) in db.sessions:
         return redirect("invalid")
+    check = (
+        getattr(request.app.state, "consent_check", None)
+        if flow.compatibility
+        else None
+    )
+    if flow.compatibility and not check:
+        return redirect("invalid")
     if params.getlist("iss") != [ISSUER] or "error" in params:
-        response = redirect(
-            "cancelled" if params.getlist("error") == ["access_denied"] else "invalid"
+        denied = params.getlist("iss") == [ISSUER] and params.getlist("error") == [
+            "access_denied"
+        ]
+        response = (
+            check.finish(db, "denied" if denied else "unavailable")
+            if check
+            else redirect("cancelled" if denied else "invalid")
         )
     elif len(params.getlist("code")) != 1 or not re.fullmatch(
         r"[!-~]{1,2048}", params["code"]
     ):
-        response = redirect("invalid")
+        response = check.finish(db, "unavailable") if check else redirect("invalid")
     else:
         db.exchanges.add(key)
         try:
-            response = await exchange(db, key, flow, params["code"])
+            handler = check.complete if check else exchange
+            response = await handler(db, key, flow, params["code"])
         finally:
             db.exchanges.discard(key)
     clear(response, FLOW)
@@ -422,6 +455,9 @@ async def exchange(db, key, flow, code):
 
 @router.get("/session")
 async def status(request: Request, client_id: str = Depends(client)):
+    check = getattr(request.state, "compatibility", None)
+    if check:
+        return check.page(request, store(request))
     return await read_session(request, client_id, None)
 
 

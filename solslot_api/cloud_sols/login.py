@@ -13,7 +13,7 @@ from chia_rs.sized_bytes import bytes32
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from . import oauth
+from . import compatibility, oauth
 
 PRIMARY = """query SolslotLoginAddress {
   oAuthConsentedWallets { id name state vaultAddresses { index address puzzleHash } }
@@ -197,6 +197,7 @@ def application():
     if os.environ.get("SOLSLOT_CNI_LOGIN_GENERATION") != oauth.GENERATION:
         return app
     app.state.intent = "login"
+    app.state.consent_check = compatibility
     app.state.runtime = Login()
     starts = deque()
 
@@ -206,6 +207,10 @@ def application():
         verb = request.method
         if (path, verb) not in allowed:
             return False
+        if compatibility.allow(request):
+            request.state.compatibility = compatibility
+            if verb == "GET":
+                return True
         if path == oauth.PREFIX + "/start":
             now = monotonic()
             while starts and starts[0] <= now - 60:

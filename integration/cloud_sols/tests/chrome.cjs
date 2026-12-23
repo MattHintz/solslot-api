@@ -28,12 +28,34 @@ async function test() {
       }
     });
     const click = name => page.getByRole('button', {name, exact:true}).click();
+    if (choice === '4') {
+      const check=host+'/protocol-api/mainnet/customer/chia-cloud/session?view=compatibility';
+      await page.goto(check);
+      await page.setViewportSize({width:340,height:780});
+      assert(await page.evaluate(()=> document.documentElement.scrollWidth <= innerWidth));
+      await click('Review permissions in Chia');
+      await page.getByRole('link',{name:'Allow fixture wallet'}).click();
+      await page.getByRole('heading',{name:'Vault address matched'}).waitFor();
+      await page.getByText('Temporary access ended.',{exact:true}).waitFor();
+      assert.equal(page.url(),check);
+      await page.reload();
+      await page.getByRole('heading',{name:'Vault address matched'}).waitFor();
+      assert.equal(await page.getByText('Wallet_test',{exact:true}).count(),0);
+      console.log('Consent reviewed without offer or login session');
+      return;
+    }
     const receipt = page.locator('solslot-sols-order .receipt');
     await page.goto(host+'/beta/buy-sols', {waitUntil:'domcontentloaded'});
     await click('Necessary only');
     if (choice === '3') {
-      await page.getByText('Mainnet orders are paused.',{exact:true}).waitFor();
+      await page.getByText(/Mainnet orders are paused/).waitFor();
       assert.equal(await page.getByRole('button',{name:'Chia Cloud Wallet',exact:true}).count(),0);
+      const reveal=async()=>{
+        const button=page.getByRole('button',{name:/Wallet options/});
+        await button.waitFor();
+        if(await button.getAttribute('aria-expanded')==='false')await button.click()
+      };
+      await reveal();
       await click('Sign in with Chia Cloud Wallet');
       const allow = page.getByRole('link', {name:'Allow fixture wallet'});
       await allow.waitFor();
@@ -42,8 +64,9 @@ async function test() {
       const connected = page.getByText('Connected to Chia Cloud Wallet',{exact:true});
       await connected.waitFor();
       await page.reload({waitUntil:'domcontentloaded'});
+      await reveal();
       await connected.waitFor();
-      await page.getByText('Mainnet orders are paused.',{exact:true}).waitFor();
+      await page.getByText(/Mainnet orders are paused/).waitFor();
       assert.equal(await page.getByRole('button',{name:'View SOLS quotes'}).count(),0);
       await click('Disconnect Cloud Wallet');
       await page.getByRole('button',{name:'Sign in with Chia Cloud Wallet'}).waitFor();
@@ -69,7 +92,13 @@ async function test() {
     await receipt.getByText('Waiting for a matching group',{exact:true}).waitFor();
     assert.ok(await page.evaluate(() => {
       const records=Object.keys(localStorage).filter(k=>k.startsWith('solslot.mainnet.sols.receipt.v1.') && !k.endsWith('.history'));
-      return records.length === 1 && Object.keys(JSON.parse(localStorage.getItem(records[0]))).sort().join(',')==='generationId,orderId,receiptKey';
+      if(records.length!==1)return false;
+      const v=JSON.parse(localStorage.getItem(records[0]));
+      const history=JSON.parse(localStorage.getItem(records[0]+'.history'));
+      const keys=v.profile==='joint-v1'?'generationId,orderId,profile,receiptKey,terms':'generationId,orderId,receiptKey,terms';
+      return Object.keys(v).sort().join(',')===keys &&
+        [v.generationId,v.orderId,v.receiptKey,v.terms].every(x=>/^0x[a-f0-9]{64}$/.test(x)) &&
+        history.length===1 && JSON.stringify(history[0])===JSON.stringify(v);
     }));
     await page.reload({waitUntil:'domcontentloaded'});
     await receipt.getByText('Waiting for a matching group',{exact:true}).waitFor();

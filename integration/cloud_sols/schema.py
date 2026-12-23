@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 import requests
 from graphql import build_schema, parse, validate, validate_schema
 
-from solslot_api.cloud_sols import login, market, oauth, vault
+from solslot_api.cloud_sols import compatibility, login, market, oauth, vault
 
 url = "https://vault.chia.net/docs/schema.graphql"
 res = requests.get(url, timeout=18, allow_redirects=False)
@@ -17,6 +17,9 @@ assert not validate_schema(schema)
 checks = {}
 for op in (
     oauth.LIST,
+    compatibility.GRANTED,
+    compatibility.READ,
+    compatibility.LAUNCHER,
     login.PRIMARY,
     login.UNINDEXED,
     login.SINGLE_RECEIVER,

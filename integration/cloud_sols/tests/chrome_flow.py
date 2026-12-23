@@ -25,7 +25,7 @@ pytest_plugins = ["test_flow"]
 
 @pytest.mark.parametrize(
     "asset, login_case",
-    [(0, ""), (1, ""), (2, ""), (3, ""), (3, "unindexed")],
+    [(4, ""), (0, ""), (1, ""), (2, ""), (3, ""), (3, "unindexed")],
 )
 async def test_browser(h, asset, login_case, tmp_path, monkeypatch):
     if {n for _, n in socket.if_nameindex()} != {"lo"}:
@@ -33,7 +33,7 @@ async def test_browser(h, asset, login_case, tmp_path, monkeypatch):
             "Chrome fixture requires a network namespace containing only loopback"
         )
     web = Path(os.environ["SOLS_WEB_BUILD"]).resolve(strict=True)
-    index = web / "index.html"
+    index = web / "_solslot/csr-shell.html"
     if not index.is_file():
         index = web / "index.csr.html"
     assert index.is_file()
@@ -43,6 +43,10 @@ async def test_browser(h, asset, login_case, tmp_path, monkeypatch):
     receipts = 0
     rejections = 0
     h.fault = "waiting"
+    if asset == 4:
+        from test_compatibility import install
+
+        install(h, monkeypatch)
     if asset == 3:
         monkeypatch.setenv("SOLSLOT_CNI_LOGIN_GENERATION", oauth.GENERATION)
         h.app = login.application()
@@ -170,6 +174,11 @@ async def test_browser(h, asset, login_case, tmp_path, monkeypatch):
         )
         async with asyncio.timeout(65):
             assert await proc.wait() == 0
+        if asset == 4:
+            assert ("GET", "callback") in seen
+            assert h.tokens == h.revoked == 1 and h.signed == 0 and submissions == 0
+            assert not h.app.state.chia_cloud.sessions and not h.book.waiting()
+            return
         if asset == 3:
             assert ("GET", "callback") in seen and ("POST", "disconnect") in seen
             assert h.tokens == h.revoked == 1 and h.signed == submissions == 0
