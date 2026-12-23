@@ -28,6 +28,25 @@ async function test() {
       }
     });
     const click = name => page.getByRole('button', {name, exact:true}).click();
+    if (choice === '5') {
+      const check=host+'/protocol-api/mainnet/customer/chia-cloud/session?view=owner';
+      await page.goto(check);
+      await page.setViewportSize({width:340,height:780});
+      await click('Choose vault in Chia');
+      await page.getByRole('link',{name:'Allow fixture wallet'}).click();
+      const text=await page.getByRole('textbox',{name:'One-time message'}).inputValue();
+      assert(text.startsWith('Solslot Mainnet | solslot.com | Check vault control only. '));
+      assert(await page.evaluate(()=> document.documentElement.scrollWidth <= innerWidth));
+      assert.equal(page.url(),check);
+      await click('Check signature');
+      await page.getByRole('heading',{name:'Vault control verified'}).waitFor();
+      await page.getByText('Temporary access ended.',{exact:true}).waitFor();
+      await page.reload();
+      assert.equal(await page.getByRole('textbox').count(),0);
+      await page.getByRole('heading',{name:'Vault control verified'}).waitFor();
+      console.log('Synthetic owner check completed without offer or login session');
+      return;
+    }
     if (choice === '4') {
       const check=host+'/protocol-api/mainnet/customer/chia-cloud/session?view=compatibility';
       await page.goto(check);

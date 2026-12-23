@@ -4,6 +4,12 @@ This is a private Mainnet release candidate. A customer chooses a Chia vault and
 
 Direct SOLS purchases do not require a native Solslot vault or Private ID. Native vault ownership, recovery, enrollment, governance, sponsor services and SmartDeed eligibility are unchanged. A hosted authorization grants no authority to submit a native vault spend. Never import a Testnet grant, spending limit or vault selection into Mainnet.
 
+## Optional Mainnet vault control check
+
+The standalone login worker serves a separate document at `/protocol-api/mainnet/customer/chia-cloud/session?view=owner`. Choose one ready vault with wallet.read. The server checks the primary address and public Mainnet singleton history, then displays a ten-minute, one-use challenge. The owner can sign that one message in [Chia Cloud Wallet](https://docs.chia.net/cloud-wallet/sign-message/) and return to check the result. Chia keeps the signed request. Solslot reads a single new SIGN_MESSAGE request after an explicit click and verifies the exact message against the vault’s current custody with the Chia SDK. Nested controllers are unsupported. The worker discards the grant and requests revocation on cancellation, completion or expiry.
+
+Run the release verifier as a sibling of the deployed cloud_sols directory. Build only the verify_owner binary using the locked manifest below. Never ship the synthetic fixture. The verifier takes input on stdin only. No signature requests, offers, transfers or identity authorizations originate here. A successful diagnostic is informational and cannot be reused for enrollment, ownership transfer or payment.
+
 ## Payment profiles
 
 The unmarked joint market requires the full reviewed set of Base USDC, Ethereum USDC and Ethereum USDT on Chia. The separate Base release must explicitly publish `paymentProfile=base-usdc-v1` and quote only the exact Base USDC asset. The Cloud Wallet worker relies on the order service for release selection and admission. It never chooses a profile from missing prices or wallet balances. Switching profiles invalidates pending quotes. Unsupported profiles remain closed. The order service and settlement admission changes for a Base release belong to the separate launch package.
@@ -32,6 +38,7 @@ From the API root, set PY to the absolute path of the API Python interpreter, PR
 ```bash
 export SOLS_WEB_BUILD="$WEB_BUILD/browser"
 cargo build --locked --offline --manifest-path integration/cloud_sols/fixture/Cargo.toml --example fixture
+cargo build --locked --offline --manifest-path integration/cloud_sols/fixture/Cargo.toml --release --bin verify_owner
 bash integration/cloud_sols/verify.sh api
 bash integration/cloud_sols/verify.sh chrome
 ```

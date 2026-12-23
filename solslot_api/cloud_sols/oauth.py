@@ -33,6 +33,7 @@ SCOPES = {
 FLOW = "__Host-solslot-cni-sols-flow"
 SESSION = "__Host-solslot-cni-sols-session"
 CHECK_RESULT = "__Host-solslot-compatibility"
+OWNER_RESULT = "__Host-solslot-vault-check"
 HEADERS = {
     "Cache-Control": "private, no-store",
     "Referrer-Policy": "no-referrer",
@@ -55,6 +56,7 @@ class Flow:
     client: str
     scopes: tuple[str, ...]
     compatibility: bool = False
+    owner: bool = False
 
 
 @dataclass(repr=False)
@@ -92,6 +94,7 @@ class Store:
         self.sessions: dict[bytes, Session] = {}
         self.exchanges: set[bytes] = set()
         self.check_results: dict = {}
+        self.owner_checks: dict = {}
 
     def cancel(self, key: bytes) -> None:
         self.flows.pop(key, None)
@@ -167,7 +170,7 @@ def remember(response: Response, name, records, item):
         max_age=int(ttl),
         secure=True,
         httponly=True,
-        samesite="lax" if name in {FLOW, CHECK_RESULT} else "strict",
+        samesite="lax" if name in {FLOW, CHECK_RESULT, OWNER_RESULT} else "strict",
         path="/",
     )
     return key
@@ -179,7 +182,7 @@ def clear(response, name):
         secure=True,
         httponly=True,
         path="/",
-        samesite="lax" if name in {FLOW, CHECK_RESULT} else "strict",
+        samesite="lax" if name in {FLOW, CHECK_RESULT, OWNER_RESULT} else "strict",
     )
 
 
@@ -273,7 +276,15 @@ async def start(request: Request, client_id: str = Depends(client)):
     ):
         raise HTTPException(429, headers=HEADERS)
     check = getattr(request.state, "compatibility", None)
-    if check and await request.body() != b"review=permissions":
+    owner = check is not None and check is getattr(
+        request.app.state, "owner_check", None
+    )
+    if owner and cookie_key(request, OWNER_RESULT) in db.owner_checks:
+        if check.active(request, db):
+            raise HTTPException(409, headers=HEADERS)
+    if check and await request.body() != (
+        b"review=owner" if owner else b"review=permissions"
+    ):
         raise HTTPException(400, headers=HEADERS)
     if cookie_key(request, SESSION) in db.sessions:
         if check:
@@ -283,7 +294,10 @@ async def start(request: Request, client_id: str = Depends(client)):
         raise HTTPException(400, headers=HEADERS)
     intent = request.query_params.get("intent")
     if check:
-        if intent != "compatibility" or request.app.state.intent != "login":
+        if (
+            intent != ("owner" if owner else "compatibility")
+            or request.app.state.intent != "login"
+        ):
             raise HTTPException(400, headers=HEADERS)
         intent = "login"
     if intent not in SCOPES or intent != getattr(request.app.state, "intent", "sols"):
@@ -297,7 +311,8 @@ async def start(request: Request, client_id: str = Depends(client)):
         time.monotonic() + FLOW_TTL,
         client_id,
         scopes,
-        compatibility=bool(check),
+        compatibility=bool(check) and not owner,
+        owner=owner,
     )
     destination = (
         ISSUER
@@ -361,7 +376,9 @@ async def callback(request: Request, client_id: str = Depends(client)):
         if flow.compatibility
         else None
     )
-    if flow.compatibility and not check:
+    if flow.owner:
+        check = getattr(request.app.state, "owner_check", None)
+    if (flow.compatibility or flow.owner) and not check:
         return redirect("invalid")
     if params.getlist("iss") != [ISSUER] or "error" in params:
         denied = params.getlist("iss") == [ISSUER] and params.getlist("error") == [
@@ -463,6 +480,9 @@ async def status(request: Request, client_id: str = Depends(client)):
 
 @router.post("/select")
 async def select(request: Request, client_id: str = Depends(client)):
+    check = getattr(request.state, "compatibility", None)
+    if check is not None and check is getattr(request.app.state, "owner_check", None):
+        return await check.verify(request, store(request))
     try:
         body = await request.json()
         wallet = body["wallet"]

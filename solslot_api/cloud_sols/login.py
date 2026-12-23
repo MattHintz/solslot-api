@@ -1,4 +1,4 @@
-"""Mainnet Chia Cloud Wallet login. No order, chain, signer or ledger dependencies."""
+"""Mainnet Chia Cloud Wallet login. Optional owner check uses only public chain reads."""
 
 import os
 import re
@@ -13,7 +13,7 @@ from chia_rs.sized_bytes import bytes32
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from . import compatibility, oauth
+from . import compatibility, oauth, owner_check
 
 PRIMARY = """query SolslotLoginAddress {
   oAuthConsentedWallets { id name state vaultAddresses { index address puzzleHash } }
@@ -198,6 +198,7 @@ def application():
         return app
     app.state.intent = "login"
     app.state.consent_check = compatibility
+    app.state.owner_check = owner_check
     app.state.runtime = Login()
     starts = deque()
 
@@ -207,7 +208,11 @@ def application():
         verb = request.method
         if (path, verb) not in allowed:
             return False
-        if compatibility.allow(request):
+        if owner_check.allow(request):
+            request.state.compatibility = owner_check
+            if verb == "GET" or path == oauth.PREFIX + "/select":
+                return True
+        elif compatibility.allow(request):
             request.state.compatibility = compatibility
             if verb == "GET":
                 return True

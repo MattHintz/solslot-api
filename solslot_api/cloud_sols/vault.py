@@ -18,7 +18,6 @@ from chia.wallet.util.curry_and_treehash import (
 from chia_puzzles_py.programs import DELEGATED_PUZZLE_FEEDER, SINGLETON_MEMBER
 from chia_rs import Coin
 from chia_rs.sized_bytes import bytes32
-from solslot_puzzles.generation_registry import singleton_struct
 
 from . import oauth
 
@@ -34,6 +33,11 @@ def require(ok, reason="CNI_CHECK_FAILED"):
 
 def nonempty(*values):
     require(all(isinstance(v, bytes32) and v != bytes32.zeros for v in values))
+
+
+def singleton_struct(launcher_id: bytes32) -> Program:
+    # Keep public Mainnet reads usable by the standalone login service.
+    return Program.to((SINGLETON_MOD_HASH, (launcher_id, SINGLETON_LAUNCHER_HASH)))
 
 
 def primary_hash(launcher):
