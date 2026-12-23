@@ -3,8 +3,11 @@
 import os
 import re
 from collections import deque
+from contextlib import contextmanager
+from enum import Enum
 from time import monotonic
 
+import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
@@ -20,6 +23,41 @@ STANDARD = """query SolslotStandardAddress($id:ID!) {
     custodyConfig { standardCustodyConfig { id } vaultCustodyConfig { id } }
   }
 }"""
+
+
+class ReadStage(Enum):
+    GRANTS = "consented_list"
+    EMPTY = "missing_derivations"
+    CUSTODY = "wallet_shape"
+    NO_RECEIVE = "receive_not_ready"
+    STANDARD = "standard_address"
+    VAULT = "derived_address"
+    MAINNET = "address_format"
+
+
+@contextmanager
+def checking(stage: ReadStage):
+    """Fixed service health labels only. No exception, address or URL is logged."""
+    try:
+        yield
+    except oauth.RESPONSE_FAILURES as exc:
+        if os.environ.get("INVOCATION_ID"):
+            try:
+                import syslog
+
+                kind = "invalid" if isinstance(exc, oauth.Unavailable) else "unexpected"
+                if isinstance(exc, (KeyError, TypeError, IndexError)):
+                    kind = "shape"
+                elif isinstance(exc, TimeoutError):
+                    kind = "timeout"
+                elif isinstance(exc, httpx.HTTPError):
+                    kind = "upstream"
+                syslog.syslog(
+                    syslog.LOG_WARNING, f"solslot-login-read {stage.value} {kind}"
+                )
+            except (ImportError, OSError):
+                pass
+        raise
 
 
 def receiving_address(rows):
@@ -45,13 +83,14 @@ class Login:
             raise oauth.GrantLost
         # Fetch consent and address rows together. Do not enumerate viewer.wallets
         # or depend on account-wide access to the wallet(id:) resolver.
-        data = await oauth.graphql(session.token, PRIMARY, {})
-        wallets = oauth.ready_wallets(data)
-        return wallets, {
-            row["id"]: row
-            for row in data["oAuthConsentedWallets"]
-            if row["id"] in wallets
-        }
+        with checking(ReadStage.GRANTS):
+            data = await oauth.graphql(session.token, PRIMARY, {})
+            wallets = oauth.ready_wallets(data)
+            return wallets, {
+                row["id"]: row
+                for row in data["oAuthConsentedWallets"]
+                if row["id"] in wallets
+            }
 
     async def account(self, session, wallet, rows):
         if (
@@ -66,23 +105,30 @@ class Login:
         if item["vaultAddresses"] == []:
             # A standard wallet has no vault derivations. A generic puzzle
             # hash must never be presented as a vault's receive address.
-            standard = (await oauth.graphql(session.token, STANDARD, {"id": wallet}))[
-                "wallet"
-            ]
+            with checking(ReadStage.EMPTY):
+                standard = (
+                    await oauth.graphql(session.token, STANDARD, {"id": wallet})
+                )["wallet"]
             if not standard or standard["id"] != wallet or standard["state"] != "READY":
                 raise oauth.GrantLost
-            custody = standard["custodyConfig"]
-            if (
-                standard["hasReceiveAddress"] is not True
-                or custody["vaultCustodyConfig"] is not None
-                or not custody["standardCustodyConfig"]
-            ):
-                raise oauth.Unavailable
-            address = standard["address"]["address"]
+            with checking(ReadStage.NO_RECEIVE):
+                if standard["hasReceiveAddress"] is not True:
+                    raise oauth.Unavailable
+            with checking(ReadStage.CUSTODY):
+                custody = standard["custodyConfig"]
+                if (
+                    custody["vaultCustodyConfig"] is not None
+                    or not custody["standardCustodyConfig"]
+                ):
+                    raise oauth.Unavailable
+            with checking(ReadStage.STANDARD):
+                address = standard["address"]["address"]
         else:
-            address = receiving_address(item["vaultAddresses"])
-        if not re.fullmatch(r"xch1[023456789acdefghjklmnpqrstuvwxyz]{58}", address):
-            raise oauth.Unavailable
+            with checking(ReadStage.VAULT):
+                address = receiving_address(item["vaultAddresses"])
+        with checking(ReadStage.MAINNET):
+            if not re.fullmatch(r"xch1[023456789acdefghjklmnpqrstuvwxyz]{58}", address):
+                raise oauth.Unavailable
         return {"address": address}
 
 

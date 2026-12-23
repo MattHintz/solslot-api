@@ -676,3 +676,13 @@ async def test_readonly_fresh_selection(h, monkeypatch):
         assert chosen["selected"] == h.v.wallet
         assert chosen["account"] == {"address": encode_puzzle_hash(h.v.primary, "xch")}
         assert not h.signed and not h.book.waiting()
+
+
+def test_login_read_failures_do_not_log_provider_data(monkeypatch):
+    syslog = pytest.importorskip("syslog")
+    monkeypatch.setenv("INVOCATION_ID", "test")
+    events = []
+    monkeypatch.setattr(syslog, "syslog", lambda _, msg: events.append(msg))
+    with pytest.raises(oauth.Unavailable), login.checking(login.ReadStage.MAINNET):
+        raise oauth.Unavailable("sensitive provider body and address")
+    assert events == ["solslot-login-read address_format invalid"]
