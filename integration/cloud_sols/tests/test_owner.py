@@ -438,6 +438,16 @@ async def test_request_once(h, monkeypatch, tmp_path, fault, outcome):  # noqa: 
             assert (await b.post(CHECK, headers=USER, data=VERIFY)).status_code == 303
         final = (await b.get(owner.PATH, headers=NAV)).text
         assert owner.RESULTS[outcome][0] in final
+        if fault in ("wallet.sign", "wallet.write"):
+            assert f"HTTP 403 · GraphQL · FORBIDDEN · permission {fault}" in final
+        elif fault == "401":
+            assert "HTTP 401 · HTTP · no error code · permission unspecified" in final
+        elif fault == "denied":
+            assert "HTTP 200 · GraphQL · FORBIDDEN · permission unspecified" in final
+        elif fault == "lost":
+            assert "No HTTP response · message request" in final
+        elif outcome == "changed":
+            assert "role='status'" not in final
         assert (
             "suppressed detail" not in final
             and item.reference not in final
@@ -521,3 +531,39 @@ def requested_simulation(host, mp):
 
     mp.setattr(oauth, "transport", route)
     mp.setattr(oauth, "graphql", browser_read)
+
+
+def test_diagnostic():
+    error = {
+        "path": ["signVaultMessage"],
+        "message": "private details with wallet.write <script> notAScope.no",
+        "extensions": {
+            "code": "INSUFFICIENT_SCOPE",
+            "requiredScopes": ["wallet.sign", "private"],
+            "permissionKey": {"private": 1},
+        },
+    }
+    reply = {"errors": [error, None, {"extensions": {"code": ["FORBIDDEN"]}}]}
+    assert (
+        owner.diagnostic(200, reply)
+        == "HTTP 200 · message request · INSUFFICIENT_SCOPE · permission wallet.sign · mentioned wallet.write"
+    )
+    error["path"].extend(["signatureRequest", "messageProof"])
+    error["extensions"] = {"code": "private"}
+    error["message"] = "<private>"
+    assert (
+        owner.diagnostic(200, reply)
+        == "HTTP 200 · response field · unclassified · permission unspecified"
+    )
+    assert (
+        owner.diagnostic(
+            403,
+            {},
+            'Bearer error="insufficient_scope", scope="wallet.sign", account="private"',
+        )
+        == "HTTP 403 · HTTP · INSUFFICIENT_SCOPE · permission wallet.sign"
+    )
+    assert (
+        owner.diagnostic(502, "private")
+        == "HTTP 502 · HTTP · no error code · permission unspecified"
+    )

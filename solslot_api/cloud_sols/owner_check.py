@@ -79,6 +79,7 @@ class Challenge:
     reference: str = field(default_factory=lambda: secrets.token_hex(16))
     attempted: bool = False
     request_id: str | None = None
+    diagnostic: str = ""
 
 
 def armed(item):
@@ -107,7 +108,121 @@ def redirect():
     return RedirectResponse(PATH, status_code=303, headers=oauth.HEADERS)
 
 
-def finish(db, outcome, revoked=None):
+@dataclass(frozen=True)
+class CheckResult(compat.Result):
+    diagnostic: str = ""
+
+
+# A response can contain customer data even on an error. Return only classifications
+# from this closed vocabulary to the same short-lived result cookie. Never log it.
+ERRORS = frozenset(
+    (
+        "UNAUTHORIZED",
+        "UNAUTHENTICATED",
+        "FORBIDDEN",
+        "INSUFFICIENT_SCOPE",
+        "INSUFFICIENT_PERMISSIONS",
+        "MISSING_PERMISSION",
+        "MISSING_SCOPE",
+        "PERMISSION_DENIED",
+        "ACCESS_DENIED",
+        "INVALID_TOKEN",
+        "INVALID_SCOPE",
+        "NOT_AUTHORIZED",
+        "NOT_SUPPORTED",
+        "NOT_IMPLEMENTED",
+        "METHOD_NOT_ALLOWED",
+        "FEATURE_DISABLED",
+        "UNSUPPORTED_OPERATION",
+        "WALLET_NOT_FOUND",
+        "BAD_USER_INPUT",
+        "GRAPHQL_VALIDATION_FAILED",
+        "INTERNAL_SERVER_ERROR",
+        "INVALID_INPUT",
+        "RATE_LIMITED",
+        "TOO_MANY_REQUESTS",
+        "NOT_FOUND",
+    )
+)
+SCOPES = (
+    "wallet.read",
+    "wallet.sign",
+    "wallet.write",
+    "signer.read",
+    "signer.write",
+    "signatureRequest.submit",
+    "user.read",
+    "transfer.create",
+    "offer.create",
+    "offer.read",
+)
+PERMISSION_FIELDS = (
+    "requiredScope",
+    "permissionKey",
+    "missingScope",
+    "scope",
+    "permission",
+    "requiredPermission",
+    "requiredPermissions",
+    "missingPermission",
+    "requiredScopes",
+    "missingScopes",
+)
+
+
+def diagnostic(status, reply=None, challenge=""):
+    def obj(v):
+        return v if isinstance(v, dict) else {}
+
+    def many(v):
+        return v[:8] if type(v) is list else [v]
+
+    errors = obj(reply).get("errors")
+    stage = "HTTP"
+    codes, scopes, mentions = set(), set(), set()
+    if errors:
+        stage = "GraphQL"
+        for e in many(errors):
+            path = obj(e).get("path")
+            if type(path) is list and path[:1] == ["signVaultMessage"]:
+                if len(path) > 1:
+                    stage = "response field"
+                elif stage == "GraphQL":
+                    stage = "message request"
+            details = obj(obj(e).get("extensions"))
+            for source in (details, obj(details.get("exception")), obj(e)):
+                code = source.get("code")
+                if type(code) is str and code.upper() in ERRORS:
+                    codes.add(code.upper())
+                for key in PERMISSION_FIELDS:
+                    for name in many(source.get(key)):
+                        if type(name) is str and name in SCOPES:
+                            scopes.add(name)
+            message = obj(e).get("message")
+            if type(message) is str:
+                words = set(
+                    re.findall(r"[a-zA-Z][a-zA-Z0-9]*[.][a-zA-Z0-9.]+", message[:1024])
+                )
+                mentions.update(words.intersection(SCOPES))
+    elif obj(reply).get("data"):
+        stage = "request response"
+    if status in (401, 403):
+        for key, val in re.findall(r'(error|scope)="([^"]{1,160})"', challenge[:1024]):
+            if key == "error" and val.upper() in ERRORS:
+                codes.add(val.upper())
+            if key == "scope":
+                scopes.update(set(val.split()).intersection(SCOPES))
+    category = ", ".join(sorted(codes)) or (
+        "unclassified" if errors else "no error code"
+    )
+    scope = ", ".join(sorted(scopes)) or "unspecified"
+    note = ", ".join(sorted(mentions - scopes))
+    return f"HTTP {status} · {stage} · {category} · permission {scope}" + (
+        f" · mentioned {note}" if note else ""
+    )
+
+
+def finish(db, outcome, revoked=None, detail=""):
     response = redirect()
     if len(db.owner_checks) >= 256:
         for key, item in db.owner_checks.items():
@@ -120,7 +235,7 @@ def finish(db, outcome, revoked=None):
         response,
         COOKIE,
         db.owner_checks,
-        compat.Result(outcome, revoked, time.monotonic() + 180),
+        CheckResult(outcome, revoked, time.monotonic() + 180, detail),
     )
     asyncio.get_running_loop().call_later(180, db.owner_checks.pop, key, None)
     return response
@@ -318,6 +433,7 @@ async def send_once(item):
     # Never retry a POST, including on timeout or an ambiguous response.
     require(armed(item))
     item.attempted = True
+    item.diagnostic = "No HTTP response · message request"
     variables = {
         "input": {
             "walletId": item.vault.wallet,
@@ -330,11 +446,14 @@ async def send_once(item):
             headers={"Authorization": "Bearer " + item.token},
             json={"query": REQUEST, "variables": variables},
         )
-    # Do not expose any provider error, account details or arbitrary scope.
+    # Only the operator-selected attempt can produce this diagnostic.
+    challenge = result.headers.get("www-authenticate", "")
     try:
         reply = result.json()
     except ValueError:
+        item.diagnostic = diagnostic(result.status_code, None, challenge)
         return "refused" if result.status_code in (401, 403) else "uncertain"
+    item.diagnostic = diagnostic(result.status_code, reply, challenge)
     if result.status_code not in (400, 401, 403):
         result.raise_for_status()
     if reply.get("errors"):
@@ -451,7 +570,12 @@ async def verify(request, db):
         pass
     if db.owner_checks.pop(key, None) is not item:
         return redirect()
-    return finish(db, outcome, await revoke(item.token))
+    return finish(
+        db,
+        outcome,
+        await revoke(item.token),
+        item.diagnostic if body == b"review=request" else "",
+    )
 
 
 RESULTS = {
@@ -513,6 +637,7 @@ def page(request, db):
         body = "Copy the full message below. In Chia, open the same vault, choose Sign Message and review the exact text before approving. Return here to check the signature. If Sign Message is unavailable, cancel this check."
         action = ""
         if item.request_id:
+            status = f"<p role='status'>{escape(item.diagnostic)}</p>"
             heading = "Review the message in Chia"
             body = "Chia received the request for Original Vault. Check the complete text below against the message in Chia before signing. Then return here to check the signature."
         elif armed(item):
@@ -548,6 +673,8 @@ def page(request, db):
                 )
                 + "</p>"
             )
+        if isinstance(item, CheckResult) and item.diagnostic:
+            status += f"<p role='status'>{escape(item.diagnostic)}</p>"
         if item.outcome == "verified":
             form = ""
     html = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="referrer" content="same-origin"><meta name="viewport" content="width=device-width,initial-scale=1">
