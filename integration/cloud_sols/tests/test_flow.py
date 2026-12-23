@@ -130,6 +130,9 @@ class Host:
                 "no-receiver",
                 "conflict",
                 "no-proof",
+                "unknown",
+                "sole",
+                "ambiguous",
             ):
                 rows = []
             if self.fault == "network":
@@ -149,33 +152,41 @@ class Host:
                     for k in self.names
                 ]
             }
-        elif q == login.UNINDEXED:
+        elif q in (login.UNINDEXED, login.SINGLE_RECEIVER):
             assert d["id"] == v.wallet
-            base = self.fault == "standard"
+            assert "custodyConfig" not in q
+            typ = {
+                "standard": "P2_DELEGATED_OR_HIDDEN",
+                "wrong-kind": "CLAWBACK_V2",
+                "conflict": "UNKNOWN",
+                "unknown": "UNKNOWN",
+            }.get(self.fault, "P2_SINGLETON")
             extra = {
                 "address": encode_puzzle_hash(v.primary, "xch"),
-                "type": "P2_DELEGATED_OR_HIDDEN"
-                if base or self.fault == "wrong-kind"
-                else "P2_SINGLETON",
+                "type": typ,
                 "puzzleHash": "0x"
                 + ("ba" * 32 if self.fault == "wrong-hash" else v.primary.hex()),
             }
             if self.fault == "no-proof":
                 del extra["puzzleHash"]
-            r = {
-                "wallet": {
-                    "id": "Wallet_wrong" if self.fault == "wrong-wallet" else v.wallet,
-                    "state": "READY",
-                    "hasReceiveAddress": self.fault != "no-receiver",
-                    "custodyConfig": {
-                        "standardCustodyConfig": {"id": "standard"}
-                        if base or self.fault == "conflict"
-                        else None,
-                        "vaultCustodyConfig": None if base else {"id": "vault"},
-                    },
-                    "address": None if self.fault == "empty" else extra,
-                }
+            detail = {
+                "id": "Wallet_wrong" if self.fault == "wrong-wallet" else v.wallet,
+                "state": "READY",
+                "hasReceiveAddress": self.fault != "no-receiver",
             }
+            if q == login.UNINDEXED:
+                detail["address"] = (
+                    None if self.fault in ("empty", "sole", "ambiguous") else extra
+                )
+            else:
+                if self.fault == "conflict":
+                    extra["puzzleHash"] = "0x" + "11" * 32
+                count = {"empty": 0, "ambiguous": 2}.get(self.fault, 1)
+                detail["addresses"] = {
+                    "totalCount": count,
+                    "edges": [{"node": extra}] * count,
+                }
+            r = {"wallet": detail}
         elif q == vault_api.SELECT:
             prefix = "txch" if self.fault == "network" else "xch"
             r = {
@@ -669,6 +680,9 @@ async def test_login_scope_and_origin(h, monkeypatch):
         "no-receiver",
         "conflict",
         "no-proof",
+        "unknown",
+        "sole",
+        "ambiguous",
     ],
 )
 async def test_login_real_address_variants(h, monkeypatch, fault):
@@ -684,7 +698,7 @@ async def test_login_real_address_variants(h, monkeypatch, fault):
         if fault == "grant-change":
             h.names.append("Wallet_other")
         result = await b.get(P + "/session")
-        if fault in ("offset", "standard", "unindexed"):
+        if fault in ("offset", "standard", "unindexed", "unknown", "sole"):
             assert result.status_code == 200
             assert result.json()["account"] == {
                 "address": encode_puzzle_hash(h.v.primary, "xch")

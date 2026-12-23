@@ -22,7 +22,13 @@ PRIMARY = """query SolslotLoginAddress {
 UNINDEXED = """query SolslotUnindexedAddress($id:ID!) {
   wallet(id:$id) {
     id state hasReceiveAddress address { address type puzzleHash }
-    custodyConfig { standardCustodyConfig { id } vaultCustodyConfig { id } }
+  }
+}"""
+
+SINGLE_RECEIVER = """query SolslotSingleReceiver($id:ID!) {
+  wallet(id:$id) {
+    id state hasReceiveAddress
+    addresses(first:2) { totalCount edges { node { address type puzzleHash } } }
   }
 }"""
 
@@ -30,7 +36,8 @@ UNINDEXED = """query SolslotUnindexedAddress($id:ID!) {
 class ReadStage(Enum):
     GRANTS = "consented_list"
     EMPTY = "missing_derivations"
-    CUSTODY = "wallet_shape"
+    CONFIRM = "sole_receiver"
+    AMBIGUOUS = "ambiguous_receiver"
     NO_RECEIVE = "receive_not_ready"
     UNINDEXED = "unindexed_address"
     RECEIVER = "receive_type"
@@ -106,23 +113,43 @@ async def unindexed_receiver(token, wallet):
     with checking(ReadStage.NO_RECEIVE):
         if detail["hasReceiveAddress"] is not True:
             raise oauth.Unavailable
-    with checking(ReadStage.CUSTODY):
-        custody = detail["custodyConfig"]
-        vault = bool(custody["vaultCustodyConfig"])
-        standard = bool(custody["standardCustodyConfig"])
-        if vault == standard:
-            raise oauth.Unavailable
+    # Sign-in proves no custody rights. Do not request signer or custody
+    # configuration. A wallet with no indexed addresses can still expose its
+    # own receive puzzle. Only the provider-selected, matching wallet is used.
     with checking(ReadStage.UNINDEXED):
         row = detail["address"]
-        if not isinstance(row, dict):
+        if row is not None and not isinstance(row, dict):
             raise oauth.Unavailable
+    if row is None or row.get("type") == "UNKNOWN":
+        # When the provider cannot disambiguate the puzzle type, require a
+        # single corroborating address for this wallet. Never guess between two.
+        with checking(ReadStage.CONFIRM):
+            verify = (await oauth.graphql(token, SINGLE_RECEIVER, {"id": wallet}))[
+                "wallet"
+            ]
+        if not verify or verify["id"] != wallet or verify["state"] != "READY":
+            raise oauth.GrantLost
+        with checking(ReadStage.AMBIGUOUS):
+            known = verify["addresses"]
+            if (
+                verify["hasReceiveAddress"] is not True
+                or type(known["totalCount"]) is not int
+                or known["totalCount"] != 1
+                or len(known["edges"]) != 1
+            ):
+                raise oauth.Unavailable
+            only = known["edges"][0]["node"]
+            if row is not None and only != row:
+                raise oauth.Unavailable
+            row = only
     with checking(ReadStage.RECEIVER):
-        permitted = (
-            {"P2_SINGLETON", "P2_CONDITIONS_OR_SINGLETON"}
-            if vault
-            else {"P2_DELEGATED", "P2_DELEGATED_OR_HIDDEN"}
-        )
-        if row["type"] not in permitted:
+        if row["type"] not in {
+            "P2_SINGLETON",
+            "P2_CONDITIONS_OR_SINGLETON",
+            "P2_DELEGATED",
+            "P2_DELEGATED_OR_HIDDEN",
+            "UNKNOWN",
+        }:
             raise oauth.Unavailable
     return row
 

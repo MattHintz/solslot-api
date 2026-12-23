@@ -19,6 +19,7 @@ for op in (
     oauth.LIST,
     login.PRIMARY,
     login.UNINDEXED,
+    login.SINGLE_RECEIVER,
     vault.SELECT,
     market.BALANCE,
     market.MAKE,
