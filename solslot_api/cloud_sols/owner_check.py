@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import re
 import secrets
+import stat
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
@@ -29,6 +30,18 @@ READ = """query SolslotOwnerProof($id:ID!,$after:DateTime!){
    edges{node{messageSignatureRequest{status wallet{id} messageProof}}}
  }}
 }"""
+# Only a privileged operator can select an individual diagnostic. Nothing
+# provided in the form can set the reference, wallet, text or provider.
+GATE = Path("/run/solslot-cloud-owner-20261223")
+REQUEST = """mutation SolslotRequestOwnerProof($input:SignVaultMessageInput!){
+ signVaultMessage(input:$input){signatureRequest{
+   id status wallet{id} autoSubmit signMessageDetails{messages} messageProof
+ }}
+}"""
+REVIEW = READ.replace("SolslotOwnerProof", "SolslotRequestedProof").replace(
+    "status wallet{id}", "id status wallet{id} autoSubmit signMessageDetails{messages}"
+)
+WAITING = ("UNSIGNED", "AWAITING_REVIEW", "PROCESSING")
 TTL = 600
 VERIFY_LIMIT = asyncio.Semaphore(2)
 CHAIN_LIMIT = asyncio.Semaphore(4)
@@ -63,6 +76,27 @@ class Challenge:
     checking: bool = False
     retry: float = 0.0
     pending: bool = False
+    reference: str = field(default_factory=lambda: secrets.token_hex(16))
+    attempted: bool = False
+    request_id: str | None = None
+
+
+def armed(item):
+    if item.attempted or item.expires <= time.monotonic() + 30:
+        return False
+    try:
+        meta = GATE.lstat()
+        return (
+            stat.S_ISREG(meta.st_mode)
+            and meta.st_uid == 0
+            and meta.st_mode & 0o022 == 0
+            and meta.st_size == 64
+            and secrets.compare_digest(
+                GATE.read_bytes(), oauth.digest(item.reference).hex().encode("ascii")
+            )
+        )
+    except OSError:
+        return False
 
 
 def active(request, db):
@@ -250,25 +284,100 @@ async def verify_sdk(vault, message, proof):
                 await proc.wait()
 
 
-async def latest(item):
+async def requests_after(item):
     wid = item.vault.wallet
     require(await sole(item.token) == wid)
     row = compat.checked(
-        (await oauth.graphql(item.token, READ, {"id": wid, "after": item.after}))[
-            "wallet"
-        ],
+        (
+            await oauth.graphql(
+                item.token,
+                REVIEW if item.request_id else READ,
+                {"id": wid, "after": item.after},
+            )
+        )["wallet"],
         wid,
     )
     edges = row["transactions"]["edges"]
     require(type(edges) is list and len(edges) <= 1)
+    return edges
+
+
+def match(item, sig):
+    require(sig["wallet"]["id"] == item.vault.wallet and sig["autoSubmit"] is False)
+    rid = sig["id"]
+    require(type(rid) is str and re.fullmatch(r"[a-zA-Z0-9_-]{1,192}", rid))
+    messages = sig["signMessageDetails"]["messages"]
+    require(type(messages) is list and len(messages) == 1 and type(messages[0]) is str)
+    require(
+        messages[0].lower().removeprefix("0x") == item.message.encode("ascii").hex()
+    )
+    return rid
+
+
+async def send_once(item):
+    # Never retry a POST, including on timeout or an ambiguous response.
+    require(armed(item))
+    item.attempted = True
+    variables = {
+        "input": {
+            "walletId": item.vault.wallet,
+            "messages": [item.message.encode("ascii").hex()],
+        }
+    }
+    async with oauth.transport() as http:
+        result = await http.post(
+            oauth.PROVIDER + "/graphql",
+            headers={"Authorization": "Bearer " + item.token},
+            json={"query": REQUEST, "variables": variables},
+        )
+    # Do not expose any provider error, account details or arbitrary scope.
+    try:
+        reply = result.json()
+    except ValueError:
+        return "refused" if result.status_code in (401, 403) else "uncertain"
+    if result.status_code not in (400, 401, 403):
+        result.raise_for_status()
+    if reply.get("errors"):
+        if (reply.get("data") or {}).get("signVaultMessage") is None:
+            for err in reply["errors"]:
+                detail = err.get("extensions", {})
+                code = detail.get("code")
+                for field_name in ("requiredScope", "permissionKey", "missingScope"):
+                    if detail.get(field_name) == "wallet.sign":
+                        return "sign_scope"
+                    if detail.get(field_name) == "wallet.write":
+                        return "write_scope"
+                if code in (
+                    "UNAUTHORIZED",
+                    "UNAUTHENTICATED",
+                    "FORBIDDEN",
+                    "INSUFFICIENT_SCOPE",
+                    "INSUFFICIENT_PERMISSIONS",
+                    "MISSING_PERMISSION",
+                    "MISSING_SCOPE",
+                    "PERMISSION_DENIED",
+                ):
+                    return "refused"
+        return "uncertain"
+    if result.status_code in (401, 403):
+        return "refused"
+    result.raise_for_status()
+    sig = reply["data"]["signVaultMessage"]["signatureRequest"]
+    require(sig["status"] in WAITING and sig["messageProof"] is None)
+    item.request_id = match(item, sig)
+    return "requested"
+
+
+async def latest(item):
+    edges = await requests_after(item)
     if not edges:
         return None
+    wid = item.vault.wallet
     sig = edges[0]["node"]["messageSignatureRequest"]
     require(sig["wallet"]["id"] == wid)
-    if (
-        sig["status"] in ("UNSIGNED", "AWAITING_REVIEW", "PROCESSING")
-        and sig["messageProof"] is None
-    ):
+    if item.attempted:
+        require(item.request_id is not None and match(item, sig) == item.request_id)
+    if sig["status"] in WAITING and sig["messageProof"] is None:
         return None
     require(sig["status"] == "SIGNED" and sig["messageProof"])
     return sig["messageProof"]
@@ -276,7 +385,7 @@ async def latest(item):
 
 async def verify(request, db):
     body = await request.body()
-    if body not in (b"review=verify", b"review=cancel"):
+    if body not in (b"review=verify", b"review=cancel", b"review=request"):
         raise HTTPException(400, headers=oauth.HEADERS)
     key = oauth.cookie_key(request, COOKIE)
     item = db.owner_checks.get(key)
@@ -288,10 +397,39 @@ async def verify(request, db):
         return redirect()
     if body == b"review=verify" and item.retry > time.monotonic():
         return redirect()
+    if body == b"review=request" and not armed(item):
+        return redirect()
     item.checking = True
     outcome = "denied"
     try:
-        if body == b"review=verify":
+        if body == b"review=request":
+            async with asyncio.timeout(25):
+                outcome = "changed"
+                require(oauth.cookie_key(request, oauth.SESSION) not in db.sessions)
+                require(await selected(item.token) == item.vault)
+                require(not await requests_after(item))
+                rows = (await oauth.graphql(item.token, oauth.LIST, {}))[
+                    "oAuthConsentedWallets"
+                ]
+                require(
+                    rows
+                    == [
+                        {
+                            "id": item.vault.wallet,
+                            "name": "Original Vault",
+                            "state": "READY",
+                        }
+                    ]
+                )
+                require(db.owner_checks.get(key) is item and armed(item))
+                require(oauth.cookie_key(request, oauth.SESSION) not in db.sessions)
+                outcome = "uncertain"
+                outcome = await send_once(item)
+                if outcome == "requested":
+                    item.checking = False
+                    item.pending = False
+                    return redirect()
+        elif body == b"review=verify":
             async with asyncio.timeout(min(25, item.expires - time.monotonic())):
                 outcome = "access"
                 require(oauth.cookie_key(request, oauth.SESSION) not in db.sessions)
@@ -317,6 +455,22 @@ async def verify(request, db):
 
 
 RESULTS = {
+    "sign_scope": (
+        "Chia reported wallet.sign",
+        "The request stopped. Solslot did not ask for signing access. Do not approve any pending message.",
+    ),
+    "write_scope": (
+        "Chia reported wallet.write",
+        "The request stopped. Solslot did not ask for wallet management access. Do not approve any pending message.",
+    ),
+    "refused": (
+        "Chia declined this request",
+        "Chia did not authorize the message request with the current read access. Solslot will not retry or ask for more permissions.",
+    ),
+    "uncertain": (
+        "Request could not be confirmed",
+        "Do not sign. A request may be pending in Chia. Cancel it there if present. Solslot will not retry.",
+    ),
     "verified": (
         "Vault control verified",
         "The Chia signature matches this message and the selected vault’s current Mainnet custody. This check only verifies control. Private ID, purchases and transfers each need separate approval.",
@@ -356,7 +510,17 @@ def page(request, db):
     <button type="submit" name="review" value="owner">Choose vault in Chia <span aria-hidden="true">↗</span></button></form>"""
     if isinstance(item, Challenge) and item.expires > time.monotonic():
         heading = "Sign one message in Chia"
-        body = "Copy the full message below. In Chia, open the same vault, choose Sign Message and review the exact text before approving. Return here to check the signature."
+        body = "Copy the full message below. In Chia, open the same vault, choose Sign Message and review the exact text before approving. Return here to check the signature. If Sign Message is unavailable, cancel this check."
+        action = ""
+        if item.request_id:
+            heading = "Review the message in Chia"
+            body = "Chia received the request for Original Vault. Check the complete text below against the message in Chia before signing. Then return here to check the signature."
+        elif armed(item):
+            heading = "Request one message for Original Vault"
+            body = "Review this text. Solslot can send it once to Chia for your approval. Chia may keep this request. Only you can sign it."
+            action = '<button type="submit" name="review" value="request">Request one signature in Chia</button>'
+        elif item.attempted:
+            body = "Awaiting a response from Chia. Do not sign until Solslot confirms the request."
         note = (
             "<p class='note' role='status'>No completed signature yet. Finish approval in Chia, then check again.</p>"
             if item.pending
@@ -367,8 +531,8 @@ def page(request, db):
         <a href="https://vault.chia.net/" target="_blank" rel="noopener noreferrer">Open Chia Cloud Wallet ↗</a>
         <p>Chia retains signed messages. This message expires within ten minutes and cannot authorize a payment, transfer or identity check.</p>{note}
         <form method="post" action="{oauth.PREFIX}/select?intent=owner">
-        <button type="submit" name="review" value="verify">Check signature</button>
-        <button type="submit" class="cancel" name="review" value="cancel">Cancel this check</button></form>"""
+        {action or '<button type="submit" name="review" value="verify">Check signature</button>'}
+        <button type="submit" class="cancel" name="review" value="cancel">Cancel this check</button></form><p>Check reference <code>{item.reference}</code></p>"""
     elif oauth.cookie_key(request, oauth.SESSION) in db.sessions:
         heading, body = RESULTS["busy"]
         form = ""
@@ -395,7 +559,7 @@ def page(request, db):
     h1{{font:normal clamp(1.8rem,6vw,2.35rem)/1.12 Georgia,serif;letter-spacing:-.035em;margin:0}}p{{color:#375f54;margin:14px 0}}
     form{{margin-top:1.3rem;padding-top:.5rem;border-top:1px solid #d7e6dd}}button{{width:100%;border:0;padding:14px 16px;border-radius:12px;background:#145743;color:white;font:600 1rem/1.4 system-ui;cursor:pointer}}
     button:hover{{background:#093829}}.note{{font-weight:600}}a{{color:#155444;display:inline-block;margin:16px 0 0;padding:6px 0;text-underline-offset:4px}}
-    textarea{{width:100%;margin-top:8px;resize:vertical;padding:10px;font:14px/1.4 monospace;overflow-wrap:anywhere;color:#103f33;background:#f5faf6;border:1px solid #94b1a2;border-radius:10px}}.cancel{{margin-top:8px;color:#155444;background:#edf5f0}}.cancel:hover{{background:#dcece1}}
+    code{{overflow-wrap:anywhere}}textarea{{width:100%;margin-top:8px;resize:vertical;padding:10px;font:14px/1.4 monospace;overflow-wrap:anywhere;color:#103f33;background:#f5faf6;border:1px solid #94b1a2;border-radius:10px}}.cancel{{margin-top:8px;color:#155444;background:#edf5f0}}.cancel:hover{{background:#dcece1}}
     :focus-visible{{outline:3px solid #bb671a;outline-offset:3px}}</style></head>
     <body><main><header><strong>Solslot</strong><small>Chia Mainnet</small></header><section><h1>{escape(heading)}</h1><p>{escape(body)}</p>{status}{form}
     <a href="/beta/buy-sols#chia-login">Return to Solslot</a></section></main></body></html>"""

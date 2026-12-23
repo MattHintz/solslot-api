@@ -1,6 +1,7 @@
 """An actual Mainnet-domain SDK proof, simulated provider and isolated chain."""
 
 import asyncio
+import json
 import os
 import time
 from dataclasses import replace
@@ -239,3 +240,284 @@ async def test_sdk_domain_and_custody(h, monkeypatch):  # noqa: F811
     ]:
         with pytest.raises(ValueError):
             await owner.verify_sdk(wallet, msg, sig)
+
+
+@pytest.mark.parametrize(
+    "fault,outcome",
+    [
+        ("", "verified"),
+        ("name", "changed"),
+        ("present", "changed"),
+        ("tip", "changed"),
+        ("401", "refused"),
+        ("wallet.sign", "sign_scope"),
+        ("wallet.write", "write_scope"),
+        ("denied", "refused"),
+        ("lost", "uncertain"),
+        ("partial", "uncertain"),
+        ("autosubmit", "uncertain"),
+        ("returned", "uncertain"),
+        ("wrong", "uncertain"),
+        ("signed", "uncertain"),
+        ("other-id", "access"),
+        ("other-text", "access"),
+        ("other-proof", "mismatch"),
+        ("withdrawn", "changed"),
+    ],
+)
+async def test_request_once(h, monkeypatch, tmp_path, fault, outcome):  # noqa: F811
+    simulation(h, monkeypatch)
+    gate = tmp_path / "gate"
+    monkeypatch.setattr(owner, "GATE", gate)
+    query = oauth.graphql
+    transport = oauth.transport
+    calls = []
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=h.app), base_url=oauth.ORIGIN
+    ) as b:
+        page = await start(b, h)
+        db = h.app.state.chia_cloud
+        (item,) = db.owner_checks.values()
+        ref = oauth.digest(item.reference).hex()
+        assert item.reference in page and "Request one signature" not in page
+        request = {"review": "request"}
+
+        async def submit():
+            return await b.post(CHECK, headers=USER, data=request)
+
+        assert (await submit()).status_code == 303 and not item.attempted
+        assert (
+            await b.post(
+                CHECK, headers=USER, data=request | {"reference": item.reference}
+            )
+        ).status_code == 400
+        assert (
+            await b.post(CHECK, headers=USER, data=request | {"message": "outside"})
+        ).status_code == 400
+        gate.write_text(ref)
+        gate.chmod(0o644)
+        assert not owner.armed(replace(item, reference="different"))
+        assert not owner.armed(replace(item, expires=time.monotonic() + 1))
+        assert owner.armed(item) == (gate.stat().st_uid == 0)
+        # Supply the trusted operator selection only inside this simulation.
+        monkeypatch.setattr(
+            owner,
+            "armed",
+            lambda c: c is item and not c.attempted and gate.read_text() == ref,
+        )
+        assert "Request one signature" in (await b.get(owner.PATH, headers=NAV)).text
+        wid = item.vault.wallet
+        text = item.message.encode("ascii").hex()
+        sig = dict(
+            id="SignatureRequest_fixture",
+            status="AWAITING_REVIEW",
+            wallet={"id": wid},
+            messageProof=None,
+            autoSubmit=False,
+            signMessageDetails={"messages": ["0x" + text]},
+        )
+
+        async def read(token, doc, params):
+            assert token == h.token
+            if doc == oauth.LIST:
+                if fault == "withdrawn":
+                    gate.write_text("disabled")
+                return {
+                    "oAuthConsentedWallets": [
+                        {
+                            "id": wid,
+                            "name": "other" if fault == "name" else "Original Vault",
+                            "state": "READY",
+                        }
+                    ]
+                }
+            if doc == owner.REVIEW:
+                assert params == {"id": wid, "after": item.after} and len(calls) == 1
+                msg = item.message + (" " if fault == "other-proof" else "")
+                result = sig | dict(status="SIGNED", messageProof=fixture(msg))
+                if fault == "other-id":
+                    result["id"] = "SignatureRequest_other"
+                if fault == "other-text":
+                    result["signMessageDetails"] = {"messages": [text + "00"]}
+                return {
+                    "wallet": {
+                        "id": wid,
+                        "state": "READY",
+                        "transactions": {
+                            "edges": [{"node": {"messageSignatureRequest": result}}]
+                        },
+                    }
+                }
+            return await query(token, doc, params)
+
+        def respond(req):
+            assert req.method == "POST" and str(req.url) == oauth.PROVIDER + "/graphql"
+            assert (
+                req.headers["authorization"] == "Bearer " + h.token
+                and "cookie" not in req.headers
+            )
+            op = json.loads(req.content)
+            assert op == {
+                "query": owner.REQUEST,
+                "variables": {"input": {"walletId": wid, "messages": [text]}},
+            }
+            assert (
+                "signVaultMessage(" in op["query"]
+                and "signSignatureRequest" not in op["query"]
+                and "submitSignatureRequest" not in op["query"]
+            )
+            calls.append(1)
+            assert item.attempted and item.checking and len(calls) == 1
+            if fault.startswith("wallet."):
+                return httpx.Response(
+                    403,
+                    json={
+                        "errors": [
+                            {
+                                "message": "suppressed detail",
+                                "extensions": {
+                                    "code": "FORBIDDEN",
+                                    "requiredScope": fault,
+                                },
+                            }
+                        ]
+                    },
+                )
+            if fault == "401":
+                return httpx.Response(401)
+            if fault == "lost":
+                raise httpx.ReadTimeout("uncertain response")
+            if fault in ("denied", "partial"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "errors": [
+                            {
+                                "message": "suppressed detail",
+                                "extensions": {
+                                    "code": "FORBIDDEN"
+                                    if fault == "denied"
+                                    else "OTHER"
+                                },
+                            }
+                        ]
+                    },
+                )
+            result = sig | {"autoSubmit": fault == "autosubmit"}
+            if fault == "returned":
+                result["signMessageDetails"] = {"messages": [text, "ff"]}
+            if fault == "wrong":
+                result["wallet"] = {"id": "Wallet_other"}
+            if fault == "signed":
+                result["status"] = "SIGNED"
+            return httpx.Response(
+                200, json={"data": {"signVaultMessage": {"signatureRequest": result}}}
+            )
+
+        def route():
+            if item.attempted and not calls:
+                return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+            return transport()
+
+        monkeypatch.setattr(oauth, "transport", route)
+        monkeypatch.setattr(oauth, "graphql", read)
+        h.fault = {"present": "pending-message", "tip": "tip"}.get(fault, "empty")
+        assert all(
+            r.status_code == 303
+            for r in await asyncio.gather(*(submit() for _ in range(4)))
+        )
+        assert (await submit()).status_code == 303
+        assert len(calls) == int(outcome != "changed")
+        if item.request_id:
+            prompt = (await b.get(owner.PATH, headers=NAV)).text
+            assert (
+                "Review the message in Chia" in prompt
+                and "Request one signature" not in prompt
+            )
+            assert item.request_id not in prompt
+            assert (await b.post(CHECK, headers=USER, data=VERIFY)).status_code == 303
+        final = (await b.get(owner.PATH, headers=NAV)).text
+        assert owner.RESULTS[outcome][0] in final
+        assert (
+            "suppressed detail" not in final
+            and item.reference not in final
+            and "vaultsig1" not in final
+        )
+        assert h.revoked == 1 and not h.signed and not db.sessions
+
+
+def requested_simulation(host, mp):
+    """From an empty lookup to a custody signature after simulated owner review."""
+    simulation(host, mp)
+    host.fault = "empty"
+    query = oauth.graphql
+    transport = oauth.transport
+    mp.setattr(owner, "armed", lambda item: not item.attempted)
+    host.requests = 0
+
+    def row(item):
+        return dict(
+            id="SignatureRequest_browser",
+            status="UNSIGNED",
+            wallet={"id": host.v.wallet},
+            messageProof=None,
+            autoSubmit=False,
+            signMessageDetails={"messages": [item.message.encode("ascii").hex()]},
+        )
+
+    async def browser_read(token, doc, variables):
+        if doc == oauth.LIST:
+            return {
+                "oAuthConsentedWallets": [
+                    {"id": host.v.wallet, "name": "Original Vault", "state": "READY"}
+                ]
+            }
+        if doc == owner.REVIEW:
+            (item,) = host.app.state.chia_cloud.owner_checks.values()
+            assert (
+                token == host.token
+                and item.request_id
+                and host.requests == 1
+                and item.checking
+            )
+            signed = row(item) | dict(
+                status="SIGNED", messageProof=fixture(item.message)
+            )
+            return {
+                "wallet": {
+                    "id": host.v.wallet,
+                    "state": "READY",
+                    "transactions": {
+                        "edges": [{"node": {"messageSignatureRequest": signed}}]
+                    },
+                }
+            }
+        return await query(token, doc, variables)
+
+    def send(req):
+        (item,) = host.app.state.chia_cloud.owner_checks.values()
+        assert req.method == "POST" and str(req.url) == oauth.PROVIDER + "/graphql"
+        assert json.loads(req.content) == {
+            "query": owner.REQUEST,
+            "variables": {
+                "input": {
+                    "walletId": host.v.wallet,
+                    "messages": row(item)["signMessageDetails"]["messages"],
+                }
+            },
+        }
+        host.requests += 1
+        return httpx.Response(
+            200, json={"data": {"signVaultMessage": {"signatureRequest": row(item)}}}
+        )
+
+    def route():
+        if not host.requests and any(
+            isinstance(c, owner.Challenge) and c.attempted
+            for c in host.app.state.chia_cloud.owner_checks.values()
+        ):
+            return httpx.AsyncClient(transport=httpx.MockTransport(send))
+        return transport()
+
+    mp.setattr(oauth, "transport", route)
+    mp.setattr(oauth, "graphql", browser_read)

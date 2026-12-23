@@ -28,6 +28,8 @@ for op in (
     compatibility.READ,
     compatibility.LAUNCHER,
     owner_check.READ,
+    owner_check.REQUEST,
+    owner_check.REVIEW,
     login.PRIMARY,
     login.UNINDEXED,
     login.SINGLE_RECEIVER,

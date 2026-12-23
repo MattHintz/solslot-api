@@ -1,4 +1,4 @@
-"""Mainnet Chia Cloud Wallet login. Optional owner check uses only public chain reads."""
+"""Mainnet Chia Cloud Wallet login. Optional owner check has no spending authority."""
 
 import os
 import re

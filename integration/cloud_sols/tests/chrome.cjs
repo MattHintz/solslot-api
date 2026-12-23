@@ -28,7 +28,7 @@ async function test() {
       }
     });
     const click = name => page.getByRole('button', {name, exact:true}).click();
-    if (choice === '5') {
+    if (choice === '5' || choice === '6') {
       const check=host+'/protocol-api/mainnet/customer/chia-cloud/session?view=owner';
       await page.goto(check);
       await page.setViewportSize({width:340,height:780});
@@ -38,12 +38,22 @@ async function test() {
       assert(text.startsWith('Solslot Mainnet | solslot.com | Check vault control only. '));
       assert(await page.evaluate(()=> document.documentElement.scrollWidth <= innerWidth));
       assert.equal(page.url(),check);
+      const requestName='Request one signature in Chia';
+      if (choice==='6') {
+        await click(requestName);
+        await page.getByRole('heading',{name:'Review the message in Chia'}).waitFor();
+        await page.reload();
+        assert.equal(await page.getByRole('textbox',{name:'One-time message'}).inputValue(),text);
+        assert(await page.evaluate(()=> document.documentElement.scrollWidth <= innerWidth));
+      }
+      assert.equal(await page.getByRole('button',{name:requestName}).count(),0);
       await click('Check signature');
       await page.getByRole('heading',{name:'Vault control verified'}).waitFor();
       await page.getByText('Temporary access ended.',{exact:true}).waitFor();
       await page.reload();
       assert.equal(await page.getByRole('textbox').count(),0);
       await page.getByRole('heading',{name:'Vault control verified'}).waitFor();
+      if (choice==='6') console.log('Synthetic one-session request verified');
       console.log('Synthetic owner check completed without offer or login session');
       return;
     }

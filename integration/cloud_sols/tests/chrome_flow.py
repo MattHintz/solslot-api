@@ -25,7 +25,7 @@ pytest_plugins = ["test_flow"]
 
 @pytest.mark.parametrize(
     "asset, login_case",
-    [(5, ""), (4, ""), (0, ""), (1, ""), (2, ""), (3, ""), (3, "unindexed")],
+    [(6, ""), (5, ""), (4, ""), (0, ""), (1, ""), (2, ""), (3, ""), (3, "unindexed")],
 )
 async def test_browser(h, asset, login_case, tmp_path, monkeypatch):
     if {n for _, n in socket.if_nameindex()} != {"lo"}:
@@ -43,6 +43,10 @@ async def test_browser(h, asset, login_case, tmp_path, monkeypatch):
     receipts = 0
     rejections = 0
     h.fault = "waiting"
+    if asset == 6:
+        from test_owner import requested_simulation
+
+        requested_simulation(h, monkeypatch)
     if asset == 5:
         from test_owner import simulation
 
@@ -66,7 +70,7 @@ async def test_browser(h, asset, login_case, tmp_path, monkeypatch):
             assert method == "GET"
             h.q = parse_qs(scope["query_string"].decode("ascii"))
             assert h.q["scope"] == [
-                " ".join(oauth.SCOPES["login" if asset in (3, 5) else "sols"])
+                " ".join(oauth.SCOPES["login" if asset in (3, 5, 6) else "sols"])
             ]
             assert h.q["redirect_uri"] == [oauth.CALLBACK]
             assert h.q["client_id"] == [oauth.CLIENT]
@@ -180,7 +184,13 @@ async def test_browser(h, asset, login_case, tmp_path, monkeypatch):
             assert await proc.wait() == 0
         if asset == 5:
             assert ("POST", "select") in seen and h.messages == 1
-        if asset in (4, 5):
+        if asset == 6:
+            assert (
+                seen.count(("POST", "select")) == 2
+                and h.requests == 1
+                and h.messages == 1
+            )
+        if asset in (4, 5, 6):
             assert ("GET", "callback") in seen
             assert h.tokens == h.revoked == 1 and h.signed == 0 and submissions == 0
             assert not h.app.state.chia_cloud.sessions and not h.book.waiting()
