@@ -113,8 +113,24 @@ class Host:
             }
         elif q == login.PRIMARY:
             assert d == {}
-            rows = [{"index": 0, "address": encode_puzzle_hash(v.primary, "xch")}]
-            if self.fault in ("standard", "empty"):
+            rows = [
+                {
+                    "index": 0,
+                    "address": encode_puzzle_hash(v.primary, "xch"),
+                    "puzzleHash": v.primary.hex(),
+                }
+            ]
+            if self.fault in (
+                "standard",
+                "empty",
+                "unindexed",
+                "wrong-kind",
+                "wrong-hash",
+                "wrong-wallet",
+                "no-receiver",
+                "conflict",
+                "no-proof",
+            ):
                 rows = []
             if self.fault == "network":
                 rows[0]["address"] = encode_puzzle_hash(v.primary, "txch")
@@ -133,20 +149,31 @@ class Host:
                     for k in self.names
                 ]
             }
-        elif q == login.STANDARD:
+        elif q == login.UNINDEXED:
             assert d["id"] == v.wallet
+            base = self.fault == "standard"
+            extra = {
+                "address": encode_puzzle_hash(v.primary, "xch"),
+                "type": "P2_DELEGATED_OR_HIDDEN"
+                if base or self.fault == "wrong-kind"
+                else "P2_SINGLETON",
+                "puzzleHash": "0x"
+                + ("ba" * 32 if self.fault == "wrong-hash" else v.primary.hex()),
+            }
+            if self.fault == "no-proof":
+                del extra["puzzleHash"]
             r = {
                 "wallet": {
-                    "id": v.wallet,
+                    "id": "Wallet_wrong" if self.fault == "wrong-wallet" else v.wallet,
                     "state": "READY",
-                    "hasReceiveAddress": True,
+                    "hasReceiveAddress": self.fault != "no-receiver",
                     "custodyConfig": {
-                        "standardCustodyConfig": {"id": "standard"},
-                        "vaultCustodyConfig": None
-                        if self.fault == "standard"
-                        else {"id": "vault"},
+                        "standardCustodyConfig": {"id": "standard"}
+                        if base or self.fault == "conflict"
+                        else None,
+                        "vaultCustodyConfig": None if base else {"id": "vault"},
                     },
-                    "address": {"address": encode_puzzle_hash(v.primary, "xch")},
+                    "address": None if self.fault == "empty" else extra,
                 }
             }
         elif q == vault_api.SELECT:
@@ -627,7 +654,22 @@ async def test_login_scope_and_origin(h, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "fault", ["offset", "standard", "network", "empty", "duplicate", "grant-change"]
+    "fault",
+    [
+        "offset",
+        "standard",
+        "unindexed",
+        "network",
+        "empty",
+        "duplicate",
+        "grant-change",
+        "wrong-kind",
+        "wrong-hash",
+        "wrong-wallet",
+        "no-receiver",
+        "conflict",
+        "no-proof",
+    ],
 )
 async def test_login_real_address_variants(h, monkeypatch, fault):
     monkeypatch.setenv("SOLSLOT_CNI_LOGIN_GENERATION", oauth.GENERATION)
@@ -642,13 +684,15 @@ async def test_login_real_address_variants(h, monkeypatch, fault):
         if fault == "grant-change":
             h.names.append("Wallet_other")
         result = await b.get(P + "/session")
-        if fault in ("offset", "standard"):
+        if fault in ("offset", "standard", "unindexed"):
             assert result.status_code == 200
             assert result.json()["account"] == {
                 "address": encode_puzzle_hash(h.v.primary, "xch")
             }
         else:
-            assert result.status_code == (401 if fault == "grant-change" else 503)
+            assert result.status_code == (
+                401 if fault in ("grant-change", "wrong-wallet") else 503
+            )
             assert result.json() == {"connected": False}
             assert h.revoked == 1
             assert (await b.post(P + "/start?intent=login", json={})).status_code == 200

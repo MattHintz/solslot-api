@@ -23,8 +23,11 @@ from solslot_api.mainnet_sols_browser import SolsBrowser
 pytest_plugins = ["test_flow"]
 
 
-@pytest.mark.parametrize("asset", range(4))
-async def test_browser(h, asset, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "asset, login_case",
+    [(0, ""), (1, ""), (2, ""), (3, ""), (3, "unindexed")],
+)
+async def test_browser(h, asset, login_case, tmp_path, monkeypatch):
     if {n for _, n in socket.if_nameindex()} != {"lo"}:
         pytest.fail(
             "Chrome fixture requires a network namespace containing only loopback"
@@ -43,7 +46,7 @@ async def test_browser(h, asset, tmp_path, monkeypatch):
     if asset == 3:
         monkeypatch.setenv("SOLSLOT_CNI_LOGIN_GENERATION", oauth.GENERATION)
         h.app = login.application()
-        h.fault = ""
+        h.fault = login_case
 
     async def local(scope, receive, send):
         nonlocal submissions, receipts, rejections, orders

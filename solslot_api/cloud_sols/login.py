@@ -8,18 +8,20 @@ from enum import Enum
 from time import monotonic
 
 import httpx
+from chia.util.bech32m import encode_puzzle_hash
+from chia_rs.sized_bytes import bytes32
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from . import oauth
 
 PRIMARY = """query SolslotLoginAddress {
-  oAuthConsentedWallets { id name state vaultAddresses { index address } }
+  oAuthConsentedWallets { id name state vaultAddresses { index address puzzleHash } }
 }"""
 
-STANDARD = """query SolslotStandardAddress($id:ID!) {
+UNINDEXED = """query SolslotUnindexedAddress($id:ID!) {
   wallet(id:$id) {
-    id state hasReceiveAddress address { address }
+    id state hasReceiveAddress address { address type puzzleHash }
     custodyConfig { standardCustodyConfig { id } vaultCustodyConfig { id } }
   }
 }"""
@@ -30,7 +32,9 @@ class ReadStage(Enum):
     EMPTY = "missing_derivations"
     CUSTODY = "wallet_shape"
     NO_RECEIVE = "receive_not_ready"
-    STANDARD = "standard_address"
+    UNINDEXED = "unindexed_address"
+    RECEIVER = "receive_type"
+    BINDING = "address_binding"
     VAULT = "derived_address"
     MAINNET = "address_format"
 
@@ -71,7 +75,56 @@ def receiving_address(rows):
         if type(index) is not int or index < 0 or index in indexes:
             raise oauth.Unavailable
         indexes.add(index)
-    return min(rows, key=lambda r: r["index"])["address"]
+    return min(rows, key=lambda r: r["index"])
+
+
+def verified_mainnet(row):
+    # Bind the displayed address to the provider's exact puzzle hash. This
+    # display is never a destination commitment or authorization to spend.
+    with checking(ReadStage.MAINNET):
+        address = row["address"]
+        value = row["puzzleHash"]
+        if not re.fullmatch(r"xch1[023456789acdefghjklmnpqrstuvwxyz]{58}", address):
+            raise oauth.Unavailable
+        if not re.fullmatch(r"(?:0x)?[a-fA-F0-9]{64}", value):
+            raise oauth.Unavailable
+    with checking(ReadStage.BINDING):
+        puzzle = bytes32.fromhex(value.removeprefix("0x"))
+        if puzzle == bytes32.zeros or encode_puzzle_hash(puzzle, "xch") != address:
+            raise oauth.Unavailable
+    return {"address": address}
+
+
+async def unindexed_receiver(token, wallet):
+    # Some ready Chia wallets have one receiving puzzle but no entries in
+    # vaultAddresses. Only a compatible, provider-assigned receiver for this
+    # same consented wallet can be shown in the read-only session.
+    with checking(ReadStage.EMPTY):
+        detail = (await oauth.graphql(token, UNINDEXED, {"id": wallet}))["wallet"]
+    if not detail or detail["id"] != wallet or detail["state"] != "READY":
+        raise oauth.GrantLost
+    with checking(ReadStage.NO_RECEIVE):
+        if detail["hasReceiveAddress"] is not True:
+            raise oauth.Unavailable
+    with checking(ReadStage.CUSTODY):
+        custody = detail["custodyConfig"]
+        vault = bool(custody["vaultCustodyConfig"])
+        standard = bool(custody["standardCustodyConfig"])
+        if vault == standard:
+            raise oauth.Unavailable
+    with checking(ReadStage.UNINDEXED):
+        row = detail["address"]
+        if not isinstance(row, dict):
+            raise oauth.Unavailable
+    with checking(ReadStage.RECEIVER):
+        permitted = (
+            {"P2_SINGLETON", "P2_CONDITIONS_OR_SINGLETON"}
+            if vault
+            else {"P2_DELEGATED", "P2_DELEGATED_OR_HIDDEN"}
+        )
+        if row["type"] not in permitted:
+            raise oauth.Unavailable
+    return row
 
 
 class Login:
@@ -103,33 +156,11 @@ class Login:
         if item["id"] != wallet or item["state"] != "READY":
             raise oauth.GrantLost
         if item["vaultAddresses"] == []:
-            # A standard wallet has no vault derivations. A generic puzzle
-            # hash must never be presented as a vault's receive address.
-            with checking(ReadStage.EMPTY):
-                standard = (
-                    await oauth.graphql(session.token, STANDARD, {"id": wallet})
-                )["wallet"]
-            if not standard or standard["id"] != wallet or standard["state"] != "READY":
-                raise oauth.GrantLost
-            with checking(ReadStage.NO_RECEIVE):
-                if standard["hasReceiveAddress"] is not True:
-                    raise oauth.Unavailable
-            with checking(ReadStage.CUSTODY):
-                custody = standard["custodyConfig"]
-                if (
-                    custody["vaultCustodyConfig"] is not None
-                    or not custody["standardCustodyConfig"]
-                ):
-                    raise oauth.Unavailable
-            with checking(ReadStage.STANDARD):
-                address = standard["address"]["address"]
+            receiver = await unindexed_receiver(session.token, wallet)
         else:
             with checking(ReadStage.VAULT):
-                address = receiving_address(item["vaultAddresses"])
-        with checking(ReadStage.MAINNET):
-            if not re.fullmatch(r"xch1[023456789acdefghjklmnpqrstuvwxyz]{58}", address):
-                raise oauth.Unavailable
-        return {"address": address}
+                receiver = receiving_address(item["vaultAddresses"])
+        return verified_mainnet(receiver)
 
 
 def application():

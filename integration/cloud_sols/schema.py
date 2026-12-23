@@ -18,7 +18,7 @@ checks = {}
 for op in (
     oauth.LIST,
     login.PRIMARY,
-    login.STANDARD,
+    login.UNINDEXED,
     vault.SELECT,
     market.BALANCE,
     market.MAKE,
