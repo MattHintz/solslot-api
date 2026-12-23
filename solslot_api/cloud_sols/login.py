@@ -10,33 +10,80 @@ from fastapi.responses import JSONResponse
 
 from . import oauth
 
-PRIMARY = """query SolslotLoginAddress($id:ID!) {
-  wallet(id:$id){ id state vaultAddresses{index address} }
+PRIMARY = """query SolslotLoginAddress {
+  oAuthConsentedWallets { id name state vaultAddresses { index address } }
 }"""
+
+STANDARD = """query SolslotStandardAddress($id:ID!) {
+  wallet(id:$id) {
+    id state hasReceiveAddress address { address }
+    custodyConfig { standardCustodyConfig { id } vaultCustodyConfig { id } }
+  }
+}"""
+
+
+def receiving_address(rows):
+    # A read-only display can use the first address actually derived by the
+    # vault. Never infer an address or use this choice to authorize a purchase.
+    if not isinstance(rows, list) or not rows:
+        raise oauth.Unavailable
+    indexes = set()
+    for row in rows:
+        index = row["index"]
+        if type(index) is not int or index < 0 or index in indexes:
+            raise oauth.Unavailable
+        indexes.add(index)
+    return min(rows, key=lambda r: r["index"])["address"]
 
 
 class Login:
     async def ready(self, intent):
         return intent == "login"
 
-    async def account(self, session, wallet):
-        # Only display an address reported by the selected consented wallet.
-        # Never use this session as proof of ownership for a payment or native vault.
-        if session.scopes != oauth.SCOPES["login"] or wallet not in session.granted:
+    async def read_grants(self, session):
+        if session.scopes != oauth.SCOPES["login"]:
             raise oauth.GrantLost
-        item = (await oauth.graphql(session.token, PRIMARY, {"id": wallet}))["wallet"]
+        # Fetch consent and address rows together. Do not enumerate viewer.wallets
+        # or depend on account-wide access to the wallet(id:) resolver.
+        data = await oauth.graphql(session.token, PRIMARY, {})
+        wallets = oauth.ready_wallets(data)
+        return wallets, {
+            row["id"]: row
+            for row in data["oAuthConsentedWallets"]
+            if row["id"] in wallets
+        }
+
+    async def account(self, session, wallet, rows):
+        if (
+            session.scopes != oauth.SCOPES["login"]
+            or wallet not in session.granted
+            or session.granted != rows.keys()
+        ):
+            raise oauth.GrantLost
+        item = rows[wallet]
         if item["id"] != wallet or item["state"] != "READY":
             raise oauth.GrantLost
-        (primary,) = [
-            x
-            for x in item["vaultAddresses"]
-            if type(x["index"]) is int and x["index"] == 0
-        ]
-        if not re.fullmatch(
-            r"xch1[023456789acdefghjklmnpqrstuvwxyz]{58}", primary["address"]
-        ):
+        if item["vaultAddresses"] == []:
+            # A standard wallet has no vault derivations. A generic puzzle
+            # hash must never be presented as a vault's receive address.
+            standard = (await oauth.graphql(session.token, STANDARD, {"id": wallet}))[
+                "wallet"
+            ]
+            if not standard or standard["id"] != wallet or standard["state"] != "READY":
+                raise oauth.GrantLost
+            custody = standard["custodyConfig"]
+            if (
+                standard["hasReceiveAddress"] is not True
+                or custody["vaultCustodyConfig"] is not None
+                or not custody["standardCustodyConfig"]
+            ):
+                raise oauth.Unavailable
+            address = standard["address"]["address"]
+        else:
+            address = receiving_address(item["vaultAddresses"])
+        if not re.fullmatch(r"xch1[023456789acdefghjklmnpqrstuvwxyz]{58}", address):
             raise oauth.Unavailable
-        return {"address": primary["address"]}
+        return {"address": address}
 
 
 def application():

@@ -18,6 +18,7 @@ checks = {}
 for op in (
     oauth.LIST,
     login.PRIMARY,
+    login.STANDARD,
     vault.SELECT,
     market.BALANCE,
     market.MAKE,

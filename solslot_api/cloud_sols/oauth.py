@@ -216,7 +216,10 @@ async def graphql(token, query, variables):
 
 async def grants(token):
     # OAuth grants can cover a subset of vaults. viewer.wallets is account-wide.
-    data = await graphql(token, LIST, {})
+    return ready_wallets(await graphql(token, LIST, {}))
+
+
+def ready_wallets(data):
     nodes = data["oAuthConsentedWallets"]
     if not isinstance(nodes, list) or len(nodes) > 500:
         raise Unavailable
@@ -461,7 +464,12 @@ async def read_session(request, client_id, chosen):
                 or session.expires <= time.monotonic()
             ):
                 raise GrantLost
-            wallets = await grants(session.token)
+            runtime = request.app.state.runtime
+            login = session.scopes == SCOPES["login"]
+            if login:
+                wallets, rows = await runtime.read_grants(session)
+            else:
+                wallets = await grants(session.token)
             # Bind this non-refreshable token to exactly the initially consented ready wallets.
             if session.granted != wallets.keys():
                 raise GrantLost
@@ -478,11 +486,12 @@ async def read_session(request, client_id, chosen):
                 and session.participation is not None
             ):
                 raise HTTPException(409, headers=HEADERS)
-            account = (
-                await request.app.state.runtime.account(session, selected)
-                if selected
-                else None
-            )
+            account = None
+            if selected:
+                if login:
+                    account = await runtime.account(session, selected, rows)
+                else:
+                    account = await runtime.account(session, selected)
             if (
                 db.sessions.get(key) is not session
                 or session.expires <= time.monotonic() + 1
@@ -513,6 +522,16 @@ async def read_session(request, client_id, chosen):
         clear(response, SESSION)
         return response
     except RESPONSE_FAILURES:
+        if session.scopes == SCOPES["login"] and chosen is None:
+            # A failed initial read leaves the user at Sign in. Do not leave
+            # a hidden live session blocking that button with HTTP 409.
+            if db.sessions.pop(key, None):
+                await revoke(session.client, session.token)
+            response = JSONResponse(
+                {"connected": False}, status_code=503, headers=HEADERS
+            )
+            clear(response, SESSION)
+            return response
         raise HTTPException(503, headers=HEADERS) from None
 
 

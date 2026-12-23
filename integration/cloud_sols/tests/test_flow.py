@@ -111,7 +111,45 @@ class Host:
                     {"id": k, "state": "READY", "name": "Fixture"} for k in self.names
                 ]
             }
-        elif q in (vault_api.SELECT, login.PRIMARY):
+        elif q == login.PRIMARY:
+            assert d == {}
+            rows = [{"index": 0, "address": encode_puzzle_hash(v.primary, "xch")}]
+            if self.fault in ("standard", "empty"):
+                rows = []
+            if self.fault == "network":
+                rows[0]["address"] = encode_puzzle_hash(v.primary, "txch")
+            if self.fault == "offset":
+                rows[0]["index"] = 1
+            if self.fault == "duplicate":
+                rows.append(rows[0])
+            r = {
+                "oAuthConsentedWallets": [
+                    {
+                        "id": k,
+                        "name": "Fixture",
+                        "state": "READY",
+                        "vaultAddresses": rows,
+                    }
+                    for k in self.names
+                ]
+            }
+        elif q == login.STANDARD:
+            assert d["id"] == v.wallet
+            r = {
+                "wallet": {
+                    "id": v.wallet,
+                    "state": "READY",
+                    "hasReceiveAddress": True,
+                    "custodyConfig": {
+                        "standardCustodyConfig": {"id": "standard"},
+                        "vaultCustodyConfig": None
+                        if self.fault == "standard"
+                        else {"id": "vault"},
+                    },
+                    "address": {"address": encode_puzzle_hash(v.primary, "xch")},
+                }
+            }
+        elif q == vault_api.SELECT:
             prefix = "txch" if self.fault == "network" else "xch"
             r = {
                 "wallet": {
@@ -586,3 +624,55 @@ async def test_login_scope_and_origin(h, monkeypatch):
         assert await h.login("login") != "chia-connected"
         assert not (await b.get(P + "/session")).json()["connected"]
         assert h.revoked == 1 and not h.signed
+
+
+@pytest.mark.parametrize(
+    "fault", ["offset", "standard", "network", "empty", "duplicate", "grant-change"]
+)
+async def test_login_real_address_variants(h, monkeypatch, fault):
+    monkeypatch.setenv("SOLSLOT_CNI_LOGIN_GENERATION", oauth.GENERATION)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=login.application()),
+        headers={"origin": oauth.ORIGIN},
+        base_url=oauth.ORIGIN,
+    ) as b:
+        h.browser = b
+        assert await h.login("login") == "chia-connected"
+        h.fault = fault
+        if fault == "grant-change":
+            h.names.append("Wallet_other")
+        result = await b.get(P + "/session")
+        if fault in ("offset", "standard"):
+            assert result.status_code == 200
+            assert result.json()["account"] == {
+                "address": encode_puzzle_hash(h.v.primary, "xch")
+            }
+        else:
+            assert result.status_code == (401 if fault == "grant-change" else 503)
+            assert result.json() == {"connected": False}
+            assert h.revoked == 1
+            assert (await b.post(P + "/start?intent=login", json={})).status_code == 200
+        assert not h.signed and not h.book.waiting()
+
+
+async def test_readonly_fresh_selection(h, monkeypatch):
+    monkeypatch.setenv("SOLSLOT_CNI_LOGIN_GENERATION", oauth.GENERATION)
+    h.names.append("Wallet_other")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=login.application()),
+        headers={"origin": oauth.ORIGIN},
+        base_url=oauth.ORIGIN,
+    ) as b:
+        h.browser = b
+        assert await h.login("login") == "chia-connected"
+        initial = (await b.get(P + "/session")).json()
+        assert (
+            initial["connected"]
+            and not initial["selected"]
+            and initial["account"] is None
+        )
+        assert "address" not in str(initial["wallets"])
+        chosen = (await b.post(P + "/select", json={"wallet": h.v.wallet})).json()
+        assert chosen["selected"] == h.v.wallet
+        assert chosen["account"] == {"address": encode_puzzle_hash(h.v.primary, "xch")}
+        assert not h.signed and not h.book.waiting()
