@@ -40,7 +40,8 @@ PENDING = """query SolslotPlannedOffer($id:ID!){
  }
 }"""
 READ = """query SolslotApprovedOffer($id:ID!){
- signatureRequest(id:$id){id status wallet{id} transaction{id
+ signatureRequest(id:$id){id status wallet{id} messages{signed}
+ transaction{id state signatureProgress{requiredCount signedCount}
  offer{id wallet{id} state isCreator isRequestOnly bech32 expiresAt}}}
 }"""
 P = Program.to
@@ -106,6 +107,53 @@ class TestState:
     intent: Intent
     tx: str | None = None
     reviewed: Review | None = None
+    last_status: str = ""
+    last_progress: str = ""
+
+
+# Render only fixed labels after checking the request, wallet and transaction IDs.
+PENDING_LABELS = {
+    "UNSIGNED": "Chia last reported this request as unsigned.",
+    "AWAITING_REVIEW": "Chia last reported that this request was awaiting review.",
+    "PROCESSING": "Chia last reported that this request was processing.",
+}
+
+
+def signature_progress(row):
+    """Display only. Counts and flags never authorize an offer, session or credential."""
+    messages = row.get("messages")
+    if (
+        type(messages) is not list
+        or len(messages) != 1
+        or type(messages[0]) is not dict
+    ):
+        return "The single signing message could not be confirmed."
+    flag = messages[0].get("signed")
+    if type(flag) is not bool:
+        return "Signature receipt unavailable."
+    progress = row["transaction"].get("signatureProgress")
+    result = (
+        "Chia recorded the signing message as signed."
+        if flag
+        else "Chia has no signature recorded for the signing message."
+    )
+    if progress is None:
+        return result + " No custody count was supplied."
+    if type(progress) is dict:
+        count, needed = progress.get("signedCount"), progress.get("requiredCount")
+        if (
+            type(count) is int
+            and type(needed) is int
+            and 0 <= count <= needed <= 32
+            and needed
+        ):
+            if needed == 1 and count != int(flag):
+                return "Chia’s message and custody counts disagree. Do not sign again."
+            return (
+                result
+                + f" Chia recorded {count} of {needed} required custody signatures."
+            )
+    return "Custody count unavailable."
 
 
 @dataclass(frozen=True, repr=False)
@@ -778,6 +826,8 @@ async def action(request, db, key, item, body):
                     )
                     outcome = "offer_mismatch"
                     offer = row["transaction"]["offer"]
+                    if offer is None:
+                        item.diagnostic = "Chia reported signing but supplied no completed offer. Do not sign again."
                     require(offer is not None)
                     item.diagnostic = "Signed offer did not match the approved plan"
                     await confirm_request(item, row)
@@ -789,6 +839,9 @@ async def action(request, db, key, item, body):
                 if item.pending and outcome == "offer_review":
                     check()
                     item.diagnostic = ""
+                    if q == READ and row["status"] in PENDING_LABELS:
+                        item.offer.last_status = row["status"]
+                        item.offer.last_progress = signature_progress(row)
                     item.retry = time.monotonic() + 2
                     item.checking = False
                     return owner.redirect()
@@ -809,6 +862,17 @@ async def action(request, db, key, item, body):
         item.checking = False
     if db.owner_checks.pop(key, None) is not item:
         return owner.redirect()
+    if (
+        body == b"review=check-offer"
+        and outcome in ("offer_review", "offer_changed")
+        and time.time() >= item.offer.intent.expires
+    ):
+        # Add timing context without changing verification, outcome or revocation.
+        note = "The verification deadline passed. Do not sign again."
+        prior = PENDING_LABELS.get(item.offer.last_status, "")
+        item.diagnostic = " ".join(
+            filter(None, (note, prior, item.offer.last_progress, item.diagnostic))
+        )
     return owner.finish(
         db,
         outcome,
@@ -862,6 +926,18 @@ def page(item):
         if item.offer.reviewed.binding:
             body += " The funding coin requires a separate BLS signature. Solslot checks it independently. Your vault approval is still required. Stop if you see a second signing prompt or different terms."
         action = '<a href="https://vault.chia.net/" target="_blank" rel="noopener noreferrer">Open Chia Cloud Wallet ↗</a><button name="review" value="check-offer">Verify approved offer</button>'
+    if item.offer.reviewed and item.offer.last_status in PENDING_LABELS:
+        heading = "Waiting for a signed offer"
+        body = (
+            PENDING_LABELS[item.offer.last_status]
+            + " "
+            + item.offer.last_progress
+            + " If you already approved it, do not sign again. "
+            "Checking the status reads the same request. It does not create another offer."
+        )
+        action = (
+            '<button name="review" value="check-offer">Check signature status</button>'
+        )
     if not active(item):
         heading = "Offer check expired"
         body = "Do not sign or retry. Check your connected permissions in Chia."

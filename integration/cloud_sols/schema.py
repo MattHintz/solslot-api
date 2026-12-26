@@ -37,6 +37,7 @@ for op in (
     owner_check.REVIEW,
     offer_inspection.FIND,
     offer_inspection.DETAIL,
+    offer_inspection.RECEIPT,
     signature_profile.MESSAGES,
     signature_profile.CUSTODY,
     offer_denial.ADDRESS,

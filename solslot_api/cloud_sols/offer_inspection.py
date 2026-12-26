@@ -29,6 +29,12 @@ DETAIL = """query SolslotReadExistingDraft($id:ID!){
  coinSpends{coin{parentCoinInfo puzzleHash amount} puzzleReveal solution}
  }
 }"""
+RECEIPT = """query SolslotOfferReceipt($id:ID!){
+ signatureRequest(id:$id){id status wallet{id} messages{signed}
+ transaction{id state initiatingApplicationName type signatureProgress{requiredCount signedCount}}
+ autoSubmit splitDetails{__typename}
+ offerDetails{fee expiresAt nfts{__typename} assets{type amount royalty asset{assetHash}}}}
+}"""
 P = control.P
 FAULTS = (
     ValueError,
@@ -59,7 +65,7 @@ def selected(ok, label):
         raise SelectionMismatch(label)
 
 
-def locate(data, v, start, end):
+def locate(data, v, start, end, *, receipt=False):
     wallet = data["wallet"]
     selected(
         wallet["id"] == v.wallet and wallet["state"] == "READY",
@@ -78,7 +84,7 @@ def locate(data, v, start, end):
         "creation time outside the selected interval",
     )
     selected(
-        tx["type"] == "CREATE_OFFER" and tx["state"] == "UNSIGNED",
+        tx["type"] == "CREATE_OFFER" and (receipt or tx["state"] == "UNSIGNED"),
         "no longer an unsigned offer",
     )
     selected(
@@ -90,6 +96,77 @@ def locate(data, v, start, end):
     require(re.fullmatch(r"SignatureRequest_[A-Za-z0-9_-]{1,128}", rid))
     require(re.fullmatch(r"WalletTransaction_[A-Za-z0-9_-]{1,128}", tx["id"]))
     return rid, tx["id"]
+
+
+async def receipt(token, v, spec):
+    """Read one expired transaction. No keys, signed payload, spend or proof requested."""
+    from .owner_check import utc
+
+    stage = "transaction list"
+    try:
+        require(
+            spec.receipt
+            and spec.scopes == READ
+            and spec.expiry <= time.time() < spec.until
+        )
+        data = await oauth.graphql(
+            token, FIND, {"id": v.wallet, "after": utc(spec.after)}
+        )
+        rid, tid = locate(data, v, spec.after, spec.before, receipt=True)
+        stage = "signature progress"
+        row = (await oauth.graphql(token, RECEIPT, {"id": rid}))["signatureRequest"]
+        tx = row["transaction"]
+        require(
+            row["wallet"] == {"id": v.wallet}
+            and row["id"] == rid
+            and tx["id"] == tid
+            and tx["initiatingApplicationName"] == "Solslot"
+            and tx["type"] == "CREATE_OFFER"
+        )
+        require(
+            tx["state"] == data["wallet"]["transactions"]["edges"][0]["node"]["state"]
+        )
+        stage = "expired proposal"
+        details = row["offerDetails"]
+        require(
+            row["autoSubmit"] is False
+            and row["splitDetails"] is None
+            and epoch(details["expiresAt"]) == spec.expiry
+            and str(details["fee"]) == "0"
+            and details["nfts"] == []
+        )
+        (asset,) = details["assets"]
+        require(
+            asset["type"].upper() == "OFFERED"
+            and asset["asset"]["assetHash"] is None
+            and str(asset["amount"]) == "1"
+            and str(asset["royalty"]) == "0"
+        )
+        require(
+            row["status"]
+            in (*control.WAITING, "PROCESSING", "SIGNED", "SUBMITTED", "CANCELLED")
+            and tx["state"]
+            in (
+                "UNSIGNED",
+                "SIGNED",
+                "PENDING",
+                "INVALID",
+                "SETTLED",
+                "MEMPOOL",
+                "FINALIZED",
+                "RE_ORG",
+            )
+        )
+        return (
+            f"Expired request {row['status']}. Transaction {tx['state']}. "
+            + control.signature_progress(row)
+        )
+    except SelectionMismatch as exc:
+        return str(exc)
+    except oauth.GrantLost:
+        return stage + " access refused"
+    except (*FAULTS, *oauth.RESPONSE_FAILURES):
+        return stage + " unavailable or selection mismatch"
 
 
 async def inspect(token, v, after, before, expires):
@@ -341,6 +418,7 @@ class Window:
     expiry: int
     until: int
     scopes: tuple[str, ...]
+    receipt: bool = False
 
 
 def window(reference):
@@ -359,16 +437,26 @@ def window(reference):
             encoding="ascii"
         ).split()
         require(secrets.compare_digest(digest, oauth.digest(reference).hex()))
-        require(mode in ("wallet", "offers"))
+        require(mode in ("wallet", "offers", "receipt"))
         a, b, x, t = map(int, (begin, end, deadline, until))
         now = time.time()
         require(0 < a < b <= now < t <= now + 600 and b - a <= 30 and b < x <= a + 540)
+        if mode == "receipt":
+            require(x <= now)
+            return Window(a, b, x, t, READ, True)
         return Window(a, b, x, t, READ if mode == "wallet" else READ_OFFERS)
     except (OSError, ValueError, TypeError, OverflowError):
         return None
 
 
 def invitation(spec):
+    if spec.receipt:
+        return (
+            "Check the expired offer",
+            "Select only Original Vault. Wallet Read checks Chia’s record for the expired one-mojo offer. Do not sign again.",
+            '<form method="post" action="' + oauth.PREFIX + '/start?intent=owner">'
+            '<button name="review" value="inspection">Check signature receipt in Chia</button></form>',
+        )
     scope = " and Offer Read" if spec.scopes == READ_OFFERS else ""
     return (
         "Inspect one unsigned request",

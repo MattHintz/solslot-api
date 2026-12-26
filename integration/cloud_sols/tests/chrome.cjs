@@ -31,13 +31,13 @@ async function test() {
     if (choice === '10' || choice === '11') {
       await page.goto(host+'/protocol-api/mainnet/customer/chia-cloud/session?view=owner');
       await page.setViewportSize({width:340,height:780});
-      await page.getByRole('heading',{name:'Inspect one unsigned request'}).waitFor();
+      await page.getByRole('heading',{name:choice === '10' ? 'Check the expired offer' : 'Inspect one unsigned request'}).waitFor();
       assert.equal(await page.getByText(/Wallet Read and Offer Read/).count(),choice === '11' ? 1 : 0);
-      await click('Inspect existing request in Chia');
+      await click(choice === '10' ? 'Check signature receipt in Chia' : 'Inspect existing request in Chia');
       await page.getByRole('link',{name:'Allow fixture wallet'}).click();
       await page.getByRole('heading',{name:'Read-only inspection'}).waitFor();
       await page.getByText(/Chia accepted the token revocation/).waitFor();
-      await page.getByText(/return assertion missing/).waitFor();
+      await page.getByText(choice === '10' ? /0 of 1 required custody signatures/ : /return assertion missing/).waitFor();
       await page.reload();
       assert.equal(await page.getByRole('button').count(),0);
       assert(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth));
@@ -97,6 +97,15 @@ async function test() {
       // Let the server's two-second polling limit elapse before simulating approval.
       await page.waitForTimeout(2100);
       await click('Verify approved offer');
+      if (process.argv[4] === 'funding') {
+        await page.getByText(/0 of 1 required custody signatures/).waitFor();
+        assert.equal(await page.getByRole('button',{name:'Request one offer for review'}).count(),0);
+        await page.reload();
+        await page.getByText(/do not sign again/).waitFor();
+        await page.waitForTimeout(2100);
+        await click('Check signature status');
+        console.log('Pending receipt verified without another draft');
+      }
       await page.getByRole('heading',{name:'Vault control verified by offer'}).waitFor();
       assert.equal(await page.getByText(/offer1/).count(),0);
       console.log(process.argv[4] === 'funding' ? 'Synthetic funding and vault signatures verified' : 'Synthetic control offer verified');

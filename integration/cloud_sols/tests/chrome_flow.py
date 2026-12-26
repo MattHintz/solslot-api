@@ -82,6 +82,27 @@ async def test_browser(h, asset, login_case, tmp_path, monkeypatch):
             from test_offer_control import simulate
 
         simulate(h, monkeypatch)
+        if login_case == "funding":
+            from solslot_api.cloud_sols import offer_control as control
+
+            previous = oauth.graphql
+            pending_once = True
+
+            async def pending(token, doc, variables):
+                nonlocal pending_once
+                result = await previous(token, doc, variables)
+                if doc == control.READ and pending_once:
+                    pending_once = False
+                    row = result["signatureRequest"]
+                    row.update(status="UNSIGNED", messages=[{"signed": False}])
+                    row["transaction"].update(
+                        offer=None,
+                        state="UNSIGNED",
+                        signatureProgress={"signedCount": 0, "requiredCount": 1},
+                    )
+                return result
+
+            monkeypatch.setattr(oauth, "graphql", pending)
     if asset == 6:
         from test_owner import requested_simulation
 
@@ -245,7 +266,8 @@ async def test_browser(h, asset, login_case, tmp_path, monkeypatch):
             assert (
                 h.requests == 1
                 and not h.messages
-                and seen.count(("POST", "select")) == 2
+                and seen.count(("POST", "select"))
+                == (3 if login_case == "funding" else 2)
             )
         if asset == 8:
             assert (

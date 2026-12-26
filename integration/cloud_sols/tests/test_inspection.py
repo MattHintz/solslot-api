@@ -31,6 +31,7 @@ def test_schema():
     for doc in (
         inspect.FIND,
         inspect.DETAIL,
+        inspect.RECEIPT,
         inspect.signature_profile.MESSAGES,
         inspect.signature_profile.CUSTODY,
     ):
@@ -400,6 +401,7 @@ def simulate_inspection(host, monkeypatch, offers):
         stamp - 80,
         stamp + 420,
         inspect.READ_OFFERS if offers else inspect.READ,
+        receipt=not offers,
     )
     monkeypatch.setattr(inspect, "window", lambda ref: spec if ref else None)
     tx = {
@@ -441,6 +443,11 @@ def simulate_inspection(host, monkeypatch, offers):
                     },
                 }
             }
+        if doc == inspect.RECEIPT:
+            assert not offers and variables == {"id": rid}
+            reads.append("detail")
+            tx["signatureProgress"] = {"signedCount": 0, "requiredCount": 1}
+            return {"signatureRequest": row | {"messages": [{"signed": False}]}}
         if doc == inspect.DETAIL:
             assert variables == {"id": rid}
             reads.append("detail")

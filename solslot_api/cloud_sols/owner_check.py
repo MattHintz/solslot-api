@@ -604,8 +604,12 @@ async def complete(db, key, flow, code):
             require(len(db.owner_checks) < 240)
             if spec is not None:
                 outcome = "inspect_failed"
-                label = await inspection.inspect(
-                    token, vault, spec.after, spec.before, spec.expiry
+                label = (
+                    await inspection.receipt(token, vault, spec)
+                    if spec.receipt
+                    else await inspection.inspect(
+                        token, vault, spec.after, spec.before, spec.expiry
+                    )
                 )
                 require(
                     authorized(flow.owner_reference) and await selected(token) == vault
