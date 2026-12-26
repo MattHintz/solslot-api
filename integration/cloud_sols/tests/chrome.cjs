@@ -28,6 +28,20 @@ async function test() {
       }
     });
     const click = name => page.getByRole('button', {name, exact:true}).click();
+    if (choice === '9') {
+      await page.goto(host+'/protocol-api/mainnet/customer/chia-cloud/session?view=owner');
+      await page.setViewportSize({width:340,height:780});
+      await click('Review offer permissions in Chia');
+      await page.getByRole('link',{name:'Allow fixture wallet'}).click();
+      await click('Request one unsigned draft');
+      await page.getByText(/generic refusal/).waitFor();
+      await page.getByText(/Chia accepted the token revocation/).waitFor();
+      await page.reload();
+      assert.equal(await page.getByRole('button').count(),0);
+      assert(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth));
+      console.log('Synthetic primary offer diagnostic stopped');
+      return;
+    }
     if (choice === '8') {
       await page.goto(host+'/protocol-api/mainnet/customer/chia-cloud/session?view=owner');
       await page.setViewportSize({width:340,height:780});

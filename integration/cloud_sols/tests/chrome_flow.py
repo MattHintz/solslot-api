@@ -26,6 +26,7 @@ pytest_plugins = ["test_flow"]
 @pytest.mark.parametrize(
     "asset, login_case",
     [
+        (9, ""),
         (8, ""),
         (7, ""),
         (6, ""),
@@ -54,6 +55,10 @@ async def test_browser(h, asset, login_case, tmp_path, monkeypatch):
     receipts = 0
     rejections = 0
     h.fault = "waiting"
+    if asset == 9:
+        from test_offer_denial import simulate_denial
+
+        simulate_denial(h, monkeypatch)
     if asset == 8:
         from test_offer_compare import simulate_compare
 
@@ -223,7 +228,13 @@ async def test_browser(h, asset, login_case, tmp_path, monkeypatch):
                 and not h.messages
                 and seen.count(("POST", "select")) == 2
             )
-        if asset in (4, 5, 6, 7, 8):
+        if asset == 9:
+            assert (
+                len(h.calls) == 1
+                and not h.messages
+                and seen.count(("POST", "select")) == 1
+            )
+        if asset in (4, 5, 6, 7, 8, 9):
             assert ("GET", "callback") in seen
             assert h.tokens == h.revoked == 1 and h.signed == 0 and submissions == 0
             assert not h.app.state.chia_cloud.sessions and not h.book.waiting()

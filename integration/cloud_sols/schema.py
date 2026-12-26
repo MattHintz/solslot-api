@@ -12,6 +12,7 @@ from solslot_api.cloud_sols import (
     oauth,
     offer_compare,
     offer_control,
+    offer_denial,
     owner_check,
     vault,
 )
@@ -32,6 +33,8 @@ for op in (
     owner_check.READ,
     owner_check.REQUEST,
     owner_check.REVIEW,
+    offer_denial.ADDRESS,
+    offer_denial.GRANTABLE,
     offer_compare.EMPTY,
     offer_compare.DRAFT,
     offer_control.MAKE,

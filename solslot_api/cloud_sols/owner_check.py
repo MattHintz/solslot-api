@@ -19,6 +19,7 @@ from . import compatibility as compat
 from . import oauth
 from . import offer_compare as compare
 from . import offer_control as control
+from . import offer_denial as denial
 from .network import Mainnet
 from .vault import Vault, binary, require
 
@@ -97,6 +98,7 @@ class Challenge:
     diagnostic: str = ""
     offer: control.TestState | None = None
     comparison: compare.Comparison | None = None
+    denial: denial.Diagnostic | None = None
 
 
 def message_block(item, margin=30):
@@ -175,12 +177,16 @@ def armed(item):
     )
 
 
+def diagnosing(reference):
+    return marker(reference, denial.GATE)
+
+
 def comparing(reference):
     return marker(reference, compare.GATE)
 
 
 def invited_offer(reference):
-    return comparing(reference) or offer_reference(reference)
+    return diagnosing(reference) or comparing(reference) or offer_reference(reference)
 
 
 def offer_reference(reference):
@@ -598,7 +604,9 @@ async def complete(db, key, flow, code):
                 tuple(data["scope"].split()), vault, deadline, oauth.digest(token)
             )
             if for_offer:
-                if comparing(item.reference):
+                if diagnosing(item.reference):
+                    item.denial = denial.Diagnostic()
+                elif comparing(item.reference):
                     item.comparison = compare.Comparison()
                 item.offer = control.TestState(control.Intent.make(item, binding))
                 item.message = ""
@@ -771,6 +779,7 @@ async def verify(request, db):
         b"review=check-offer",
         compare.GUARDED,
         compare.STANDARD,
+        denial.REQUEST,
     ):
         raise HTTPException(400, headers=oauth.HEADERS)
     key = oauth.cookie_key(request, COOKIE)
@@ -780,6 +789,10 @@ async def verify(request, db):
         or item.checking
         or item.expires <= time.monotonic()
     ):
+        return redirect()
+    if item.denial is not None:
+        return await denial.action(request, db, key, item, body)
+    if body == denial.REQUEST:
         return redirect()
     if item.comparison is not None:
         return await compare.action(request, db, key, item, body)
@@ -938,7 +951,11 @@ def page(request, db):
         and item.expires > time.monotonic()
     ):
         heading, body, form = (
-            compare.page(item) if item.comparison is not None else control.page(item)
+            denial.page(item)
+            if item.denial is not None
+            else compare.page(item)
+            if item.comparison is not None
+            else control.page(item)
         )
     elif isinstance(item, Challenge) and item.expires > time.monotonic():
         heading = "Sign one message in Chia"
@@ -1006,7 +1023,9 @@ def page(request, db):
         if not invite and len(db.owner_invites) < 256:
             new_invite = invite = Invite()
         if invite and invite.expires > time.monotonic() + 30:
-            if comparing(invite.reference):
+            if diagnosing(invite.reference):
+                heading, body, form = denial.invitation()
+            elif comparing(invite.reference):
                 heading, body, form = compare.invitation()
             elif offer_reference(invite.reference):
                 heading = "Check control with one offer"
