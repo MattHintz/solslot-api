@@ -23,6 +23,8 @@ from .vault import Vault, binary, require
 PATH = oauth.PREFIX + "/session?view=owner"
 COOKIE = oauth.OWNER_RESULT
 PERMISSIONS = ("wallet.read",)
+HOSTED = ("wallet.read", "transfer.create")
+INVITE = "__Host-solslot-owner-invite"
 SDK = Path(__file__).resolve().parent.parent / "verify_owner"
 DOMAIN = "Solslot Mainnet | solslot.com | Check vault control only. "
 READ = """query SolslotOwnerProof($id:ID!,$after:DateTime!){
@@ -32,7 +34,7 @@ READ = """query SolslotOwnerProof($id:ID!,$after:DateTime!){
 }"""
 # Only a privileged operator can select an individual diagnostic. Nothing
 # provided in the form can set the reference, wallet, text or provider.
-GATE = Path("/run/solslot-cloud-owner-20261223")
+GATE = Path("/run/solslot-cloud-owner-20261225")
 REQUEST = """mutation SolslotRequestOwnerProof($input:SignVaultMessageInput!){
  signVaultMessage(input:$input){signatureRequest{
    id status wallet{id} autoSubmit signMessageDetails{messages} messageProof
@@ -66,6 +68,16 @@ def allow(request):
     )
 
 
+@dataclass(frozen=True, repr=False)
+class Grant:
+    # Capture only the validated token response and server selection.
+    # Registration, browser fields and offer scopes cannot fill in a missing grant.
+    scopes: tuple[str, ...]
+    vault: Vault
+    expires: float
+    binding: bytes
+
+
 @dataclass(repr=False)
 class Challenge:
     token: str
@@ -79,11 +91,88 @@ class Challenge:
     reference: str = field(default_factory=lambda: secrets.token_hex(16))
     attempted: bool = False
     request_id: str | None = None
+    grant: Grant | None = None
     diagnostic: str = ""
 
 
+def message_block(item, margin=30):
+    grant = item.grant
+    if (
+        type(grant) is not Grant
+        or type(grant.scopes) is not tuple
+        or grant.vault != item.vault
+        or grant.expires != item.expires
+        or not time.monotonic() + margin < grant.expires
+        or not secrets.compare_digest(grant.binding, oauth.digest(item.token))
+    ):
+        return "changed"
+    if "transfer.create" not in grant.scopes:
+        return "transfer_required" if "wallet.read" in grant.scopes else "changed"
+    if sorted(grant.scopes) != ["transfer.create", "wallet.read"]:
+        return "changed"
+    return None
+
+
+def explicit_transfer_error(reply):
+    # A field projection error or some text mentioning a scope is inconclusive.
+    if not isinstance(reply, dict):
+        return False
+    data = reply.get("data")
+    if data is not None and (
+        not isinstance(data, dict) or data.get("signVaultMessage") is not None
+    ):
+        return False
+    errors = reply.get("errors")
+    if type(errors) is not list or len(errors) != 1:
+        return False
+    error = errors[0]
+    if not isinstance(error, dict) or error.get("path") != ["signVaultMessage"]:
+        return False
+    details = error.get("extensions")
+    if not isinstance(details, dict) or details.get("code") not in (
+        "UNAUTHORIZED",
+        "FORBIDDEN",
+        "MISSING_SCOPE",
+        "INSUFFICIENT_SCOPE",
+        "PERMISSION_DENIED",
+    ):
+        return False
+    for key in PERMISSION_FIELDS:
+        value = details.get(key)
+        if value == "transfer.create" or value == ["transfer.create"]:
+            return True
+    return False
+
+
+@dataclass(frozen=True, repr=False)
+class Invite:
+    reference: str = field(default_factory=lambda: secrets.token_hex(16))
+    expires: float = field(default_factory=lambda: time.monotonic() + TTL)
+
+
+def claim_invite(request, db):
+    key = oauth.cookie_key(request, INVITE)
+    invite = db.owner_invites.get(key)
+    if (
+        not invite
+        or invite.expires <= time.monotonic() + 30
+        or not selected_reference(invite.reference)
+    ):
+        raise HTTPException(403, headers=oauth.HEADERS)
+    db.owner_invites.pop(key)
+    return invite.reference
+
+
 def armed(item):
-    if item.attempted or item.expires <= time.monotonic() + 30:
+    return (
+        not item.attempted
+        and item.expires > time.monotonic() + 30
+        and selected_reference(item.reference)
+    )
+
+
+def selected_reference(reference):
+    if not reference:
         return False
     try:
         meta = GATE.lstat()
@@ -93,7 +182,7 @@ def armed(item):
             and meta.st_mode & 0o022 == 0
             and meta.st_size == 64
             and secrets.compare_digest(
-                GATE.read_bytes(), oauth.digest(item.reference).hex().encode("ascii")
+                GATE.read_bytes(), oauth.digest(reference).hex().encode("ascii")
             )
         )
     except OSError:
@@ -310,7 +399,10 @@ async def complete(db, key, flow, code):
             require(
                 flow.owner
                 and not flow.compatibility
-                and flow.scopes == PERMISSIONS
+                and flow.scopes == (HOSTED if flow.owner_reference else PERMISSIONS)
+                and (
+                    not flow.owner_reference or selected_reference(flow.owner_reference)
+                )
                 and flow.client == oauth.CLIENT
             )
             async with oauth.transport() as http:
@@ -329,9 +421,12 @@ async def complete(db, key, flow, code):
             raw = data["access_token"]
             require(type(raw) is str and re.fullmatch(r"[!-~]{1,8192}", raw))
             token = raw
+            if flow.owner_reference:
+                outcome = "grant"
+                require("expires_in" in data)
             ttl = data.get("expires_in", oauth.SESSION_TTL)
             require(
-                data["scope"].split() == list(PERMISSIONS)
+                sorted(data["scope"].split()) == sorted(flow.scopes)
                 and data["token_type"].lower() == "bearer"
                 and "error" not in data
                 and not data.get("refresh_token")
@@ -340,7 +435,25 @@ async def complete(db, key, flow, code):
             )
             deadline = time.monotonic() + min(TTL, ttl - 5)
             outcome = "selection"
+            if flow.owner_reference:
+                require(selected_reference(flow.owner_reference))
+                rows = (await oauth.graphql(token, oauth.LIST, {}))[
+                    "oAuthConsentedWallets"
+                ]
+                require(
+                    type(rows) is list
+                    and len(rows) == 1
+                    and rows[0]["name"] == "Original Vault"
+                )
             vault = await selected(token)
+            if flow.owner_reference:
+                require(
+                    rows
+                    == [
+                        {"id": vault.wallet, "name": "Original Vault", "state": "READY"}
+                    ]
+                )
+                require(selected_reference(flow.owner_reference))
             require(
                 time.monotonic() < min(flow.expires, deadline - 15)
                 and key in db.exchanges
@@ -361,6 +474,11 @@ async def complete(db, key, flow, code):
                 + binding.hex()
             )
             item = Challenge(token, vault, utc(now), message, deadline)
+            if flow.owner_reference:
+                item.reference = flow.owner_reference
+            item.grant = Grant(
+                tuple(data["scope"].split()), vault, deadline, oauth.digest(token)
+            )
             response = redirect()
             handle = oauth.remember(response, COOKIE, db.owner_checks, item)
             asyncio.get_running_loop().call_at(deadline, expire, db, handle)
@@ -431,6 +549,11 @@ def match(item, sig):
 
 async def send_once(item):
     # Never retry a POST, including on timeout or an ambiguous response.
+    if item.attempted:
+        return "uncertain"
+    block = message_block(item)
+    if block:
+        return block
     require(armed(item))
     item.attempted = True
     item.diagnostic = "No HTTP response · message request"
@@ -440,12 +563,19 @@ async def send_once(item):
             "messages": [item.message.encode("ascii").hex()],
         }
     }
-    async with oauth.transport() as http:
-        result = await http.post(
-            oauth.PROVIDER + "/graphql",
-            headers={"Authorization": "Bearer " + item.token},
-            json={"query": REQUEST, "variables": variables},
-        )
+    try:
+        async with oauth.transport() as http:
+            if message_block(item, margin=0) or not selected_reference(item.reference):
+                return "changed"
+            result = await http.post(
+                oauth.PROVIDER + "/graphql",
+                headers={"Authorization": "Bearer " + item.token},
+                json={"query": REQUEST, "variables": variables},
+            )
+    except (TimeoutError, oauth.httpx.HTTPError, OSError):
+        return "uncertain"
+    if message_block(item, margin=0):
+        return "uncertain"
     # Only the operator-selected attempt can produce this diagnostic.
     challenge = result.headers.get("www-authenticate", "")
     try:
@@ -456,6 +586,8 @@ async def send_once(item):
     item.diagnostic = diagnostic(result.status_code, reply, challenge)
     if result.status_code not in (400, 401, 403):
         result.raise_for_status()
+    if explicit_transfer_error(reply):
+        return "transfer_required"
     if reply.get("errors"):
         if (reply.get("data") or {}).get("signVaultMessage") is None:
             for err in reply["errors"]:
@@ -519,6 +651,11 @@ async def verify(request, db):
     if body == b"review=request" and not armed(item):
         return redirect()
     item.checking = True
+    if body == b"review=request":
+        block = message_block(item)
+        if block:
+            db.owner_checks.pop(key, None)
+            return finish(db, block, await revoke(item.token))
     outcome = "denied"
     try:
         if body == b"review=request":
@@ -552,6 +689,10 @@ async def verify(request, db):
             async with asyncio.timeout(min(25, item.expires - time.monotonic())):
                 outcome = "access"
                 require(oauth.cookie_key(request, oauth.SESSION) not in db.sessions)
+                if item.grant and item.grant.scopes != PERMISSIONS:
+                    require(item.attempted and item.request_id)
+                if item.attempted:
+                    require(not message_block(item, margin=0) and item.request_id)
                 proof = await latest(item)
                 if proof is None:
                     item.pending = True
@@ -565,6 +706,7 @@ async def verify(request, db):
                 require(
                     item.expires > time.monotonic() and db.owner_checks.get(key) is item
                 )
+                require(not item.attempted or not message_block(item, margin=0))
                 outcome = "verified"
     except (oauth.GrantLost, *oauth.RESPONSE_FAILURES, RuntimeError, OSError):
         pass
@@ -579,6 +721,14 @@ async def verify(request, db):
 
 
 RESULTS = {
+    "grant": (
+        "Check stopped before requesting a message",
+        "Chia did not return the exact temporary permissions and lifetime required. No message was requested.",
+    ),
+    "transfer_required": (
+        "Vault control remains unverified",
+        "Chia requires transfer.create to request a message. That permission can also initiate asset transfers. Solslot stopped this check without requesting more access. You can still sign in with read access.",
+    ),
     "sign_scope": (
         "Chia reported wallet.sign",
         "The request stopped. Solslot did not ask for signing access. Do not approve any pending message.",
@@ -625,6 +775,7 @@ RESULTS = {
 
 
 def page(request, db):
+    new_invite = None
     item = db.owner_checks.get(oauth.cookie_key(request, COOKIE))
     heading = "Check vault control"
     body = "Choose one Cloud vault. Solslot will request read access to verify its address, check its public coin history with Coinset and look up one new message signature when you ask."
@@ -636,11 +787,18 @@ def page(request, db):
         heading = "Sign one message in Chia"
         body = "Copy the full message below. In Chia, open the same vault, choose Sign Message and review the exact text before approving. Return here to check the signature. If Sign Message is unavailable, cancel this check."
         action = ""
+        ready = armed(item)
+        hosted = item.grant and item.grant.scopes != PERMISSIONS
+        blocked = message_block(item) if ready else None
+        if hosted and not item.attempted and not ready:
+            blocked = "changed"
         if item.request_id:
             status = f"<p role='status'>{escape(item.diagnostic)}</p>"
             heading = "Review the message in Chia"
             body = "Chia received the request for Original Vault. Check the complete text below against the message in Chia before signing. Then return here to check the signature."
-        elif armed(item):
+        elif blocked:
+            heading, body = RESULTS[blocked]
+        elif ready:
             heading = "Request one message for Original Vault"
             body = "Review this text. Solslot can send it once to Chia for your approval. Chia may keep this request. Only you can sign it."
             action = '<button type="submit" name="review" value="request">Request one signature in Chia</button>'
@@ -658,6 +816,9 @@ def page(request, db):
         <form method="post" action="{oauth.PREFIX}/select?intent=owner">
         {action or '<button type="submit" name="review" value="verify">Check signature</button>'}
         <button type="submit" class="cancel" name="review" value="cancel">Cancel this check</button></form><p>Check reference <code>{item.reference}</code></p>"""
+        if blocked:
+            form = f"""<form method="post" action="{oauth.PREFIX}/select?intent=owner">
+            <button type="submit" name="review" value="cancel">End this check</button></form>"""
     elif oauth.cookie_key(request, oauth.SESSION) in db.sessions:
         heading, body = RESULTS["busy"]
         form = ""
@@ -675,8 +836,29 @@ def page(request, db):
             )
         if isinstance(item, CheckResult) and item.diagnostic:
             status += f"<p role='status'>{escape(item.diagnostic)}</p>"
-        if item.outcome == "verified":
+        if isinstance(item, CheckResult):
             form = ""
+    else:
+        key = oauth.cookie_key(request, INVITE)
+        invite = db.owner_invites.get(key)
+        if not invite and len(db.owner_invites) < 256:
+            new_invite = invite = Invite()
+        if invite and invite.expires > time.monotonic() + 30:
+            if selected_reference(invite.reference):
+                heading = "One off-chain message for Original Vault"
+                body = (
+                    "Chia requires wallet.read and transfer.create to request a signature. "
+                    "That access also permits initiating transfers of XCH, tokens and NFTs. "
+                    "Choose only Original Vault. This check can request one message and cannot send funds. "
+                    "Normal login stays read-only."
+                )
+                form = f"""<form method="post" action="{oauth.PREFIX}/start?intent=owner">
+                <p>Review the permissions in Chia. Solslot checks the public vault history with Coinset.
+                Chia may retain the request. Solslot requests token revocation at completion or expiry.
+                This check does not grant Private ID or authorize a purchase.</p>
+                <button type="submit" name="review" value="hosted">Review permissions in Chia</button></form>"""
+            else:
+                form += f"<p>Check reference <code>{invite.reference}</code></p>"
     html = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="referrer" content="same-origin"><meta name="viewport" content="width=device-width,initial-scale=1">
     <title>{escape(heading)} · Solslot</title><style>
     *{{box-sizing:border-box}}body{{margin:0;background:#f4f6ef;color:#103f33;font:16px/1.55 system-ui,sans-serif}}
@@ -690,7 +872,7 @@ def page(request, db):
     :focus-visible{{outline:3px solid #bb671a;outline-offset:3px}}</style></head>
     <body><main><header><strong>Solslot</strong><small>Chia Mainnet</small></header><section><h1>{escape(heading)}</h1><p>{escape(body)}</p>{status}{form}
     <a href="/beta/buy-sols#chia-login">Return to Solslot</a></section></main></body></html>"""
-    return HTMLResponse(
+    response = HTMLResponse(
         html,
         headers={
             **oauth.HEADERS,
@@ -699,3 +881,9 @@ def page(request, db):
             "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' https://api.vault.chia.net https://vault.chia.net",
         },
     )
+    if new_invite:
+        handle = oauth.remember(response, INVITE, db.owner_invites, new_invite)
+        asyncio.get_running_loop().call_at(
+            new_invite.expires, db.owner_invites.pop, handle, None
+        )
+    return response

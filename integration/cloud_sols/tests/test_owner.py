@@ -38,6 +38,12 @@ def simulation(host, mp):
             and "mutation" not in document
             and "offers(" not in document
         )
+        if document == oauth.LIST:
+            return {
+                "oAuthConsentedWallets": [
+                    {"id": host.v.wallet, "name": "Original Vault", "state": "READY"}
+                ]
+            }
         if document != owner.READ:
             return await original(token, document, variables)
         host.messages += 1
@@ -75,13 +81,15 @@ def simulation(host, mp):
     return operations
 
 
-async def start(browser, host):
+async def start(browser, host, hosted=False):
     intro = await browser.get(owner.PATH, headers=NAV)
     assert (
         "Check vault control" in intro.text
-        and "no-store" in intro.headers["cache-control"]
+        or (hosted and "Review permissions in Chia" in intro.text)
+    ) and "no-store" in intro.headers["cache-control"]
+    r = await browser.post(
+        START, headers=USER, data={"review": "hosted"} if hosted else FORM
     )
-    r = await browser.post(START, headers=USER, data=FORM)
     assert r.status_code == 303
     dest = urlsplit(r.headers["location"])
     assert (
@@ -89,9 +97,9 @@ async def start(browser, host):
         and dest.path == "/api/auth/oauth2/authorize"
     )
     host.q = parse_qs(dest.query)
-    assert host.q["scope"] == ["wallet.read"] and host.q["code_challenge_method"] == [
-        "S256"
-    ]
+    assert host.q["scope"] == [
+        "wallet.read transfer.create" if hosted else "wallet.read"
+    ] and host.q["code_challenge_method"] == ["S256"]
     params = {"state": host.q["state"][0], "iss": oauth.ISSUER, "code": "fixture"}
     callback = await browser.get(oauth.CALLBACK, params=params)
     assert callback.status_code == 303 and callback.headers["location"] == owner.PATH
@@ -275,11 +283,14 @@ async def test_request_once(h, monkeypatch, tmp_path, fault, outcome):  # noqa: 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=h.app), base_url=oauth.ORIGIN
     ) as b:
-        page = await start(b, h)
+        with monkeypatch.context() as synthetic:
+            synthetic.setattr(owner, "selected_reference", lambda ref: True)
+            synthetic.setattr(owner, "armed", lambda item: False)
+            page = await start(b, h, hosted=True)
         db = h.app.state.chia_cloud
         (item,) = db.owner_checks.values()
         ref = oauth.digest(item.reference).hex()
-        assert item.reference in page and "Request one signature" not in page
+        assert "Request one signature" not in page
         request = {"review": "request"}
 
         async def submit():
@@ -305,17 +316,22 @@ async def test_request_once(h, monkeypatch, tmp_path, fault, outcome):  # noqa: 
             "armed",
             lambda c: c is item and not c.attempted and gate.read_text() == ref,
         )
+        monkeypatch.setattr(
+            owner,
+            "selected_reference",
+            lambda r: oauth.digest(r).hex() == gate.read_text(),
+        )
         assert "Request one signature" in (await b.get(owner.PATH, headers=NAV)).text
         wid = item.vault.wallet
         text = item.message.encode("ascii").hex()
-        sig = dict(
-            id="SignatureRequest_fixture",
-            status="AWAITING_REVIEW",
-            wallet={"id": wid},
-            messageProof=None,
-            autoSubmit=False,
-            signMessageDetails={"messages": ["0x" + text]},
-        )
+        sig = {
+            "id": "SignatureRequest_fixture",
+            "status": "AWAITING_REVIEW",
+            "wallet": {"id": wid},
+            "messageProof": None,
+            "autoSubmit": False,
+            "signMessageDetails": {"messages": ["0x" + text]},
+        }
 
         async def read(token, doc, params):
             assert token == h.token
@@ -334,7 +350,7 @@ async def test_request_once(h, monkeypatch, tmp_path, fault, outcome):  # noqa: 
             if doc == owner.REVIEW:
                 assert params == {"id": wid, "after": item.after} and len(calls) == 1
                 msg = item.message + (" " if fault == "other-proof" else "")
-                result = sig | dict(status="SIGNED", messageProof=fixture(msg))
+                result = sig | {"status": "SIGNED", "messageProof": fixture(msg)}
                 if fault == "other-id":
                     result["id"] = "SignatureRequest_other"
                 if fault == "other-text":
@@ -462,18 +478,18 @@ def requested_simulation(host, mp):
     host.fault = "empty"
     query = oauth.graphql
     transport = oauth.transport
-    mp.setattr(owner, "armed", lambda item: not item.attempted)
+    mp.setattr(owner, "selected_reference", lambda ref: True)
     host.requests = 0
 
     def row(item):
-        return dict(
-            id="SignatureRequest_browser",
-            status="UNSIGNED",
-            wallet={"id": host.v.wallet},
-            messageProof=None,
-            autoSubmit=False,
-            signMessageDetails={"messages": [item.message.encode("ascii").hex()]},
-        )
+        return {
+            "id": "SignatureRequest_browser",
+            "status": "UNSIGNED",
+            "wallet": {"id": host.v.wallet},
+            "messageProof": None,
+            "autoSubmit": False,
+            "signMessageDetails": {"messages": [item.message.encode("ascii").hex()]},
+        }
 
     async def browser_read(token, doc, variables):
         if doc == oauth.LIST:
@@ -490,9 +506,10 @@ def requested_simulation(host, mp):
                 and host.requests == 1
                 and item.checking
             )
-            signed = row(item) | dict(
-                status="SIGNED", messageProof=fixture(item.message)
-            )
+            signed = row(item) | {
+                "status": "SIGNED",
+                "messageProof": fixture(item.message),
+            }
             return {
                 "wallet": {
                     "id": host.v.wallet,
@@ -567,3 +584,119 @@ def test_diagnostic():
         owner.diagnostic(502, "private")
         == "HTTP 502 · HTTP · no error code · permission unspecified"
     )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "denied",
+        "missing",
+        "scope",
+        "expired",
+        "disabled",
+        "changed",
+        "offer",
+        "reversed",
+        "wrong-wallet",
+    ],
+)
+async def test_operator_permit(h, monkeypatch, fault):  # noqa: F811
+    simulation(h, monkeypatch)
+    hosted = {"review": "hosted"}
+    assert oauth.SCOPES["login"] == owner.PERMISSIONS == ("wallet.read",)
+    assert "transfer.create" not in oauth.SCOPES["sols"]
+    transport = httpx.ASGITransport(app=h.app)
+    async with (
+        httpx.AsyncClient(transport=transport, base_url=oauth.ORIGIN) as b,
+        httpx.AsyncClient(transport=transport, base_url=oauth.ORIGIN) as outsider,
+    ):
+        assert (await b.post(START, headers=USER, data=hosted)).status_code == 403
+        doc = await b.get(owner.PATH, headers=NAV)
+        assert "transfer.create" not in doc.text
+        db = h.app.state.chia_cloud
+        (invite,) = db.owner_invites.values()
+        assert invite.reference in doc.text
+        assert (
+            "HttpOnly" in doc.headers["set-cookie"]
+            and "Secure" in doc.headers["set-cookie"]
+        )
+        monkeypatch.setattr(
+            owner, "selected_reference", lambda ref: invite.reference == ref
+        )
+        assert "transfer.create" in (await b.get(owner.PATH, headers=NAV)).text
+        assert (
+            "transfer.create" not in (await outsider.get(owner.PATH, headers=NAV)).text
+        )
+        assert (
+            await outsider.post(START, headers=USER, data=hosted)
+        ).status_code == 403
+        assert (
+            await outsider.post(
+                START, headers=USER, data=hosted | {"reference": invite.reference}
+            )
+        ).status_code == 400
+
+        async def click():
+            return await b.post(START, headers=USER, data=hosted)
+
+        results = await asyncio.gather(*(click() for _ in range(8)))
+        (r,) = [r for r in results if r.status_code == 303]
+        assert all(r.status_code in (303, 403, 409) for r in results)
+        assert (await click()).status_code == 409
+        assert len(db.flows) == 1
+        h.q = parse_qs(urlsplit(r.headers["location"]).query)
+        assert h.q["scope"] == ["wallet.read transfer.create"]
+        params = {"state": h.q["state"][0], "iss": oauth.ISSUER, "code": "fixture"}
+        expected = "grant"
+        if fault == "denied":
+            params.pop("code")
+            params["error"] = "access_denied"
+            expected = "denied"
+        elif fault == "disabled":
+            monkeypatch.setattr(owner, "selected_reference", lambda ref: False)
+            expected = "unavailable"
+        elif fault in ("scope", "missing"):
+            h.fault = fault
+        elif fault == "wrong-wallet":
+            original = oauth.graphql
+
+            async def wrong(token, doc, params):
+                if doc == oauth.LIST:
+                    return {"oAuthConsentedWallets": [{"name": "Different"}]}
+                return await original(token, doc, params)
+
+            monkeypatch.setattr(oauth, "graphql", wrong)
+            expected = "selection"
+        else:
+            send = h.send
+
+            def revised(req):
+                result = send(req)
+                value = result.json()
+                if fault == "expired":
+                    value["expires_in"] = 0
+                if fault == "changed":
+                    value["scope"] = "wallet.read"
+                if fault == "offer":
+                    value["scope"] = "wallet.read offer.create offer.read"
+                if fault == "reversed":
+                    value["scope"] = "transfer.create wallet.read"
+                return httpx.Response(200, json=value)
+
+            monkeypatch.setattr(h, "send", revised)
+        assert (await b.get(oauth.CALLBACK, params=params)).status_code == 303
+        assert not db.flows and not db.sessions and not h.signed
+        (item,) = db.owner_checks.values()
+        if fault == "reversed":
+            assert (
+                isinstance(item, owner.Challenge) and owner.message_block(item) is None
+            )
+            assert (
+                await b.post(CHECK, headers=USER, data={"review": "cancel"})
+            ).status_code == 303
+        else:
+            assert item.outcome == expected
+        assert h.revoked == h.tokens == int(fault not in ("denied", "disabled"))
+        assert (await click()).headers["location"] == owner.PATH
+        assert not db.flows
+        assert "Review permissions" not in (await b.get(owner.PATH, headers=NAV)).text

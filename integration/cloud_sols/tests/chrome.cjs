@@ -32,7 +32,14 @@ async function test() {
       const check=host+'/protocol-api/mainnet/customer/chia-cloud/session?view=owner';
       await page.goto(check);
       await page.setViewportSize({width:340,height:780});
-      await click('Choose vault in Chia');
+      if (choice==='6') {
+        await page.getByText(/transfer.create/).waitFor();
+        await page.reload();
+        await click('Review permissions in Chia');
+      } else {
+        assert.equal(await page.getByText(/transfer.create/).count(),0);
+        await click('Choose vault in Chia');
+      }
       await page.getByRole('link',{name:'Allow fixture wallet'}).click();
       const text=await page.getByRole('textbox',{name:'One-time message'}).inputValue();
       assert(text.startsWith('Solslot Mainnet | solslot.com | Check vault control only. '));

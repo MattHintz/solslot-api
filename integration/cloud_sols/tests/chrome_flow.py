@@ -70,7 +70,9 @@ async def test_browser(h, asset, login_case, tmp_path, monkeypatch):
             assert method == "GET"
             h.q = parse_qs(scope["query_string"].decode("ascii"))
             assert h.q["scope"] == [
-                " ".join(oauth.SCOPES["login" if asset in (3, 5, 6) else "sols"])
+                "wallet.read transfer.create"
+                if asset == 6
+                else " ".join(oauth.SCOPES["login" if asset in (3, 5) else "sols"])
             ]
             assert h.q["redirect_uri"] == [oauth.CALLBACK]
             assert h.q["client_id"] == [oauth.CLIENT]

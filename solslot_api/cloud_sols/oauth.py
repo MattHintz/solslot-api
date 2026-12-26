@@ -57,6 +57,7 @@ class Flow:
     scopes: tuple[str, ...]
     compatibility: bool = False
     owner: bool = False
+    owner_reference: str | None = None
 
 
 @dataclass(repr=False)
@@ -95,6 +96,7 @@ class Store:
         self.exchanges: set[bytes] = set()
         self.check_results: dict = {}
         self.owner_checks: dict = {}
+        self.owner_invites: dict = {}
 
     def cancel(self, key: bytes) -> None:
         self.flows.pop(key, None)
@@ -269,7 +271,24 @@ def redirect(outcome):
 @router.post("/start")
 async def start(request: Request, client_id: str = Depends(client)):
     db = store(request)
-    db.cancel(cookie_key(request, FLOW))
+    previous = cookie_key(request, FLOW)
+    owner_check = getattr(request.app.state, "owner_check", None)
+    if (
+        owner_check is not None
+        and getattr(request.state, "compatibility", None) is owner_check
+    ):
+        pending = db.flows.get(previous)
+        if (
+            pending and pending.owner and pending.expires > time.monotonic()
+        ) or previous in db.exchanges:
+            raise HTTPException(409, headers=HEADERS)
+        receipt = db.owner_checks.get(cookie_key(request, OWNER_RESULT))
+        if (
+            isinstance(receipt, owner_check.CheckResult)
+            and receipt.expires > time.monotonic()
+        ):
+            return owner_check.redirect()
+    db.cancel(previous)
     if (
         len(db.flows) + len(db.exchanges) >= MAX_FLOWS
         or len(db.sessions) >= MAX_SESSIONS
@@ -279,11 +298,14 @@ async def start(request: Request, client_id: str = Depends(client)):
     owner = check is not None and check is getattr(
         request.app.state, "owner_check", None
     )
-    if owner and cookie_key(request, OWNER_RESULT) in db.owner_checks:
-        if check.active(request, db):
-            raise HTTPException(409, headers=HEADERS)
-    if check and await request.body() != (
-        b"review=owner" if owner else b"review=permissions"
+    if owner and check.active(request, db):
+        raise HTTPException(409, headers=HEADERS)
+    review = await request.body() if check else b""
+    hosted = owner and review == b"review=hosted"
+    if (
+        check
+        and not hosted
+        and review != (b"review=owner" if owner else b"review=permissions")
     ):
         raise HTTPException(400, headers=HEADERS)
     if cookie_key(request, SESSION) in db.sessions:
@@ -305,6 +327,11 @@ async def start(request: Request, client_id: str = Depends(client)):
     if not await request.app.state.runtime.ready(intent):
         raise HTTPException(503, detail="Service unavailable", headers=HEADERS)
     scopes = check.PERMISSIONS if check else SCOPES[intent]
+    reference = None
+    if hosted:
+        # Synchronous consumption before redirect. Caller input cannot select a reference.
+        reference = check.claim_invite(request, db)
+        scopes = check.HOSTED
     flow = Flow(
         secrets.token_urlsafe(32),
         secrets.token_urlsafe(48),
@@ -313,6 +340,7 @@ async def start(request: Request, client_id: str = Depends(client)):
         scopes,
         compatibility=bool(check) and not owner,
         owner=owner,
+        owner_reference=reference,
     )
     destination = (
         ISSUER
