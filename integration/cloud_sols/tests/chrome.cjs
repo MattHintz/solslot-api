@@ -86,6 +86,11 @@ async function test() {
       await page.getByRole('link',{name:'Allow fixture wallet'}).click();
       await click('Request one offer for review');
       await page.getByRole('heading',{name:'Offer ready for owner review'}).waitFor();
+      if (process.argv[4] === 'funding') {
+        await page.getByText(/separate BLS signature/).waitFor();
+      } else {
+        assert.equal(await page.getByText(/separate BLS signature/).count(),0);
+      }
       assert(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth));
       await page.reload();
       assert.equal(await page.getByRole('button',{name:'Request one offer for review'}).count(),0);
@@ -94,7 +99,7 @@ async function test() {
       await click('Verify approved offer');
       await page.getByRole('heading',{name:'Vault control verified by offer'}).waitFor();
       assert.equal(await page.getByText(/offer1/).count(),0);
-      console.log('Synthetic control offer verified');
+      console.log(process.argv[4] === 'funding' ? 'Synthetic funding and vault signatures verified' : 'Synthetic control offer verified');
       return;
     }
     if (choice === '5' || choice === '6') {

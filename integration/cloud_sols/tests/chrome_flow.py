@@ -31,6 +31,7 @@ pytest_plugins = ["test_flow"]
         (9, ""),
         (8, ""),
         (7, ""),
+        (7, "funding"),
         (6, ""),
         (5, ""),
         (4, ""),
@@ -75,7 +76,10 @@ async def test_browser(h, asset, login_case, tmp_path, monkeypatch):
 
         simulate_compare(h, monkeypatch)
     if asset == 7:
-        from test_offer_control import simulate
+        if login_case == "funding":
+            from test_hosted import simulate_hosted as simulate
+        else:
+            from test_offer_control import simulate
 
         simulate(h, monkeypatch)
     if asset == 6:
@@ -219,7 +223,11 @@ async def test_browser(h, asset, login_case, tmp_path, monkeypatch):
                 await asyncio.sleep(0.01)
         port = server.servers[0].sockets[0].getsockname()[1]
         proc = await asyncio.create_subprocess_exec(
-            "node", str(Path(__file__).with_name("chrome.cjs")), str(port), str(asset)
+            "node",
+            str(Path(__file__).with_name("chrome.cjs")),
+            str(port),
+            str(asset),
+            login_case,
         )
         async with asyncio.timeout(65):
             assert await proc.wait() == 0
@@ -232,6 +240,8 @@ async def test_browser(h, asset, login_case, tmp_path, monkeypatch):
                 and h.messages == 1
             )
         if asset == 7:
+            if login_case == "funding":
+                assert len(h.probes) == 5
             assert (
                 h.requests == 1
                 and not h.messages

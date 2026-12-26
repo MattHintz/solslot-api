@@ -7,7 +7,7 @@ import re
 import secrets
 import time
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from html import escape
 from pathlib import Path
@@ -17,7 +17,7 @@ from chia.util.bech32m import bech32_decode, convertbits
 from chia.wallet.trading.offer import OFFER_MOD_HASH, NotarizedPayment, Offer
 from chia.wallet.util.puzzle_compression import LATEST_VERSION, zdict_for_version
 from chia.wallet.wallet_spend_bundle import WalletSpendBundle
-from chia_rs import Coin, G2Element
+from chia_rs import AugSchemeMPL, Coin, G1Element, G2Element
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint64
 
@@ -109,10 +109,267 @@ class TestState:
 
 
 @dataclass(frozen=True, repr=False)
+class ExpectedFundingSignature:
+    """One reviewed, additional condition. Never a substitute for the vault witness.
+
+    This is a commitment to an extra constraint, never a source of authority.
+    Only the vault witness can authorize the reviewed plan.
+    """
+
+    coin: Coin
+    public_key: bytes
+    payload: bytes
+    position: int
+
+    def __post_init__(self):
+        require(type(self.coin) is Coin and self.coin.amount > 0)
+        require(type(self.public_key) is bytes and len(self.public_key) == 48)
+        k = G1Element.from_bytes(self.public_key)
+        require(k != G1Element() and bytes(k) == self.public_key)
+        require(type(self.payload) is bytes and len(self.payload) <= 1024)
+        require(type(self.position) is int and 1 <= self.position <= 8)
+
+    def condition(self):
+        return [50, self.public_key, self.payload]
+
+    def verify(self, bundle):
+        from .signature_profile import signing_pair
+
+        require(bundle.aggregated_signature != G2Element())
+        (fund,) = [cs for cs in bundle.coin_spends if cs.coin == self.coin]
+        puzzle = Program.from_bytes(bytes(fund.puzzle_reveal))
+        require(puzzle.get_tree_hash() == self.coin.puzzle_hash)
+        rows = list(
+            evaluate(puzzle, Program.from_bytes(bytes(fund.solution))).as_iter()
+        )
+        require(4 <= len(rows) <= 9)
+        require(
+            [i for i, c in enumerate(rows) if c.first().as_int() == 50]
+            == [self.position]
+        )
+        pk, raw, full = signing_pair(self.coin, rows[self.position])
+        require(pk == self.public_key and raw == self.payload)
+        require(
+            AugSchemeMPL.verify(
+                G1Element.from_bytes(pk), full, bundle.aggregated_signature
+            )
+        )
+
+
+@dataclass(frozen=True, repr=False)
 class Review:
     funding: Coin
     intent_hash: bytes32
     custody: bytes32
+    additional: ExpectedFundingSignature | None = None
+    binding: Auxiliary | None = None
+
+    def owner_message(self, v):
+        delegated = P(
+            (
+                1,
+                [
+                    [51, self.custody, 1],
+                    [66, 23, self.intent_hash, self.funding.name()],
+                ],
+            )
+        )
+        return delegated.get_tree_hash() + v.coin.puzzle_hash
+
+
+@dataclass(frozen=True, repr=False)
+class Auxiliary:
+    """An extra obligation of the bundle. Never a trusted signing identity."""
+
+    funding: ExpectedFundingSignature
+    owner: bytes
+    message: bytes
+    request: str
+    transaction: str
+    wallet: str
+    vault_coin: Coin
+    challenge: bytes32
+    expiry: int
+
+
+def funding_condition(v, row):
+    """Recognize an untrusted constraint. Check the exact effects separately."""
+    from .signature_profile import signing_pair
+
+    spends = row["coinSpends"]
+    require(type(spends) is list and 1 <= len(spends) <= 2)
+    inputs = []
+    for s in spends:
+        rec = s["coin"]
+        require(re.fullmatch(r"[1-9][0-9]{0,19}", str(rec["amount"])))
+        coin = Coin(
+            binary(rec["parentCoinInfo"]),
+            binary(rec["puzzleHash"]),
+            uint64(int(rec["amount"])),
+        )
+        if coin == v.coin:
+            continue
+        puzzle = program(s["puzzleReveal"])
+        require(
+            coin.puzzle_hash
+            == v.primary
+            == primary_hash(v.launcher)
+            == puzzle.get_tree_hash()
+        )
+        conditions = list(evaluate(puzzle, program(s["solution"])).as_iter())
+        require(4 <= len(conditions) <= 9)
+        inputs.append((coin, conditions))
+    ((coin, rows),) = inputs
+    indexes = [j for j, r in enumerate(rows) if r.first().as_int() == 50]
+    if not indexes:
+        return None
+    require(indexes == [len(rows) - 1])
+    pk, payload, _ = signing_pair(coin, rows[-1])
+    require(
+        len(payload) == 32
+        and payload != bytes(32)
+        and pk != bytes(G1Element.generator())
+    )
+    return ExpectedFundingSignature(coin, pk, payload, len(rows) - 1)
+
+
+def owner_key(text):
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    from .signature_profile import raw
+
+    data = raw(text)
+    require(len(data) in (33, 65))
+    point = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), data)
+    return point.public_bytes(Encoding.X962, PublicFormat.CompressedPoint)
+
+
+async def require_owner(item, row, message, *, complete):
+    """Independently match the sole P-256 message with the current listed custody."""
+    from .signature_profile import CUSTODY, MESSAGES, raw
+
+    v = item.vault
+    require(
+        active(item) and item.offer.tx and row["transaction"]["id"] == item.offer.tx
+    )
+    r = (await oauth.graphql(item.token, MESSAGES, {"id": item.request_id}))[
+        "signatureRequest"
+    ]
+    require(active(item) and r["id"] == item.request_id == row["id"])
+    require(
+        r["wallet"] == row["wallet"] == {"id": v.wallet}
+        and r["status"] == row["status"]
+    )
+    require(r["status"] in (("SIGNED", "SUBMITTED") if complete else WAITING))
+    require(
+        r["transaction"]
+        == {"id": item.offer.tx, "state": "SIGNED" if complete else "UNSIGNED"}
+    )
+    require(type(r["messages"]) is list and len(r["messages"]) == 1)
+    (m,) = r["messages"]
+    require(
+        m["curve"] == "SECP256R1"
+        and m["signed"] is complete
+        and raw(m["message"]) == message
+    )
+    key = owner_key(m["publicKey"])
+    wallet = (await oauth.graphql(item.token, CUSTODY, {"id": v.wallet}))["wallet"]
+    require(active(item) and wallet["id"] == v.wallet and wallet["state"] == "READY")
+    config = wallet["custodyConfig"]["vaultCustodyConfig"]
+    require(binary(config["vaultLauncherId"]) == v.launcher)
+    page = config["custodyKeys"]
+    require(
+        page["pageInfo"]["hasNextPage"] is False
+        and type(page["edges"]) is list
+        and len(page["edges"]) == 1
+    )
+    k = page["edges"][0]["node"]
+    require(k["curve"] == "SECP256R1" and owner_key(k["publicKey"]) == key)
+    return key
+
+
+async def review_request(item, row):
+    """Only a one-mojo, no-split, no-submit check, using the live server challenge."""
+    from .offer_inspection import DETAIL
+
+    v = item.vault
+    intent = item.offer.intent
+    observed = funding_condition(v, row)
+    if observed is None:
+        return proposal(v, intent, row)
+    # Read the same request a second time and compare every field before review.
+    require(active(item) and row["status"] in WAITING and item.offer.reviewed is None)
+    detail = (await oauth.graphql(item.token, DETAIL, {"id": item.request_id}))[
+        "signatureRequest"
+    ]
+    require(active(item) and detail["id"] == row["id"] == item.request_id)
+    require(
+        detail["status"] == row["status"]
+        and detail["wallet"] == row["wallet"] == {"id": v.wallet}
+    )
+    require(
+        detail["transaction"]
+        == {
+            "id": item.offer.tx,
+            "state": "UNSIGNED",
+            "type": "CREATE_OFFER",
+            "initiatingApplicationName": "Solslot",
+        }
+    )
+    for field in ("coinSpends", "vault", "autoSubmit", "splitDetails"):
+        require(detail[field] == row[field])
+    terms = detail["offerDetails"]
+    require(
+        {k: val for k, val in terms.items() if k != "assets"} == row["offerDetails"]
+    )
+    (asset,) = terms["assets"]
+    require(
+        asset["type"].upper() == "OFFERED"
+        and str(asset["amount"]) == "1"
+        and str(asset["royalty"]) == "0"
+        and asset["asset"] == {"assetHash": None}
+    )
+    review = proposal(v, intent, detail, additional=observed)
+    # No authority comes from the BLS key. Require the current vault owner's
+    # independent message to commit to every byte of the funding condition.
+    message = review.owner_message(v)
+    key = await require_owner(item, row, message, complete=False)
+    pin = Auxiliary(
+        observed,
+        key,
+        message,
+        item.request_id,
+        item.offer.tx,
+        v.wallet,
+        v.coin,
+        intent.challenge,
+        intent.expires,
+    )
+    return replace(review, binding=pin)
+
+
+async def confirm_request(item, row):
+    review = item.offer.reviewed
+    v = item.vault
+    intent = item.offer.intent
+    pin = review.binding
+    if review.additional is not None:
+        require(type(pin) is Auxiliary and pin.funding == review.additional)
+        require(
+            pin.vault_coin == v.coin
+            and pin.wallet == v.wallet
+            and pin.request == item.request_id
+            and pin.transaction == item.offer.tx
+        )
+        require(pin.challenge == intent.challenge and pin.expiry == intent.expires)
+        require(pin.message == review.owner_message(v))
+        require(await require_owner(item, row, pin.message, complete=True) == pin.owner)
+    else:
+        require(pin is None)
+    # Running the vault puzzle is mandatory, even with a signed flag and a
+    # valid extra signature. Only the confirmed vault can authorize the spend.
+    signed(v, intent, review, row["transaction"]["offer"])
 
 
 def check_expiry(raw, intent):
@@ -135,7 +392,7 @@ def program(raw):
     return value
 
 
-def decode(wire):
+def decode(wire, *, additional=None):
     require(type(wire) is str and 5 < len(wire) <= 160000 and wire.isascii())
     prefix, data = bech32_decode(wire, max_length=160000)
     require(prefix == "offer" and data is not None)
@@ -154,7 +411,12 @@ def decode(wire):
     )
     require(buf[:4] == (2).to_bytes(4, "big"))
     bundle = WalletSpendBundle.from_bytes(buf)
-    require(bytes(bundle) == buf and bundle.aggregated_signature == G2Element())
+    require(bytes(bundle) == buf)
+    if additional is None:
+        require(bundle.aggregated_signature == G2Element())
+    else:
+        require(type(additional) is ExpectedFundingSignature)
+        additional.verify(bundle)
     return bundle.coin_spends
 
 
@@ -162,7 +424,7 @@ def evaluate(puzzle, solution):
     return puzzle.run_with_cost(LIMIT, solution)[1]
 
 
-def funding_terms(v, coin, puzzle, solution, intent):
+def funding_terms(v, coin, puzzle, solution, intent, *, additional=None):
     require(
         coin.puzzle_hash
         == v.primary
@@ -179,6 +441,16 @@ def funding_terms(v, coin, puzzle, solution, intent):
     if coin.amount > 1:
         outputs.append([51, v.primary, coin.amount - 1])
     remaining = [*intent.extras(), [85, intent.expires]]
+    if additional is not None:
+        require(
+            type(additional) is ExpectedFundingSignature and coin == additional.coin
+        )
+        require(
+            len(conditions) > additional.position
+            and bytes(conditions[additional.position])
+            == bytes(P(additional.condition()))
+        )
+        remaining.append(additional.condition())
     for condition in conditions[1:]:
         row = bytes(condition)
         for expected in tuple(outputs):
@@ -200,7 +472,7 @@ def funding_terms(v, coin, puzzle, solution, intent):
     return delegated
 
 
-def proposal(v, intent, row):
+def proposal(v, intent, row, *, additional=None):
     require(row["autoSubmit"] is False and row["splitDetails"] is None)
     details = row["offerDetails"]
     require(str(details["fee"]) == "0" and details["nfts"] == [])
@@ -232,7 +504,17 @@ def proposal(v, intent, row):
         if coin == v.coin:
             continue
         found.append(
-            (coin, funding_terms(v, coin, puzzle, program(spend["solution"]), intent))
+            (
+                coin,
+                funding_terms(
+                    v,
+                    coin,
+                    puzzle,
+                    program(spend["solution"]),
+                    intent,
+                    additional=additional,
+                ),
+            )
         )
     ((coin, delegated),) = found
     control = vault["delegatedSpend"]
@@ -240,7 +522,12 @@ def proposal(v, intent, row):
     require(
         bytes(effect) == bytes(P([[51, custody, 1], [66, 23, delegated, coin.name()]]))
     )
-    return Review(coin, delegated, custody)
+    if additional is not None:
+        require(
+            program(control["puzzle"]) == P((1, effect))
+            and program(control["solution"]) == P([])
+        )
+    return Review(coin, delegated, custody, additional)
 
 
 def signed(v, intent, review, offer):
@@ -254,7 +541,7 @@ def signed(v, intent, review, offer):
         and re.fullmatch(r"WalletOffer_[A-Za-z0-9_-]{1,128}", offer["id"])
     )
     check_expiry(offer["expiresAt"], intent)
-    spends = decode(offer["bech32"])
+    spends = decode(offer["bech32"], additional=review.additional)
     require({cs.coin for cs in spends} == {v.coin, review.funding} and len(spends) == 2)
     for spend in spends:
         coin = spend.coin
@@ -284,7 +571,10 @@ def signed(v, intent, review, offer):
             )
         else:
             require(
-                funding_terms(v, coin, puzzle, solution, intent) == review.intent_hash
+                funding_terms(
+                    v, coin, puzzle, solution, intent, additional=review.additional
+                )
+                == review.intent_hash
             )
 
 
@@ -473,7 +763,7 @@ async def action(request, db, key, item, body):
                         item.diagnostic = (
                             "Proposed coin, return, custody or expiry check failed"
                         )
-                        review = proposal(item.vault, item.offer.intent, row)
+                        review = await review_request(item, row)
                         item.diagnostic = "Funding coin status could not be verified"
                         await current(review.funding)
                         check()
@@ -490,7 +780,7 @@ async def action(request, db, key, item, body):
                     offer = row["transaction"]["offer"]
                     require(offer is not None)
                     item.diagnostic = "Signed offer did not match the approved plan"
-                    signed(item.vault, item.offer.intent, item.offer.reviewed, offer)
+                    await confirm_request(item, row)
                     await current(item.offer.reviewed.funding)
                     await selected(item)
                     check()
@@ -569,6 +859,8 @@ def page(item):
         heading = "Offer ready for owner review"
         body = "Solslot checked the unsigned offer for Original Vault, including the return condition, change, zero fee and expiry. Only approve this one request in Chia if the details match. Never share or accept it."
         body += f" Chia selected {item.offer.reviewed.funding.amount:,} mojos to fund 1 mojo. Any change must return to the same vault."
+        if item.offer.reviewed.binding:
+            body += " The funding coin requires a separate BLS signature. Solslot checks it independently. Your vault approval is still required. Stop if you see a second signing prompt or different terms."
         action = '<a href="https://vault.chia.net/" target="_blank" rel="noopener noreferrer">Open Chia Cloud Wallet ↗</a><button name="review" value="check-offer">Verify approved offer</button>'
     if not active(item):
         heading = "Offer check expired"
