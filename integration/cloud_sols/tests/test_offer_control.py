@@ -22,7 +22,7 @@ from solslot_api.cloud_sols import offer_control as control
 from solslot_api.cloud_sols import owner_check as owner
 
 
-def sample(intent, fault=""):
+def sample(intent, fault="", *, additional=()):
     v, custody = vault()
     c = Coin(bytes([1]) * 32, v.primary, uint64(987))
     rows = [
@@ -43,6 +43,7 @@ def sample(intent, fault=""):
         rows[-1][1] += 60
     if fault == "different":
         rows[2][1] = bytes([3]) * 32
+    rows.extend(additional)
     p = Program.to((1, rows))
     ctrl, inner = [
         CoinSpend.from_bytes(bytes.fromhex(x))

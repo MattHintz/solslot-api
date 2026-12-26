@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from . import oauth
+from . import oauth, signature_profile
 from . import offer_control as control
 from .vault import binary, full_hash, primary_hash, require
 
@@ -123,7 +123,11 @@ async def inspect(token, v, after, before, expires):
             and str(offered["amount"]) == "1"
             and str(offered["royalty"]) == "0"
         )
-        return describe(v, row, expires)
+        profile = []
+        label = describe(v, row, expires, profile=profile)
+        if profile:
+            return await signature_profile.compare(token, v, request, tx, profile[0])
+        return label
     except SelectionMismatch as exc:
         return str(exc)
     except oauth.GrantLost:
@@ -132,7 +136,7 @@ async def inspect(token, v, after, before, expires):
         return stage + " · read unavailable or selection mismatch"
 
 
-def describe(v, row, expires):
+def describe(v, row, expires, *, profile=None):
     """Describe shape only. The original nonce is gone. Do not recover approval from a provider claim."""
     stage = "request settings"
     try:
@@ -223,6 +227,15 @@ def describe(v, row, expires):
                 ):
                     if not any(bytes(r) == bytes(P(effect_row)) for r in effects):
                         labels.append(label + " differs")
+        if labels == ["additional AGG_SIG_ME"] and profile is not None:
+            try:
+                profile.append(
+                    signature_profile.collect(v, coin, conditions, vp, vs, custody)
+                )
+            except signature_profile.FAIL:
+                return (
+                    "AGG_SIG_ME present · signature or delegated structure unconfirmed"
+                )
         return (
             " · ".join(labels)
             or "shape consistent · original challenge cannot be verified"
@@ -293,7 +306,7 @@ def shape(v, coin, conditions, expires):
         labels.append("owner message count differs")
     names = {
         1: "remark",
-        50: "additional signature",
+        50: "AGG_SIG_ME",
         61: "coin assertion",
         62: "puzzle announcement",
         64: "concurrent coin",

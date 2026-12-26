@@ -15,6 +15,7 @@ from solslot_api.cloud_sols import (
     offer_denial,
     offer_inspection,
     owner_check,
+    signature_profile,
     vault,
 )
 
@@ -36,6 +37,8 @@ for op in (
     owner_check.REVIEW,
     offer_inspection.FIND,
     offer_inspection.DETAIL,
+    signature_profile.MESSAGES,
+    signature_profile.CUSTODY,
     offer_denial.ADDRESS,
     offer_denial.GRANTABLE,
     offer_compare.EMPTY,

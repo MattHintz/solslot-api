@@ -28,7 +28,12 @@ def test_schema():
     from graphql import build_schema, parse, validate
 
     schema = build_schema(Path(os.environ["READBACK_SCHEMA"]).read_text())
-    for doc in (inspect.FIND, inspect.DETAIL):
+    for doc in (
+        inspect.FIND,
+        inspect.DETAIL,
+        inspect.signature_profile.MESSAGES,
+        inspect.signature_profile.CUSTODY,
+    ):
         assert "mutation" not in doc
         assert not validate(schema, parse(doc))
 
