@@ -88,7 +88,8 @@ class Intent:
         return {
             "input": {
                 "walletId": wallet,
-                "fromAddressIndex": 0,
+                # The verified primary may have no indexed entry. Use Chia's
+                # default primary without referencing an absent derivation.
                 "offered": [{"amount": "1"}],
                 "requested": [],
                 "fee": "0",

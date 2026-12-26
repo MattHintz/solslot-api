@@ -63,7 +63,8 @@ class Terms:
         return {
             "input": {
                 "walletId": vault.wallet,
-                "fromAddressIndex": 0,
+                # The verified primary may have no indexed entry. Use Chia's
+                # default primary without referencing an absent derivation.
                 "offered": [{"assetHash": self.asset[2:], "amount": str(self.paid)}],
                 "requested": [{"assetHash": SOLS.hex(), "amount": str(self.received)}],
                 "autoSubmit": False,

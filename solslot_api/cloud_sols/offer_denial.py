@@ -295,7 +295,7 @@ def terms(item):
     data = item.offer.intent.variables(item.vault.wallet)
     plan = data["input"]
     require(
-        plan.pop("fromAddressIndex") == 0
+        "fromAddressIndex" not in plan
         and plan["offered"] == [{"amount": "1"}]
         and plan["splitInputCoins"] is False
         and plan["autoSubmit"] is False

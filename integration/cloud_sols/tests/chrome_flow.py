@@ -33,6 +33,7 @@ pytest_plugins = ["test_flow"]
         (5, ""),
         (4, ""),
         (0, ""),
+        (0, "unindexed"),
         (1, ""),
         (2, ""),
         (3, ""),
@@ -55,6 +56,10 @@ async def test_browser(h, asset, login_case, tmp_path, monkeypatch):
     receipts = 0
     rejections = 0
     h.fault = "waiting"
+    if asset == 0 and login_case == "unindexed":
+        from test_primary import capture
+
+        reads, writes = capture(h, monkeypatch, login_case)
     if asset == 9:
         from test_offer_denial import simulate_denial
 
@@ -246,6 +251,10 @@ async def test_browser(h, asset, login_case, tmp_path, monkeypatch):
             return
         assert ("GET", "callback") in seen
         assert h.tokens == h.signed == h.revoked == submissions == 1
+        if asset == 0 and login_case == "unindexed":
+            (sent,) = writes
+            assert reads and "fromAddressIndex" not in sent
+            assert sent["autoSubmit"] is sent["splitInputCoins"] is False
         assert receipts >= 1 and len(h.book.waiting()) == 1
         assert rejections == int(asset == 1)
         await h.orders.state.generation_sols_observer.run_once()

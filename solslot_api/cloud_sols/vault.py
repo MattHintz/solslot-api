@@ -141,12 +141,21 @@ async def selected(session, wallet, chain):
     launcher = binary(row["custodyConfig"]["vaultCustodyConfig"]["vaultLauncherId"])
     primary = primary_hash(launcher)
     addrs = row["vaultAddresses"]
-    require(all(type(a["index"]) is int for a in addrs))
-    (a,) = [a for a in addrs if a["index"] == 0]
+    from .login import receiving_address, unindexed_receiver
+
+    # An empty derivation list is distinct from an invalid one. In either
+    # case the provider cannot choose a different launcher or destination.
+    if addrs == []:
+        receiver = await unindexed_receiver(session.token, wallet)
+    else:
+        receiver = receiving_address(addrs)
+        require(receiver["index"] == 0)
     require(
-        binary(a["puzzleHash"]) == primary
-        and a["address"] == encode_puzzle_hash(primary, "xch")
+        binary(receiver["puzzleHash"]) == primary
+        and receiver["address"] == encode_puzzle_hash(primary, "xch")
     )
     tip = await chain.tip(launcher)
     require(tip.amount == 1)
+    if session.granted != (await oauth.grants(session.token)).keys():
+        raise oauth.GrantLost
     return Vault(wallet, launcher, primary, tip)
