@@ -26,6 +26,8 @@ pytest_plugins = ["test_flow"]
 @pytest.mark.parametrize(
     "asset, login_case",
     [
+        (11, ""),
+        (10, ""),
         (9, ""),
         (8, ""),
         (7, ""),
@@ -60,6 +62,10 @@ async def test_browser(h, asset, login_case, tmp_path, monkeypatch):
         from test_primary import capture
 
         reads, writes = capture(h, monkeypatch, login_case)
+    if asset in (10, 11):
+        from test_inspection import simulate_inspection
+
+        inspected = simulate_inspection(h, monkeypatch, asset == 11)
     if asset == 9:
         from test_offer_denial import simulate_denial
 
@@ -99,7 +105,11 @@ async def test_browser(h, asset, login_case, tmp_path, monkeypatch):
             assert method == "GET"
             h.q = parse_qs(scope["query_string"].decode("ascii"))
             assert h.q["scope"] == [
-                "wallet.read transfer.create"
+                "wallet.read offer.read"
+                if asset == 11
+                else "wallet.read"
+                if asset == 10
+                else "wallet.read transfer.create"
                 if asset == 6
                 else " ".join(oauth.SCOPES["login" if asset in (3, 5) else "sols"])
             ]
@@ -239,7 +249,10 @@ async def test_browser(h, asset, login_case, tmp_path, monkeypatch):
                 and not h.messages
                 and seen.count(("POST", "select")) == 1
             )
-        if asset in (4, 5, 6, 7, 8, 9):
+        if asset in (10, 11):
+            assert inspected == ["window", "detail"]
+            assert not h.messages and ("POST", "select") not in seen
+        if asset in (4, 5, 6, 7, 8, 9, 10, 11):
             assert ("GET", "callback") in seen
             assert h.tokens == h.revoked == 1 and h.signed == 0 and submissions == 0
             assert not h.app.state.chia_cloud.sessions and not h.book.waiting()

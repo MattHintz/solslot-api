@@ -20,6 +20,7 @@ from . import oauth
 from . import offer_compare as compare
 from . import offer_control as control
 from . import offer_denial as denial
+from . import offer_inspection as inspection
 from .network import Mainnet
 from .vault import Vault, binary, require
 
@@ -154,6 +155,17 @@ def explicit_transfer_error(reply):
 class Invite:
     reference: str = field(default_factory=lambda: secrets.token_hex(16))
     expires: float = field(default_factory=lambda: time.monotonic() + TTL)
+
+
+def claim_inspection(request, db):
+    key = oauth.cookie_key(request, INVITE)
+    invite = db.owner_invites.get(key)
+    if invite and invite.expires > time.monotonic() + 30:
+        spec = inspection.window(invite.reference)
+        if spec and spec.until > time.time() + 30:
+            db.owner_invites.pop(key)
+            return invite.reference, spec.scopes
+    raise HTTPException(403, headers=oauth.HEADERS)
 
 
 def claim_invite(request, db, *, for_offer=False):
@@ -518,6 +530,13 @@ async def complete(db, key, flow, code):
     for_offer = bool(flow.owner_reference) and flow.scopes == control.SCOPES
     authorized = invited_offer if for_offer else selected_reference
     expected = control.SCOPES if for_offer else HOSTED
+    spec = inspection.window(flow.owner_reference)
+    if spec is not None:
+        expected = spec.scopes
+
+        def authorized(reference):
+            return inspection.window(reference) == spec
+
     token = None
     outcome = "unavailable"
     try:
@@ -583,6 +602,25 @@ async def complete(db, key, flow, code):
                 and key in db.exchanges
             )
             require(len(db.owner_checks) < 240)
+            if spec is not None:
+                outcome = "inspect_failed"
+                label = await inspection.inspect(
+                    token, vault, spec.after, spec.before, spec.expiry
+                )
+                require(
+                    authorized(flow.owner_reference) and await selected(token) == vault
+                )
+                require(
+                    authorized(flow.owner_reference)
+                    and key in db.exchanges
+                    and time.monotonic() < min(flow.expires, deadline)
+                )
+                result = (
+                    "inspect_offers"
+                    if spec.scopes == inspection.READ_OFFERS
+                    else "inspect_wallet"
+                )
+                return finish(db, result, await revoke(token), label)
             now = time.time()
             binding = oauth.digest(
                 secrets.token_hex(32)
@@ -878,6 +916,18 @@ async def verify(request, db):
 
 RESULTS = {
     **control.RESULTS,
+    "inspect_wallet": (
+        "Read-only inspection",
+        "Do not sign. This result verifies no ownership or payment.",
+    ),
+    "inspect_offers": (
+        "Read-only inspection",
+        "Do not sign. Remove Offer Read in Chia Settings. Keep Wallet Read.",
+    ),
+    "inspect_failed": (
+        "Inspection stopped",
+        "Leave the requests unsigned. Check your connected permissions in Chia.",
+    ),
     **compare.RESULTS,
     "input_refused": (
         "Chia rejected the message request",
@@ -1009,7 +1059,9 @@ def page(request, db):
                 + "</p>"
             )
         if isinstance(item, CheckResult) and item.revoked is not None:
-            if item.outcome.startswith("offer_"):
+            if item.outcome.startswith("inspect_"):
+                status += "<p>No request was created. No proof was issued.</p>"
+            elif item.outcome.startswith("offer_"):
                 status += "<p>Remove Offer Create and Offer Read in Chia Settings → OAuth Apps. Keep Wallet Read.</p>"
             else:
                 status += "<p>Chia may keep the app permissions. Check Solslot under Settings → OAuth Apps and revoke Transfer Create if listed.</p>"
@@ -1023,7 +1075,9 @@ def page(request, db):
         if not invite and len(db.owner_invites) < 256:
             new_invite = invite = Invite()
         if invite and invite.expires > time.monotonic() + 30:
-            if diagnosing(invite.reference):
+            if spec := inspection.window(invite.reference):
+                heading, body, form = inspection.invitation(spec)
+            elif diagnosing(invite.reference):
                 heading, body, form = denial.invitation()
             elif comparing(invite.reference):
                 heading, body, form = compare.invitation()

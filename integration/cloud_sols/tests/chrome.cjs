@@ -28,6 +28,22 @@ async function test() {
       }
     });
     const click = name => page.getByRole('button', {name, exact:true}).click();
+    if (choice === '10' || choice === '11') {
+      await page.goto(host+'/protocol-api/mainnet/customer/chia-cloud/session?view=owner');
+      await page.setViewportSize({width:340,height:780});
+      await page.getByRole('heading',{name:'Inspect one unsigned request'}).waitFor();
+      assert.equal(await page.getByText(/Wallet Read and Offer Read/).count(),choice === '11' ? 1 : 0);
+      await click('Inspect existing request in Chia');
+      await page.getByRole('link',{name:'Allow fixture wallet'}).click();
+      await page.getByRole('heading',{name:'Read-only inspection'}).waitFor();
+      await page.getByText(/Chia accepted the token revocation/).waitFor();
+      await page.getByText(/return assertion missing/).waitFor();
+      await page.reload();
+      assert.equal(await page.getByRole('button').count(),0);
+      assert(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth));
+      console.log('Synthetic read-only diagnostics completed without request');
+      return;
+    }
     if (choice === '9') {
       await page.goto(host+'/protocol-api/mainnet/customer/chia-cloud/session?view=owner');
       await page.setViewportSize({width:340,height:780});
