@@ -1,4 +1,4 @@
-"""One-use, off-chain Chia owner check. Never create an offer or an authorization."""
+"""One-use Chia control checks. Operator-selected tests are distinct from login."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from starlette.responses import HTMLResponse, RedirectResponse
 
 from . import compatibility as compat
 from . import oauth
+from . import offer_control as control
 from .network import Mainnet
 from .vault import Vault, binary, require
 
@@ -93,6 +94,7 @@ class Challenge:
     request_id: str | None = None
     grant: Grant | None = None
     diagnostic: str = ""
+    offer: control.TestState | None = None
 
 
 def message_block(item, margin=30):
@@ -150,13 +152,13 @@ class Invite:
     expires: float = field(default_factory=lambda: time.monotonic() + TTL)
 
 
-def claim_invite(request, db):
+def claim_invite(request, db, *, for_offer=False):
     key = oauth.cookie_key(request, INVITE)
     invite = db.owner_invites.get(key)
     if (
         not invite
         or invite.expires <= time.monotonic() + 30
-        or not selected_reference(invite.reference)
+        or not (offer_reference if for_offer else selected_reference)(invite.reference)
     ):
         raise HTTPException(403, headers=oauth.HEADERS)
     db.owner_invites.pop(key)
@@ -171,18 +173,26 @@ def armed(item):
     )
 
 
+def offer_reference(reference):
+    return marker(reference, control.GATE)
+
+
 def selected_reference(reference):
+    return marker(reference, GATE)
+
+
+def marker(reference, gate):
     if not reference:
         return False
     try:
-        meta = GATE.lstat()
+        meta = gate.lstat()
         return (
             stat.S_ISREG(meta.st_mode)
             and meta.st_uid == 0
             and meta.st_mode & 0o022 == 0
             and meta.st_size == 64
             and secrets.compare_digest(
-                GATE.read_bytes(), oauth.digest(reference).hex().encode("ascii")
+                gate.read_bytes(), oauth.digest(reference).hex().encode("ascii")
             )
         )
     except OSError:
@@ -489,6 +499,9 @@ def utc(ts):
 
 
 async def complete(db, key, flow, code):
+    for_offer = bool(flow.owner_reference) and flow.scopes == control.SCOPES
+    authorized = offer_reference if for_offer else selected_reference
+    expected = control.SCOPES if for_offer else HOSTED
     token = None
     outcome = "unavailable"
     try:
@@ -496,10 +509,8 @@ async def complete(db, key, flow, code):
             require(
                 flow.owner
                 and not flow.compatibility
-                and flow.scopes == (HOSTED if flow.owner_reference else PERMISSIONS)
-                and (
-                    not flow.owner_reference or selected_reference(flow.owner_reference)
-                )
+                and flow.scopes == (expected if flow.owner_reference else PERMISSIONS)
+                and (not flow.owner_reference or authorized(flow.owner_reference))
                 and flow.client == oauth.CLIENT
             )
             async with oauth.transport() as http:
@@ -533,7 +544,7 @@ async def complete(db, key, flow, code):
             deadline = time.monotonic() + min(TTL, ttl - 5)
             outcome = "selection"
             if flow.owner_reference:
-                require(selected_reference(flow.owner_reference))
+                require(authorized(flow.owner_reference))
                 rows = (await oauth.graphql(token, oauth.LIST, {}))[
                     "oAuthConsentedWallets"
                 ]
@@ -550,7 +561,7 @@ async def complete(db, key, flow, code):
                         {"id": vault.wallet, "name": "Original Vault", "state": "READY"}
                     ]
                 )
-                require(selected_reference(flow.owner_reference))
+                require(authorized(flow.owner_reference))
             require(
                 time.monotonic() < min(flow.expires, deadline - 15)
                 and key in db.exchanges
@@ -576,6 +587,9 @@ async def complete(db, key, flow, code):
             item.grant = Grant(
                 tuple(data["scope"].split()), vault, deadline, oauth.digest(token)
             )
+            if for_offer:
+                item.offer = control.TestState(control.Intent.make(item, binding))
+                item.message = ""
             response = redirect()
             handle = oauth.remember(response, COOKIE, db.owner_checks, item)
             asyncio.get_running_loop().call_at(deadline, expire, db, handle)
@@ -737,7 +751,13 @@ async def latest(item):
 
 async def verify(request, db):
     body = await request.body()
-    if body not in (b"review=verify", b"review=cancel", b"review=request"):
+    if body not in (
+        b"review=verify",
+        b"review=cancel",
+        b"review=request",
+        b"review=prepare-offer",
+        b"review=check-offer",
+    ):
         raise HTTPException(400, headers=oauth.HEADERS)
     key = oauth.cookie_key(request, COOKIE)
     item = db.owner_checks.get(key)
@@ -746,6 +766,10 @@ async def verify(request, db):
         or item.checking
         or item.expires <= time.monotonic()
     ):
+        return redirect()
+    if item.offer is not None:
+        return await control.action(request, db, key, item, body)
+    if body in (b"review=prepare-offer", b"review=check-offer"):
         return redirect()
     if body == b"review=verify" and item.retry > time.monotonic():
         return redirect()
@@ -822,6 +846,7 @@ async def verify(request, db):
 
 
 RESULTS = {
+    **control.RESULTS,
     "input_refused": (
         "Chia rejected the message request",
         "Do not sign. Solslot will not retry. The categories below describe the response and may not identify the cause.",
@@ -888,7 +913,13 @@ def page(request, db):
     form = f"""<form method="post" action="{oauth.PREFIX}/start?intent=owner">
     <p>Only you can sign in Chia. Chia keeps the signed message. This check creates no offer or Private ID and moves no funds. Solslot discards temporary access after the check.</p>
     <button type="submit" name="review" value="owner">Choose vault in Chia <span aria-hidden="true">↗</span></button></form>"""
-    if isinstance(item, Challenge) and item.expires > time.monotonic():
+    if (
+        isinstance(item, Challenge)
+        and item.offer is not None
+        and item.expires > time.monotonic()
+    ):
+        heading, body, form = control.page(item)
+    elif isinstance(item, Challenge) and item.expires > time.monotonic():
         heading = "Sign one message in Chia"
         body = "Copy the full message below. In Chia, open the same vault, choose Sign Message and review the exact text before approving. Return here to check the signature. If Sign Message is unavailable, cancel this check."
         action = ""
@@ -940,7 +971,10 @@ def page(request, db):
                 + "</p>"
             )
         if isinstance(item, CheckResult) and item.revoked is not None:
-            status += "<p>Chia may keep the app permissions. Check Solslot under Settings → OAuth Apps and revoke Transfer Create if listed.</p>"
+            if item.outcome.startswith("offer_"):
+                status += "<p>Remove Offer Create and Offer Read in Chia Settings → OAuth Apps. Keep Wallet Read.</p>"
+            else:
+                status += "<p>Chia may keep the app permissions. Check Solslot under Settings → OAuth Apps and revoke Transfer Create if listed.</p>"
         if isinstance(item, CheckResult) and item.diagnostic:
             status += f"<p role='status'>{escape(item.diagnostic)}</p>"
         if isinstance(item, CheckResult):
@@ -951,7 +985,19 @@ def page(request, db):
         if not invite and len(db.owner_invites) < 256:
             new_invite = invite = Invite()
         if invite and invite.expires > time.monotonic() + 30:
-            if selected_reference(invite.reference):
+            if offer_reference(invite.reference):
+                heading = "Check control with one offer"
+                body = (
+                    "Choose only Original Vault. This test requests wallet.read, offer.read and offer.create. "
+                    "Normal login stays read-only. Solslot checks the public coin history with Coinset. "
+                    "After connection, you can request one real offer for 1 mojo returned to this vault. "
+                    "No fees or split. Chia may reserve a larger coin or the vault for up to nine minutes."
+                )
+                form = f"""<form method="post" action="{oauth.PREFIX}/start?intent=owner">
+                <p>Wait for Solslot to check the proposed spend before signing in Chia. Never share or accept this offer.
+                Chia may retain it. Revoke Offer Create and Offer Read after the test. Keep Wallet Read.</p>
+                <button type="submit" name="review" value="offer">Review offer permissions in Chia</button></form>"""
+            elif selected_reference(invite.reference):
                 heading = "One off-chain message for Original Vault"
                 body = (
                     "Chia requires wallet.read and transfer.create to request a signature. "

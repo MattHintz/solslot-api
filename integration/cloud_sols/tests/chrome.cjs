@@ -28,6 +28,27 @@ async function test() {
       }
     });
     const click = name => page.getByRole('button', {name, exact:true}).click();
+    if (choice === '7') {
+      const check=host+'/protocol-api/mainnet/customer/chia-cloud/session?view=owner';
+      await page.goto(check);
+      await page.setViewportSize({width:340,height:780});
+      await page.getByText(/offer.create/).waitFor();
+      assert.equal(await page.getByText(/transfer.create/).count(),0);
+      await click('Review offer permissions in Chia');
+      await page.getByRole('link',{name:'Allow fixture wallet'}).click();
+      await click('Request one offer for review');
+      await page.getByRole('heading',{name:'Offer ready for owner review'}).waitFor();
+      assert(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth));
+      await page.reload();
+      assert.equal(await page.getByRole('button',{name:'Request one offer for review'}).count(),0);
+      // Let the server's two-second polling limit elapse before simulating approval.
+      await page.waitForTimeout(2100);
+      await click('Verify approved offer');
+      await page.getByRole('heading',{name:'Vault control verified by offer'}).waitFor();
+      assert.equal(await page.getByText(/offer1/).count(),0);
+      console.log('Synthetic control offer verified');
+      return;
+    }
     if (choice === '5' || choice === '6') {
       const check=host+'/protocol-api/mainnet/customer/chia-cloud/session?view=owner';
       await page.goto(check);

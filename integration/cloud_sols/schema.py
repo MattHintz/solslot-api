@@ -10,6 +10,7 @@ from solslot_api.cloud_sols import (
     login,
     market,
     oauth,
+    offer_control,
     owner_check,
     vault,
 )
@@ -30,6 +31,9 @@ for op in (
     owner_check.READ,
     owner_check.REQUEST,
     owner_check.REVIEW,
+    offer_control.MAKE,
+    offer_control.PENDING,
+    offer_control.READ,
     login.PRIMARY,
     login.UNINDEXED,
     login.SINGLE_RECEIVER,

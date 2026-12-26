@@ -301,10 +301,12 @@ async def start(request: Request, client_id: str = Depends(client)):
     if owner and check.active(request, db):
         raise HTTPException(409, headers=HEADERS)
     review = await request.body() if check else b""
+    for_offer = owner and review == b"review=offer"
     hosted = owner and review == b"review=hosted"
     if (
         check
         and not hosted
+        and not for_offer
         and review != (b"review=owner" if owner else b"review=permissions")
     ):
         raise HTTPException(400, headers=HEADERS)
@@ -328,10 +330,10 @@ async def start(request: Request, client_id: str = Depends(client)):
         raise HTTPException(503, detail="Service unavailable", headers=HEADERS)
     scopes = check.PERMISSIONS if check else SCOPES[intent]
     reference = None
-    if hosted:
+    if hosted or for_offer:
         # Synchronous consumption before redirect. Caller input cannot select a reference.
-        reference = check.claim_invite(request, db)
-        scopes = check.HOSTED
+        reference = check.claim_invite(request, db, for_offer=for_offer)
+        scopes = check.control.SCOPES if for_offer else check.HOSTED
     flow = Flow(
         secrets.token_urlsafe(32),
         secrets.token_urlsafe(48),
