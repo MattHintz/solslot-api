@@ -17,6 +17,7 @@ from starlette.responses import HTMLResponse, RedirectResponse
 
 from . import compatibility as compat
 from . import oauth
+from . import offer_compare as compare
 from . import offer_control as control
 from .network import Mainnet
 from .vault import Vault, binary, require
@@ -95,6 +96,7 @@ class Challenge:
     grant: Grant | None = None
     diagnostic: str = ""
     offer: control.TestState | None = None
+    comparison: compare.Comparison | None = None
 
 
 def message_block(item, margin=30):
@@ -158,7 +160,7 @@ def claim_invite(request, db, *, for_offer=False):
     if (
         not invite
         or invite.expires <= time.monotonic() + 30
-        or not (offer_reference if for_offer else selected_reference)(invite.reference)
+        or not (invited_offer if for_offer else selected_reference)(invite.reference)
     ):
         raise HTTPException(403, headers=oauth.HEADERS)
     db.owner_invites.pop(key)
@@ -171,6 +173,14 @@ def armed(item):
         and item.expires > time.monotonic() + 30
         and selected_reference(item.reference)
     )
+
+
+def comparing(reference):
+    return marker(reference, compare.GATE)
+
+
+def invited_offer(reference):
+    return comparing(reference) or offer_reference(reference)
 
 
 def offer_reference(reference):
@@ -500,7 +510,7 @@ def utc(ts):
 
 async def complete(db, key, flow, code):
     for_offer = bool(flow.owner_reference) and flow.scopes == control.SCOPES
-    authorized = offer_reference if for_offer else selected_reference
+    authorized = invited_offer if for_offer else selected_reference
     expected = control.SCOPES if for_offer else HOSTED
     token = None
     outcome = "unavailable"
@@ -588,6 +598,8 @@ async def complete(db, key, flow, code):
                 tuple(data["scope"].split()), vault, deadline, oauth.digest(token)
             )
             if for_offer:
+                if comparing(item.reference):
+                    item.comparison = compare.Comparison()
                 item.offer = control.TestState(control.Intent.make(item, binding))
                 item.message = ""
             response = redirect()
@@ -757,6 +769,8 @@ async def verify(request, db):
         b"review=request",
         b"review=prepare-offer",
         b"review=check-offer",
+        compare.GUARDED,
+        compare.STANDARD,
     ):
         raise HTTPException(400, headers=oauth.HEADERS)
     key = oauth.cookie_key(request, COOKIE)
@@ -766,6 +780,10 @@ async def verify(request, db):
         or item.checking
         or item.expires <= time.monotonic()
     ):
+        return redirect()
+    if item.comparison is not None:
+        return await compare.action(request, db, key, item, body)
+    if body in (compare.GUARDED, compare.STANDARD):
         return redirect()
     if item.offer is not None:
         return await control.action(request, db, key, item, body)
@@ -847,6 +865,7 @@ async def verify(request, db):
 
 RESULTS = {
     **control.RESULTS,
+    **compare.RESULTS,
     "input_refused": (
         "Chia rejected the message request",
         "Do not sign. Solslot will not retry. The categories below describe the response and may not identify the cause.",
@@ -918,7 +937,9 @@ def page(request, db):
         and item.offer is not None
         and item.expires > time.monotonic()
     ):
-        heading, body, form = control.page(item)
+        heading, body, form = (
+            compare.page(item) if item.comparison is not None else control.page(item)
+        )
     elif isinstance(item, Challenge) and item.expires > time.monotonic():
         heading = "Sign one message in Chia"
         body = "Copy the full message below. In Chia, open the same vault, choose Sign Message and review the exact text before approving. Return here to check the signature. If Sign Message is unavailable, cancel this check."
@@ -985,7 +1006,9 @@ def page(request, db):
         if not invite and len(db.owner_invites) < 256:
             new_invite = invite = Invite()
         if invite and invite.expires > time.monotonic() + 30:
-            if offer_reference(invite.reference):
+            if comparing(invite.reference):
+                heading, body, form = compare.invitation()
+            elif offer_reference(invite.reference):
                 heading = "Check control with one offer"
                 body = (
                     "Choose only Original Vault. This test requests wallet.read, offer.read and offer.create. "

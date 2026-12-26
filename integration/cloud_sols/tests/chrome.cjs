@@ -28,6 +28,24 @@ async function test() {
       }
     });
     const click = name => page.getByRole('button', {name, exact:true}).click();
+    if (choice === '8') {
+      await page.goto(host+'/protocol-api/mainnet/customer/chia-cloud/session?view=owner');
+      await page.setViewportSize({width:340,height:780});
+      await click('Review offer permissions in Chia');
+      await page.getByRole('link',{name:'Allow fixture wallet'}).click();
+      await click('Request guarded draft');
+      await page.getByText(/UNAUTHORIZED/).waitFor();
+      await page.reload();
+      assert.equal(await page.getByRole('button',{name:'Request guarded draft'}).count(),0);
+      assert(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth));
+      await page.waitForTimeout(5100);
+      await click('I checked Chia. Request standard draft');
+      await page.getByRole('heading',{name:'Unsigned draft found'}).waitFor();
+      await page.getByText(/Do not sign/).waitFor();
+      assert.equal(await page.getByRole('button').count(),0);
+      console.log('Synthetic unsigned comparison stopped');
+      return;
+    }
     if (choice === '7') {
       const check=host+'/protocol-api/mainnet/customer/chia-cloud/session?view=owner';
       await page.goto(check);
