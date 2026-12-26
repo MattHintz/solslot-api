@@ -259,6 +259,101 @@ PERMISSION_FIELDS = (
 )
 
 
+# Only report fixed categories for a top-level input refusal. These hints
+# are informational. No provider string or hint can enable an operation.
+INPUT_HINTS = (
+    (
+        "feature disabled",
+        r"\b(?:not (?:yet )?enabled|disabled|turned off|feature (?:is )?off|not (?:yet )?rolled out|not (?:currently |yet )?available|not activated|feature flag)\b",
+    ),
+    (
+        "plan or entitlement",
+        r"\b(?:feature|tier|entitlement|plan|subscription|upgrade|enterprise|whitelist|allowlist|beta)\b",
+    ),
+    (
+        "caller restriction",
+        r"\b(?:oauth|third party|third-party|api key|api client|access token|session|external app|api access|web only|access denied)\b",
+    ),
+    (
+        "account or organization",
+        r"\b(?:account|user|org|organization|organisation|member)\b",
+    ),
+    (
+        "message encoding",
+        r"\b(?:hex(?:adecimal)?|0x|utf8|utf 8|encoding|decode|base64|malformed|even length)\b",
+    ),
+    (
+        "message size or count",
+        r"\b(?:bytes?|kilobytes?|characters?|length|between|minimum|maximum|too (?:long|short|large|many)|at (?:least|most)|empty|nonempty)\b",
+    ),
+    (
+        "message format",
+        r"\b(?:message format|invalid messages?|messages? invalid|messages? must|messages? cannot|messages? should|invalid input|invalid format|bad format|invalid payload|validation failed)\b",
+    ),
+    (
+        "wallet identifier",
+        r"\b(?:walletid|wallet id|global id|cuid|wallet not found|vault not found|unknown wallet|unknown vault)\b",
+    ),
+    (
+        "pending operation",
+        r"\b(?:pending|in progress|active request|already|unfinished|other transactions?|duplicate|outstanding|conflict|in flight)\b",
+    ),
+    (
+        "vault state",
+        r"\b(?:not ready|inactive|locked|archived|uninitialized|uninitialised|not initialized|not launched|not created|not activated|unconfirmed|unsynced|syncing|wallet state|vault state|recovering|recovery|not funded|unfunded|insufficient|balance)\b",
+    ),
+    (
+        "custody configuration",
+        r"\b(?:custody|nested|vault of vaults|multisig|threshold|spend key|controller|key type|single sig|custodian)\b",
+    ),
+    (
+        "signer compatibility",
+        r"\b(?:signer|version|signing key|passkey|webauthn|hardware key|device|mobile app)\b",
+    ),
+    (
+        "unsupported",
+        r"\b(?:unsupported|not (?:yet )?supported|does not support|not (?:yet )?implemented|currently unavailable)\b",
+    ),
+    (
+        "authorization",
+        r"\b(?:not allowed|not permitted|not authorized|unauthorized|permission|permissions|forbidden|requires access)\b",
+    ),
+    ("network", r"\b(?:mainnet|testnet|network|chain)\b"),
+    ("vault", r"\b(?:vaults?|wallets?)\b"),
+    ("signing", r"\b(?:signing|sign|signed|signatures?)\b"),
+)
+
+
+def input_hint(reply):
+    if type(reply) is not dict or reply.get("data") not in (
+        None,
+        {"signVaultMessage": None},
+    ):
+        return ""
+    errors = reply.get("errors")
+    if type(errors) is not list or len(errors) != 1 or type(errors[0]) is not dict:
+        return ""
+    e = errors[0]
+    ext = e.get("extensions")
+    if (
+        e.get("path") != ["signVaultMessage"]
+        or type(ext) is not dict
+        or ext.get("code") not in ("BAD_USER_INPUT", "INVALID_INPUT")
+    ):
+        return ""
+    parts = [
+        e.get("message"),
+        ext.get("reason"),
+        ext.get("errorCode"),
+        ext.get("field"),
+    ]
+    # Bound work and ignore arbitrary objects, IDs and response metadata.
+    message = " ".join(v[:1024] for v in parts if type(v) is str)
+    message = re.sub("[^a-z0-9]+", " ", message.lower())
+    hints = [label for label, pattern in INPUT_HINTS if re.search(pattern, message)]
+    return " · input hints " + (", ".join(hints[:6]) or "unspecified")
+
+
 def diagnostic(status, reply=None, challenge=""):
     def obj(v):
         return v if isinstance(v, dict) else {}
@@ -306,8 +401,10 @@ def diagnostic(status, reply=None, challenge=""):
     )
     scope = ", ".join(sorted(scopes)) or "unspecified"
     note = ", ".join(sorted(mentions - scopes))
-    return f"HTTP {status} · {stage} · {category} · permission {scope}" + (
-        f" · mentioned {note}" if note else ""
+    return (
+        f"HTTP {status} · {stage} · {category} · permission {scope}"
+        + (f" · mentioned {note}" if note else "")
+        + input_hint(reply)
     )
 
 
@@ -557,10 +654,12 @@ async def send_once(item):
     require(armed(item))
     item.attempted = True
     item.diagnostic = "No HTTP response · message request"
+    raw = item.message.encode("ascii")
+    require(1 <= len(raw) <= 1024 and item.message.startswith(DOMAIN))
     variables = {
         "input": {
             "walletId": item.vault.wallet,
-            "messages": [item.message.encode("ascii").hex()],
+            "messages": ["0x" + raw.hex()],
         }
     }
     try:
@@ -586,6 +685,8 @@ async def send_once(item):
     item.diagnostic = diagnostic(result.status_code, reply, challenge)
     if result.status_code not in (400, 401, 403):
         result.raise_for_status()
+    if input_hint(reply):
+        return "input_refused"
     if explicit_transfer_error(reply):
         return "transfer_required"
     if reply.get("errors"):
@@ -721,6 +822,10 @@ async def verify(request, db):
 
 
 RESULTS = {
+    "input_refused": (
+        "Chia rejected the message request",
+        "Do not sign. Solslot will not retry. The categories below describe the response and may not identify the cause.",
+    ),
     "grant": (
         "Check stopped before requesting a message",
         "Chia did not return the exact temporary permissions and lifetime required. No message was requested.",
@@ -739,7 +844,7 @@ RESULTS = {
     ),
     "refused": (
         "Chia declined this request",
-        "Chia did not authorize the message request with the current read access. Solslot will not retry or ask for more permissions.",
+        "Chia did not authorize the message request with the current permissions. Solslot will not retry or ask for more permissions.",
     ),
     "uncertain": (
         "Request could not be confirmed",
@@ -828,12 +933,14 @@ def page(request, db):
             status = (
                 "<p class='note'>"
                 + (
-                    "Temporary access ended."
+                    "Chia accepted the token revocation."
                     if item.revoked
                     else "Solslot discarded the token. Chia did not confirm revocation. Review your connected apps in Chia."
                 )
                 + "</p>"
             )
+        if isinstance(item, CheckResult) and item.revoked is not None:
+            status += "<p>Chia may keep the app permissions. Check Solslot under Settings → OAuth Apps and revoke Transfer Create if listed.</p>"
         if isinstance(item, CheckResult) and item.diagnostic:
             status += f"<p role='status'>{escape(item.diagnostic)}</p>"
         if isinstance(item, CheckResult):
@@ -854,7 +961,7 @@ def page(request, db):
                 )
                 form = f"""<form method="post" action="{oauth.PREFIX}/start?intent=owner">
                 <p>Review the permissions in Chia. Solslot checks the public vault history with Coinset.
-                Chia may retain the request. Solslot requests token revocation at completion or expiry.
+                Chia may retain the request. Solslot requests token revocation at completion or expiry. Chia can keep Transfer Create until you revoke it in OAuth Apps.
                 This check does not grant Private ID or authorize a purchase.</p>
                 <button type="submit" name="review" value="hosted">Review permissions in Chia</button></form>"""
             else:

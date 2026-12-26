@@ -56,7 +56,7 @@ async function test() {
       assert.equal(await page.getByRole('button',{name:requestName}).count(),0);
       await click('Check signature');
       await page.getByRole('heading',{name:'Vault control verified'}).waitFor();
-      await page.getByText('Temporary access ended.',{exact:true}).waitFor();
+      await page.getByText('Chia accepted the token revocation.',{exact:true}).waitFor();
       await page.reload();
       assert.equal(await page.getByRole('textbox').count(),0);
       await page.getByRole('heading',{name:'Vault control verified'}).waitFor();

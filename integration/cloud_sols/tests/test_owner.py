@@ -262,6 +262,7 @@ async def test_sdk_domain_and_custody(h, monkeypatch):  # noqa: F811
         ("wallet.write", "write_scope"),
         ("denied", "refused"),
         ("lost", "uncertain"),
+        ("bad-input", "input_refused"),
         ("partial", "uncertain"),
         ("autosubmit", "uncertain"),
         ("returned", "uncertain"),
@@ -375,7 +376,7 @@ async def test_request_once(h, monkeypatch, tmp_path, fault, outcome):  # noqa: 
             op = json.loads(req.content)
             assert op == {
                 "query": owner.REQUEST,
-                "variables": {"input": {"walletId": wid, "messages": [text]}},
+                "variables": {"input": {"walletId": wid, "messages": ["0x" + text]}},
             }
             assert (
                 "signVaultMessage(" in op["query"]
@@ -401,6 +402,19 @@ async def test_request_once(h, monkeypatch, tmp_path, fault, outcome):  # noqa: 
                 )
             if fault == "401":
                 return httpx.Response(401)
+            if fault == "bad-input":
+                return httpx.Response(
+                    200,
+                    json={
+                        "errors": [
+                            {
+                                "path": ["signVaultMessage"],
+                                "message": "Message signing is not enabled for this organization. suppressed detail",
+                                "extensions": {"code": "BAD_USER_INPUT"},
+                            }
+                        ]
+                    },
+                )
             if fault == "lost":
                 raise httpx.ReadTimeout("uncertain response")
             if fault in ("denied", "partial"):
@@ -454,6 +468,10 @@ async def test_request_once(h, monkeypatch, tmp_path, fault, outcome):  # noqa: 
             assert (await b.post(CHECK, headers=USER, data=VERIFY)).status_code == 303
         final = (await b.get(owner.PATH, headers=NAV)).text
         assert owner.RESULTS[outcome][0] in final
+        if fault == "bad-input":
+            assert "input hints feature disabled" in final
+            assert "Chia accepted the token revocation" in final
+            assert "revoke Transfer Create" in final
         if fault in ("wallet.sign", "wallet.write"):
             assert f"HTTP 403 · GraphQL · FORBIDDEN · permission {fault}" in final
         elif fault == "401":
@@ -529,7 +547,7 @@ def requested_simulation(host, mp):
             "variables": {
                 "input": {
                     "walletId": host.v.wallet,
-                    "messages": row(item)["signMessageDetails"]["messages"],
+                    "messages": ["0x" + row(item)["signMessageDetails"]["messages"][0]],
                 }
             },
         }
@@ -700,3 +718,44 @@ async def test_operator_permit(h, monkeypatch, fault):  # noqa: F811
         assert (await click()).headers["location"] == owner.PATH
         assert not db.flows
         assert "Review permissions" not in (await b.get(owner.PATH, headers=NAV)).text
+
+
+@pytest.mark.parametrize(
+    "sample,expected",
+    [
+        ("Feature not enabled for your organization", "feature disabled"),
+        ("unsupported key type", "custody configuration"),
+        ("Requires newer signer version", "signer compatibility"),
+        ("Maximum 1024 bytes", "message size or count"),
+        ("Invalid hex encoding", "message encoding"),
+        ("Not supported for OAuth", "caller restriction"),
+        ("This vault is not ready", "vault state"),
+        ("Existing pending operation", "pending operation"),
+        ("Wallet id missing", "wallet identifier"),
+        ("private", "unspecified"),
+    ],
+)
+def test_closed_input_diagnostics(sample, expected):
+    raw = {
+        "message": sample + " <script>private detail</script>",
+        "extensions": {"code": "BAD_USER_INPUT", "raw": "secret field"},
+        "path": ["signVaultMessage"],
+    }
+    value = {"errors": [raw]}
+    status = owner.diagnostic(200, value)
+    assert (
+        expected in status
+        and "private" not in status
+        and "script" not in status
+        and "secret" not in status
+    )
+    assert not owner.input_hint(
+        value | {"data": {"signVaultMessage": {"signatureRequest": {}}}}
+    )
+    assert not owner.input_hint({"errors": [raw, raw]})
+    assert not owner.input_hint(
+        {"errors": [raw | {"path": ["signVaultMessage", "signatureRequest"]}]}
+    )
+    assert not owner.input_hint(
+        {"errors": [raw | {"extensions": {"code": "FORBIDDEN"}}]}
+    )
