@@ -119,6 +119,7 @@ def test_spend():
 
 
 def simulate(host, mp):
+    raw_query = oauth.graphql
     simulation(host, mp)
     transport = oauth.transport
     query = oauth.graphql
@@ -159,6 +160,31 @@ def simulate(host, mp):
         host.requests += 1
         if host.fault == "lost":
             raise httpx.ReadTimeout("suppressed")
+        if host.fault in ("root", "response", "partial", "unknown"):
+            path = {
+                "root": ["createOffer"],
+                "response": ["createOffer", "signatureRequest", "status"],
+                "partial": ["createOffer", "signatureRequest"],
+                "unknown": ["suppressed", 0],
+            }[host.fault]
+            partial = (
+                {"createOffer": {"signatureRequest": sig}}
+                if host.fault == "partial"
+                else None
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "data": partial,
+                    "errors": [
+                        {
+                            "message": "suppressed",
+                            "path": path,
+                            "extensions": {"code": "UNAUTHORIZED"},
+                        }
+                    ],
+                },
+            )
         if host.fault == "rejected":
             return httpx.Response(
                 200,
@@ -172,9 +198,16 @@ def simulate(host, mp):
                     ]
                 },
             )
+        assert "wallet{" not in control.MAKE and "transaction{" not in control.MAKE
         return httpx.Response(
             200,
-            json={"data": {"createOffer": {"offer": None, "signatureRequest": sig}}},
+            json={
+                "data": {
+                    "createOffer": {
+                        "signatureRequest": {k: sig[k] for k in ("id", "status")}
+                    }
+                }
+            },
         )
 
     def route():
@@ -186,6 +219,9 @@ def simulate(host, mp):
         return transport()
 
     async def read(token, doc, variables):
+        if doc == control.compatibility.READ:
+            assert host.requests == 0
+            return await raw_query(token, doc, variables)
         if doc not in (control.PENDING, control.READ):
             return await query(token, doc, variables)
         (item,) = host.app.state.chia_cloud.owner_checks.values()
@@ -194,6 +230,15 @@ def simulate(host, mp):
             and variables == {"id": sig["id"]}
             and host.requests == 1
         )
+        if host.fault == "deny-readback":
+            raise oauth.GrantLost
+        if host.fault == "swap-wallet":
+            return {"signatureRequest": sig | {"wallet": {"id": "Wallet_other"}}}
+        if host.fault == "swap-tx":
+            return {
+                "signatureRequest": sig
+                | {"transaction": {"id": "WalletTransaction_other"}}
+            }
         details, wire = sample(item.offer.intent, host.fault)
         if doc == control.PENDING:
             return {"signatureRequest": sig | details}
@@ -214,6 +259,14 @@ def simulate(host, mp):
     "fault,outcome",
     [
         ("", "offer_verified"),
+        ("root", "offer_unknown"),
+        ("response", "offer_unknown"),
+        ("unknown", "offer_unknown"),
+        ("partial", "offer_unknown"),
+        ("read", "offer_visibility"),
+        ("deny-readback", "offer_review"),
+        ("swap-wallet", "offer_review"),
+        ("swap-after", "offer_review"),
         ("lost", "offer_unknown"),
         ("rejected", "offer_unknown"),
         ("spent", "offer_review"),
@@ -252,9 +305,13 @@ async def test_control(h, monkeypatch, fault, outcome):  # noqa: F811
             item.grant = replace(item.grant, scopes=("wallet.read",))
         await post("prepare-offer")
         await post("prepare-offer")
-        if fault in ("", "signed-change"):
+        if fault in ("", "signed-change", "swap-after"):
             assert "Offer ready for owner review" in await page()
-            h.fault = "change" if fault else "disabled"
+            h.fault = (
+                "swap-tx"
+                if fault == "swap-after"
+                else ("change" if fault else "disabled")
+            )
             item.retry = 0
             await post("check-offer")
         final = await page()
@@ -263,4 +320,15 @@ async def test_control(h, monkeypatch, fault, outcome):  # noqa: F811
             "suppressed" not in final and "offer1" not in final and h.token not in final
         )
         assert h.revoked == 1 and not h.messages and not db.sessions
-        assert h.requests == int(fault not in ("grant", "disabled"))
+        assert h.requests == int(fault not in ("grant", "disabled", "read"))
+        hints = {
+            "root": "createOffer operation",
+            "response": "signature request response field",
+            "partial": "partial data",
+            "unknown": "unknown field",
+            "deny-readback": "denied the signature request readback",
+        }
+        if fault in hints:
+            assert hints[fault] in final
+        if fault in ("root", "response", "unknown", "partial"):
+            assert "UNAUTHORIZED" in final and "Do not sign" in final

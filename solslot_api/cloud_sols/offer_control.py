@@ -21,14 +21,14 @@ from chia_rs import Coin, G2Element
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint64
 
-from . import oauth
+from . import compatibility, oauth
 from .network import Mainnet
 from .vault import MAINNET, binary, full_hash, primary_hash, require
 
 GATE = Path("/run/solslot-cloud-offer-20261225")
 SCOPES = ("wallet.read", "offer.read", "offer.create")
 MAKE = """mutation SolslotControlOffer($input:CreateOfferInput!){
- createOffer(input:$input){offer{id} signatureRequest{id status wallet{id} transaction{id}}}
+ createOffer(input:$input){signatureRequest{id status}}
 }"""
 # Read the proposal independently of the single mutation. Never expose a wire offer in the browser.
 PENDING = """query SolslotPlannedOffer($id:ID!){
@@ -294,10 +294,18 @@ async def current(coin):
 
 def match(item, row):
     require(row["id"] == item.request_id and row["wallet"] == {"id": item.vault.wallet})
+    tx = row["transaction"]["id"]
     require(
-        row["transaction"]["id"] == item.offer.tx
-        and time.time() < item.offer.intent.expires
+        time.time() < item.offer.intent.expires
+        and re.fullmatch(r"WalletTransaction_[A-Za-z0-9_-]{1,128}", tx)
     )
+    if item.offer.tx is None:
+        # First read is tied to the exact request ID returned by the mutation.
+        require(
+            item.offer.reviewed is None and row["status"] in (*WAITING, "PROCESSING")
+        )
+        item.offer.tx = tx
+    require(tx == item.offer.tx)
 
 
 def active(item):
@@ -326,6 +334,37 @@ async def selected(item):
     require(await owner.selected(item.token) == item.vault and active(item))
 
 
+def response_stage(reply):
+    """Use only fixed labels. Never echo an unknown path, returned object or error."""
+    if type(reply) is not dict:
+        return "unrecognized response"
+    errors = reply.get("errors")
+    if type(errors) is not list or not errors:
+        return "no field information"
+    labels = set()
+    for error in errors[:8]:
+        path = error.get("path") if type(error) is dict else None
+        if path == ["createOffer"]:
+            labels.add("createOffer operation")
+        elif type(path) is list and path[:2] == ["createOffer", "signatureRequest"]:
+            labels.add("signature request response field")
+        elif type(path) is list and path[:1] == ["createOffer"]:
+            labels.add("offer response field")
+        else:
+            labels.add("unknown field")
+    data = reply.get("data")
+    partial = type(data) is dict and type(data.get("createOffer")) is dict
+    return ", ".join(sorted(labels)) + (" · partial data" if partial else "")
+
+
+async def check_visibility(item):
+    # Check offer.read independently. No individual offers or transaction details.
+    wallet = item.vault.wallet
+    result = await oauth.graphql(item.token, compatibility.READ, {"id": wallet})
+    row = compatibility.checked(result["wallet"], wallet)
+    require(type(row["offers"]["pageInfo"]["hasNextPage"]) is bool)
+
+
 async def create(item):
     from . import owner_check as owner
 
@@ -345,7 +384,9 @@ async def create(item):
     reply = result.json()
     item.diagnostic = owner.diagnostic(result.status_code, reply)
     if result.status_code != 200 or reply.get("errors"):
-        for e in reply.get("errors", [])[:5]:
+        item.diagnostic += " · " + response_stage(reply)
+        errors = reply.get("errors")
+        for e in errors[:5] if type(errors) is list else []:
             if not isinstance(e, dict):
                 continue
             label = str(e.get("message", ""))[:1200].lower()
@@ -368,15 +409,9 @@ async def create(item):
     item.diagnostic = "Chia responded. The unsigned offer could not be identified."
     made = reply["data"]["createOffer"]
     sig = made["signatureRequest"]
-    require(made["offer"] is None and sig["status"] in (*WAITING, "PROCESSING"))
-    require(
-        sig["wallet"] == {"id": item.vault.wallet}
-        and re.fullmatch(r"SignatureRequest_[A-Za-z0-9_-]{1,128}", sig["id"])
-    )
-    tx = sig["transaction"]["id"]
-    require(re.fullmatch(r"WalletTransaction_[A-Za-z0-9_-]{1,128}", tx))
+    require(sig["status"] in (*WAITING, "PROCESSING"))
+    require(re.fullmatch(r"SignatureRequest_[A-Za-z0-9_-]{1,128}", sig["id"]))
     item.request_id = sig["id"]
-    item.offer.tx = tx
     return True
 
 
@@ -408,6 +443,9 @@ async def action(request, db, key, item, body):
                 await selected(item)
                 check()
                 if new:
+                    outcome = "offer_visibility"
+                    await check_visibility(item)
+                    check()
                     outcome = "offer_unknown"
                     require(await create(item))
                 check()
@@ -463,8 +501,12 @@ async def action(request, db, key, item, body):
                     item.retry = time.monotonic() + 2
                     item.checking = False
                     return owner.redirect()
+    except oauth.GrantLost:
+        if outcome == "offer_review":
+            item.diagnostic = (
+                "Chia denied the signature request readback. Do not sign or retry."
+            )
     except (
-        oauth.GrantLost,
         *oauth.RESPONSE_FAILURES,
         RuntimeError,
         OSError,
@@ -488,6 +530,10 @@ RESULTS = {
     "offer_verified": (
         "Vault control verified by offer",
         "The signed offer matched the reviewed coins, current custody, one-time challenge and return condition. This result is only for this test. Let the offer expire. Do not share or accept it.",
+    ),
+    "offer_visibility": (
+        "Offer access could not be confirmed",
+        "Solslot stopped before requesting an offer. Check your wallet selection and permissions in Chia.",
     ),
     "offer_unknown": (
         "Offer request could not be confirmed",
