@@ -42,6 +42,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from solslot_puzzles import load_puzzle
+from .deed_witness import DeedCustodyConfig
 from .sols_reserve import ReserveConsolidation, prepare_reserve_anchor
 from solslot_puzzles.pool_economics_v2 import deed_metadata_commitment
 from solslot_puzzles.pool_v4_driver import (
@@ -1695,7 +1696,7 @@ def _initial_pool_config(
 async def _load_vault_held_deed(
     *,
     provider: ChiaProvider,
-    config: PoolV4Config,
+    config: PoolV4Config | DeedCustodyConfig,
     vault_launcher_id: bytes32,
     deed_launcher_id: str,
     settings: Settings | None = None,
